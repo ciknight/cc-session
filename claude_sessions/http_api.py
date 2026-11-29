@@ -12,7 +12,7 @@ from urllib.parse import urlparse, parse_qs, quote, unquote
 
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
-from session_preferences import UNSET, validate_metadata_patch
+from session_preferences import PreferenceStoreError, UNSET, validate_metadata_patch
 from cc_switch import SwitchError
 
 from . import config, fileview, system, util
@@ -157,6 +157,9 @@ def make_handler(mon, refresh_interval):
                     return self._json({"templates": mon.prompts.list()})
                 except RuntimeError as e:
                     return self._json({"error": str(e)}, 500)
+            if u.path == "/projects/starred":
+                starred, revision = mon.project_stars.snapshot()
+                return self._json({"starred": starred, "revision": revision})
             if u.path == "/file":
                 return self._file_endpoint(u)
             if u.path == "/view":
@@ -577,6 +580,18 @@ def make_handler(mon, refresh_interval):
                 iid = u.path.split("/")[2]
                 code, resp = mon.respond_interaction(iid, self._read_body())
                 return self._json(resp, code)
+            if u.path == "/projects/starred":
+                body = self._read_body()
+                if not isinstance(body, dict):
+                    return self._json({"error": "invalid JSON body"}, 400)
+                try:
+                    result = mon.set_project_starred(body.get("cwd"), body.get("starred"))
+                except PreferenceStoreError as e:
+                    # 文件损坏/磁盘写入失败是服务端状态，不是请求参数错误
+                    return self._json({"error": str(e)}, 500)
+                except ValueError as e:
+                    return self._json({"error": str(e)}, 400)
+                return self._json(result)
             if u.path == "/new":
                 body = self._read_body(config.HTTP_IMAGE_BODY_LIMIT)
                 if not isinstance(body, dict):
@@ -785,7 +800,9 @@ def make_handler(mon, refresh_interval):
                     item["hosted_rate_limit"] = (util.active_rate_limit(h.last_rate_limit)
                                                  if h and h.alive() else None)
                     item["active_model"] = active_model(mon, item["id"], item.get("model"))
-                data = {"sessions": sessions, "interactions": mon.pending_interactions()}
+                starred, starred_revision = mon.project_stars.snapshot()
+                data = {"sessions": sessions, "interactions": mon.pending_interactions(),
+                        "starred_projects": starred, "starred_revision": starred_revision}
             return {"ts": util.now_ts(), "seq": seq, "session": only,
                     "type": "snapshot", "data": data}
 

@@ -8,7 +8,7 @@ const path = require('node:path');
 const html = fs.readFileSync(path.join(__dirname, '../templates/index.html'), 'utf8');
 const source = html.match(/<script>([\s\S]*?)<\/script>/)[1].replace(/\r\n/g, '\n')
   .replace(/\{\{ refresh_interval \| round\(3\) \}\}/, '3')
-  .replace(/\nload\(\);\nresetTimer\(\);/, '\n');
+  .replace(/\nloadStarredProjects\(\);\nload\(\);\nresetTimer\(\);/, '\n');
 function makeClassList(){
   const classes = new Set();
   return {add(...names){names.forEach(n=>classes.add(n));}, remove(...names){names.forEach(n=>classes.delete(n));},
@@ -629,6 +629,113 @@ test('项目侧栏按名称固定排序，首次进入仍选中最近活跃项�
   // 活跃时间变化不再影响侧栏顺序
   b.run('sessions[1].last_event_at=9999');
   assert.equal(b.run('groupByProject().map(p=>p.cwd).join(",")'), '/a/project-a,/b/project-b');
+});
+test('项目星标：本地先置顶，服务端确认后保持，失败回滚', async () => {
+  const posts = [];
+  let fail = false, revision = 0;
+  const b=boot(async (url, opts={}) => {
+    if(url === '/projects/starred' && opts.method === 'POST'){
+      const body = JSON.parse(opts.body);
+      posts.push(body);
+      if(fail) return {ok:false, status:500, json:async()=>({error:'disk'})};
+      revision += 1;
+      return response({cwd:body.cwd, starred:body.starred, revision,
+        starred_projects:body.starred ? [body.cwd] : []});
+    }
+    return response([]);
+  });
+  b.run(`sessions=[
+    {id:'1',cwd:'/b/project-b',project:'/b/project-b',state:'idle',last_event_at:9},
+    {id:'2',cwd:'/a/project-a',project:'/a/project-a',state:'idle',last_event_at:8}];
+    starredProjects=new Set(); starredConfirmed=new Set(); starredRevision=-1;
+    view={project:null,session:null,new:false}; renderMain();`);
+  assert.equal(b.run('groupByProject().map(p=>p.cwd).join(",")'), '/a/project-a,/b/project-b');
+  assert.match(b.node('projs').innerHTML, /starbtn/);
+  // 侧栏事件委托：点星标只切换星标，不进入项目
+  b.run(`document.getElementById("projs").listeners.click[0]({target:{
+    closest: sel => sel === ".starbtn" ? {dataset:{cwd:"/b/project-b"}} : null
+  }, preventDefault(){}, stopPropagation(){}})`);
+  assert.equal(b.run('groupByProject().map(p=>p.cwd).join(",")'), '/b/project-b,/a/project-a');
+  await new Promise(r => setTimeout(r, 0));
+  assert.deepEqual(posts, [{cwd:'/b/project-b', starred:true}]);
+  assert.equal(b.run('groupByProject()[0].starred'), true);
+  assert.match(b.node('projs').innerHTML, /starbtn on/);
+
+  b.run('toggleProjectStar("/b/project-b")');
+  await new Promise(r => setTimeout(r, 0));
+  assert.deepEqual(posts[1], {cwd:'/b/project-b', starred:false});
+  assert.equal(b.run('groupByProject().map(p=>p.cwd).join(",")'), '/a/project-a,/b/project-b');
+
+  fail = true;
+  b.run('toggleProjectStar("/a/project-a")');
+  assert.equal(b.run('starredProjects.has("/a/project-a")'), true);
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(b.run('starredProjects.has("/a/project-a")'), false);
+  assert.match(b.node('err').textContent, /星标保存失败/);
+
+  // 其他标签页的星标变更经 SSE 到达后直接重排
+  b.run('onGlobalSse({data: JSON.stringify({type:"projects_starred_changed",seq:99,session:null,' +
+    'data:{starred:["/b/project-b"],revision:5}})});');
+  assert.equal(b.run('groupByProject().map(p=>p.cwd).join(",")'), '/b/project-b,/a/project-a');
+});
+test('项目星标：连续失败回滚到服务端确认状态，而不是逆操作', async () => {
+  const b=boot(async (url, opts={}) => {
+    if(url === '/projects/starred' && opts.method === 'POST')
+      return {ok:false, status:500, json:async()=>({error:'disk'})};
+    return response([]);
+  });
+  b.run(`sessions=[{id:'1',cwd:'/p',project:'/p',state:'idle',last_event_at:1}];
+    starredProjects=new Set(); starredConfirmed=new Set(); starredRevision=-1;
+    view={project:'/p',session:null,new:false}; renderMain();`);
+  // 第一次星标与随后的取消都在请求返回前排队，且两次都失败
+  b.run('toggleProjectStar("/p")');
+  assert.equal(b.run('starredProjects.has("/p")'), true);
+  b.run('toggleProjectStar("/p")');
+  assert.equal(b.run('starredProjects.has("/p")'), false);
+  await new Promise(r => setTimeout(r, 0));
+  // 服务端从未写入；旧实现会在第二次失败时“回滚”成已星标
+  assert.equal(b.run('starredProjects.has("/p")'), false);
+  assert.equal(b.run('starredConfirmed.has("/p")'), false);
+  assert.equal(b.run('groupByProject().some(p=>p.starred)'), false);
+  assert.match(b.node('err').textContent, /星标保存失败/);
+});
+test('项目星标：旧 revision 的事件与启动 GET 不回退已应用的新状态', async () => {
+  const b=boot(async url => {
+    if(url === '/projects/starred') return response({starred:['/a/project-a'], revision:4});
+    return response([]);
+  });
+  b.run(`sessions=[
+    {id:'1',cwd:'/a/project-a',project:'/a/project-a',state:'idle',last_event_at:1},
+    {id:'2',cwd:'/b/project-b',project:'/b/project-b',state:'idle',last_event_at:2}];
+    starredProjects=new Set(); starredConfirmed=new Set(); starredRevision=-1;
+    view={project:'/a/project-a',session:null,new:false}; renderMain();`);
+  b.run('onGlobalSse({data: JSON.stringify({type:"projects_starred_changed",seq:10,session:null,' +
+    'data:{starred:["/b/project-b"],revision:5}})});');
+  assert.equal(b.run('groupByProject()[0].cwd'), '/b/project-b');
+  // 乱序到达的旧事件被丢弃
+  b.run('onGlobalSse({data: JSON.stringify({type:"projects_starred_changed",seq:11,session:null,' +
+    'data:{starred:["/a/project-a"],revision:4}})});');
+  assert.equal(b.run('groupByProject()[0].cwd'), '/b/project-b');
+  // 启动 GET 返回更旧的 revision 时同样不能回退
+  await b.run('loadStarredProjects()');
+  assert.equal(b.run('starredRevision'), 5);
+  assert.equal(b.run('groupByProject()[0].cwd'), '/b/project-b');
+});
+test('项目星标：变更加载只重排侧栏，不触发会话消息重新拉取', async () => {
+  const requests = [];
+  const b=boot(async (url, opts={}) => {
+    requests.push([url, opts.method || 'GET']);
+    if(url === '/projects/starred' && opts.method === 'POST')
+      return response({cwd:'/p', starred:true, starred_projects:['/p'], revision:1});
+    return response([]);
+  });
+  b.run(`sessions=[{id:'a',cwd:'/p',project:'/p',state:'idle',last_event_at:1}];
+    starredProjects=new Set(); starredConfirmed=new Set(); starredRevision=-1;
+    view={project:'/p',session:'a',new:false}; curPanel={type:'conv',key:'a'};
+    convState={id:'a',msgs:[],start:0,cursor:0,total:0,size:0};`);
+  b.run('toggleProjectStar("/p")');
+  await new Promise(r => setTimeout(r, 0));
+  assert.deepEqual(requests, [['/projects/starred','POST']]);
 });
 test('SSE 快照更新会话列表与流式文本状态', async () => {
   const b=boot();

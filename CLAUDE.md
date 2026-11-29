@@ -92,6 +92,10 @@ uv run monitor.py --webhook http://localhost:3000/hook
    设置托管思考档位（low/medium/high/xhigh/max/default），
    `POST /sessions/<id>/fast` 切换托管会话的 fast mode（body `{"fast": bool}`，
    仅托管支持，会话级不持久化）。
+   `GET /projects/starred` 读取项目星标（含 `revision`），`POST /projects/starred`（body
+   `{"cwd": 项目路径, "starred": bool}`）切换星标并广播 `projects_starred_changed`（transient，
+   带全量列表与 `revision`），全局 SSE 快照带 `starred_projects` + `starred_revision`；
+   存 `CLAUDE_DIR/claude-sessions/project-stars.json`。
    `GET/POST /prompt-templates` 与 `DELETE /prompt-templates/<id>` 管理常用提示词模板，
    存 `CLAUDE_DIR/claude-sessions/prompt-templates.json`；每次操作前比对文件 mtime/size，
    运行期间手改文件会自动重载，损坏文件修复后也能自动恢复。网页发送框「模板」浮层支持搜索、
@@ -270,6 +274,15 @@ uv run monitor.py --webhook http://localhost:3000/hook
   嵌套锁仅允许 Hosted → Monitor。全部活动 job 保留，全局只保留最近 100 个首次终态，
   每会话最多返回其中 20 条；`started_at` 保持提交时间语义。队列和历史不跨服务重启恢复。
   `queue_changed` 仅提示刷新，GET/轮询负责对账；前端按 job ID 和提交 token 隔离反馈。
+- **项目星标**：`ProjectStars` 独立原子保存 `project-stars.json`
+  （`{"version":1,"starred":[路径],"revision":N}`；旧文件缺少 revision 时按 0 读取），
+  按看板展示的项目路径字符串匹配；星标路径即使项目暂无会话也保留，重新出现后自动恢复置顶。
+  侧栏在组内仍按项目名固定排序，星标项目整组排到最前。
+  `revision` 只在成员实际变化时递增，GET/POST 响应、SSE 事件与全局快照都携带它；
+  前端的 `applyStarredState` 只接受更高版本，乱序旧响应不能回退新状态。
+  乐观更新失败时回滚到 `starredConfirmed`（最后一次服务端确认的集合），
+  不是本次操作的逆操作；错误写进全局 `#err`。星标处理只调用 `refreshProjectOrdering`
+  重排侧栏及待处理/托管列表，不触发会话详情或消息重新拉取。
 - **会话整理**：`SessionMetadata` 独立原子保存 `session-metadata.json`，按 sid 存别名、置顶、
   归档及持久递增 revision；不改转录标题或扫描缓存。HTTP/SSE 使用统一元数据投影，前端按
   `metadata_revision` 合并，旧响应不能回退新设置。归档只影响默认列表，不停止任务、不删转录，

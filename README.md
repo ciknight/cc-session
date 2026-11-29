@@ -33,7 +33,7 @@ Claude Code is great at running tasks. Once several sessions are active, keeping
 
 | Capability | What you get |
 | --- | --- |
-| **Live session dashboard** | Automatic discovery, incremental updates, project grouping, search, filters, unread replies, pinning, aliases, and archiving. |
+| **Live session dashboard** | Automatic discovery, incremental updates, project grouping, starred projects on top, search, filters, unread replies, session pinning, aliases, and archiving. |
 | **Rich conversation view** | Markdown responses, user messages, images, tool results, diffs, task lists, and subagent activity in a readable chat interface. |
 | **Persistent hosted sessions** | A long-running `stream-json` Claude process with streaming text, image attachments, queued follow-ups, model selection, effort controls, and interruption. |
 | **Flexible approvals** | Choose browser-based approval, Claude CLI permission handling, or automatic approval per hosted session. |
@@ -142,6 +142,7 @@ The dashboard is only one client of the service. You can use the same live data 
 | `POST /sessions/<id>/effort` | Set hosted effort to `low`, `medium`, `high`, or `default`. |
 | `GET /jobs/<id>` | Query a messaging job. |
 | `GET /healthz` | Health check. |
+| `GET /projects/starred` | Read starred projects (with `revision`); `POST` with `{"cwd":"...","starred":true}` to toggle. |
 | `GET /system` | Host CPU, memory, sleep-timer, keep-awake, and orphaned-process status. |
 
 The composer accepts pasted or selected PNG, JPEG, GIF, and WebP images; new, one-shot, and hosted messages can be image-only.

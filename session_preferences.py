@@ -191,6 +191,108 @@ def validate_metadata_patch(patch):
     return normalized
 
 
+class PreferenceStoreError(ValueError):
+    """本地偏好文件不可读或不可写；区别于请求参数错误，HTTP 层应返回 5xx。"""
+
+
+MAX_STARRED_PROJECTS = 1000
+
+
+def validate_project_path(cwd):
+    """项目路径：非空、无控制字符、首尾无空白；不校验目录当前是否仍存在。
+
+    星标只按看板展示的项目路径字符串匹配；项目暂时没有会话时保留记录，
+    重新出现后自动恢复置顶。
+    """
+    if (not isinstance(cwd, str) or not cwd or len(cwd) > 4096
+            or cwd != cwd.strip()
+            or any(unicodedata.category(c).startswith("C") for c in cwd)):
+        raise ValueError("项目路径必须为不含控制字符的字符串（最多 4096 字符）")
+    return cwd
+
+
+class ProjectStars:
+    """按项目路径保存星标，侧栏把星标项目排在最上面。
+
+    存储与 SessionMetadata 一致：整文件校验通过才加载，写入走原子替换；
+    读取失败的存储拒绝写入，避免用内存空表覆盖损坏但可修复的文件。
+    `revision` 随每次实际变更单调递增，客户端据此丢弃乱序到达的旧列表。
+    旧版本文件没有 revision 字段时按 0 读取。
+    """
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.lock = threading.Lock()
+        self.starred = []
+        self.revision = 0
+        self.error = None
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            if (not isinstance(data, dict) or type(data.get("version")) is not int
+                    or data["version"] != 1 or not isinstance(data.get("starred"), list)):
+                raise ValueError("格式或版本不支持")
+            revision = data.get("revision", 0)
+            if type(revision) is not int or revision < 0:
+                raise ValueError("revision 无效")
+            seen = set()
+            starred = []
+            for cwd in data["starred"]:
+                validate_project_path(cwd)
+                if cwd in seen:
+                    raise ValueError("项目路径重复")
+                seen.add(cwd)
+                starred.append(cwd)
+            if len(starred) > MAX_STARRED_PROJECTS:
+                raise ValueError("星标项目过多")
+            self.starred = starred
+            self.revision = revision
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError):
+            self.error = "项目星标文件无法读取或格式损坏，请先修复或移走该文件"
+
+    def list(self):
+        with self.lock:
+            return list(self.starred)
+
+    def snapshot(self):
+        """返回同一时刻的 (星标列表, revision)，避免分两次读取时被写入打断。"""
+        with self.lock:
+            return list(self.starred), self.revision
+
+    def set(self, cwd, starred):
+        """设置单个项目的星标状态。
+
+        返回 (规范化路径, 最新星标列表, revision, 是否实际改变)。未改变时不写文件、
+        不推进 revision。
+        """
+        cwd = validate_project_path(cwd)
+        if type(starred) is not bool:
+            raise ValueError("starred 必须为布尔值")
+        with self.lock:
+            if self.error:
+                raise PreferenceStoreError(self.error)
+            if (cwd in self.starred) == starred:
+                return cwd, list(self.starred), self.revision, False
+            updated = [p for p in self.starred if p != cwd]
+            if starred:
+                if len(updated) >= MAX_STARRED_PROJECTS:
+                    raise ValueError(f"星标项目最多 {MAX_STARRED_PROJECTS} 个")
+                updated.append(cwd)
+            revision = self.revision + 1
+            try:
+                _atomic_json_dump(self.path, {"version": 1, "starred": updated,
+                                              "revision": revision},
+                                  "project-stars-")
+            except OSError as exc:
+                raise PreferenceStoreError(
+                    "项目星标保存失败，请检查目录权限或磁盘空间") from exc
+            # 写入成功后才发布新状态
+            self.starred = updated
+            self.revision = revision
+            return cwd, list(self.starred), revision, True
+
+
 class SessionMetadata:
     """按会话保存别名、置顶与归档，版本与字段一起原子持久化。"""
 

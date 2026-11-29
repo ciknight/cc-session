@@ -313,6 +313,92 @@ class SessionMetadataTests(unittest.TestCase):
         self.assertEqual(store.get("a"), dict(self.defaults(1), pinned=True))
 
 
+class ProjectStarsTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self.tmp.name) / "private" / "project-stars.json"
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_star_unstar_persist_and_keep_order(self):
+        store = prefs.ProjectStars(self.path)
+        self.assertEqual(store.list(), [])
+        self.assertEqual(store.snapshot(), ([], 0))
+        self.assertFalse(self.path.exists())
+        self.assertEqual(store.set("/b/project", True),
+                         ("/b/project", ["/b/project"], 1, True))
+        self.assertEqual(store.set("/a/project", True)[1:], (["/b/project", "/a/project"], 2, True))
+        self.assertEqual(store.snapshot(), (["/b/project", "/a/project"], 2))
+        loaded = prefs.ProjectStars(self.path)
+        self.assertEqual(loaded.snapshot(), (["/b/project", "/a/project"], 2))
+        self.assertEqual(loaded.set("/b/project", False)[1:], (["/a/project"], 3, True))
+        # 取消一个本来就没星标的路径、或重复星标已存在的路径：不写文件、不推进 revision
+        before = self.path.read_bytes()
+        self.assertEqual(loaded.set("/x", False), ("/x", ["/a/project"], 3, False))
+        self.assertEqual(loaded.set("/a/project", True)[2:], (3, False))
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(json.loads(before), {
+            "version": 1, "starred": ["/a/project"], "revision": 3})
+
+    def test_legacy_file_without_revision_loads_as_zero(self):
+        self.path.parent.mkdir(parents=True)
+        self.path.write_text(json.dumps({"version": 1, "starred": ["/a"]}), encoding="utf-8")
+        store = prefs.ProjectStars(self.path)
+        self.assertEqual(store.snapshot(), (["/a"], 0))
+        self.assertEqual(store.set("/b", True)[2:], (1, True))
+        self.assertEqual(json.loads(self.path.read_text("utf-8"))["revision"], 1)
+
+    def test_star_limit_is_enforced(self):
+        with patch.object(prefs, "MAX_STARRED_PROJECTS", 2):
+            store = prefs.ProjectStars(self.path)
+            store.set("/a", True)
+            store.set("/b", True)
+            with self.assertRaises(ValueError):
+                store.set("/c", True)
+            self.assertEqual(store.snapshot(), (["/a", "/b"], 2))
+            # 已达到上限时仍可取消星标
+            self.assertEqual(store.set("/a", False)[1:], (["/b"], 3, True))
+
+    def test_path_and_flag_validation(self):
+        for cwd in ("", " /x", "/x ", "a\nb", "a\x00b", 1, None, ["/x"]):
+            with self.subTest(cwd=cwd), self.assertRaises(ValueError):
+                prefs.validate_project_path(cwd)
+        store = prefs.ProjectStars(self.path)
+        with self.assertRaises(ValueError):
+            store.set("/x", 1)
+        with self.assertRaises(ValueError):
+            store.set("/x", "true")
+
+    def test_corrupt_documents_block_writes_and_are_not_overwritten(self):
+        documents = ["broken", "[]", '{"version":2,"starred":[]}',
+                     '{"version":true,"starred":[]}', '{"version":1}',
+                     '{"version":1,"starred":{}}', '{"version":1,"starred":["/a","/a"]}',
+                     '{"version":1,"starred":[],"revision":-1}',
+                     '{"version":1,"starred":[],"revision":true}',
+                     '{"version":1,"starred":[],"revision":1.5}',
+                     json.dumps({"version": 1, "starred": ["bad\n"]})]
+        self.path.parent.mkdir(parents=True)
+        for document in documents:
+            with self.subTest(document=document):
+                self.path.write_text(document, encoding="utf-8")
+                store = prefs.ProjectStars(self.path)
+                self.assertEqual(store.list(), [])
+                self.assertTrue(store.error)
+                with self.assertRaises(prefs.PreferenceStoreError):
+                    store.set("/x", True)
+                self.assertEqual(self.path.read_text("utf-8"), document)
+
+    def test_replace_failure_preserves_memory_and_disk(self):
+        store = prefs.ProjectStars(self.path)
+        store.set("/a", True)
+        before = self.path.read_bytes()
+        with patch("session_preferences.os.replace", side_effect=OSError("fail")):
+            with self.assertRaises(prefs.PreferenceStoreError):
+                store.set("/b", True)
+        self.assertEqual(store.snapshot(), (["/a"], 1))
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+
+
 class EffortPreferenceTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

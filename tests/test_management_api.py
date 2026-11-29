@@ -17,6 +17,7 @@ from urllib.request import Request, urlopen
 from unittest.mock import patch
 
 import monitor
+from session_preferences import PreferenceStoreError
 from claude_sessions import config, core, hook, system
 
 
@@ -50,16 +51,19 @@ class ManagementAPITests(unittest.TestCase):
         req = Request(self.base + path, data=body, headers=headers or {}, method="GET" if data is None else "POST")
         return urlopen(req)
 
-    def snapshot(self, sid=None):
+    def snapshot_data(self, sid=None):
         response = urlopen(self.base + '/events' + ('?session=' + sid if sid else ''), timeout=5)
         try:
             while True:
                 line = response.readline().decode()
                 if line.startswith('data:'):
-                    data = json.loads(line[5:])['data']
-                    return [data['session']] if sid else data['sessions']
+                    return json.loads(line[5:])['data']
         finally:
             response.close()
+
+    def snapshot(self, sid=None):
+        data = self.snapshot_data(sid)
+        return [data['session']] if sid else data['sessions']
 
     def test_metadata_is_consistent_across_http_and_sse_and_preserves_transcript(self):
         self._write_transcript(1)
@@ -80,6 +84,55 @@ class ManagementAPITests(unittest.TestCase):
         self.assertEqual(events.get_nowait()['type'], 'session_metadata_changed')
         self.assertEqual(self.sess.path.read_bytes(), original)
         self.assertEqual(json.load(self.request('/sessions/sid-1/messages'))['total'], 1)
+
+    def test_project_starred_roundtrip_snapshot_and_sse(self):
+        cwd = str(self.project)
+        other = str(self.root / "other-project")
+        self.mon.first_scan_done = True
+        events = queue.Queue()
+        self.mon.subscribers.append(events)
+        headers = {'Content-Type': 'application/json'}
+        self.assertEqual(json.load(self.request('/projects/starred')),
+                         {'starred': [], 'revision': 0})
+        result = json.load(self.request('/projects/starred', {'cwd': cwd, 'starred': True},
+                                        headers))
+        self.assertEqual(result, {'cwd': cwd, 'starred': True,
+                                  'starred_projects': [cwd], 'revision': 1})
+        event = events.get_nowait()
+        self.assertEqual((event['type'], event['session'], event['data']),
+                         ('projects_starred_changed', None,
+                          {'starred': [cwd], 'revision': 1}))
+        self.assertEqual(json.load(self.request('/projects/starred')),
+                         {'starred': [cwd], 'revision': 1})
+        snapshot = self.snapshot_data()
+        self.assertEqual((snapshot['starred_projects'], snapshot['starred_revision']),
+                         ([cwd], 1))
+        # 会话级快照不带项目星标；重复星标不写文件、不推进 revision、不广播
+        self.assertNotIn('starred_projects', self.snapshot_data('sid-1'))
+        self.assertEqual(json.load(self.request('/projects/starred', {'cwd': cwd, 'starred': True},
+                                                headers))['revision'], 1)
+        self.assertTrue(events.empty())
+        json.load(self.request('/projects/starred', {'cwd': other, 'starred': True}, headers))
+        self.assertEqual(json.load(self.request('/projects/starred')),
+                         {'starred': [cwd, other], 'revision': 2})
+        json.load(self.request('/projects/starred', {'cwd': cwd, 'starred': False}, headers))
+        self.assertEqual(json.load(self.request('/projects/starred')),
+                         {'starred': [other], 'revision': 3})
+
+    def test_project_starred_validation(self):
+        headers = {'Content-Type': 'application/json'}
+        for body in ({}, {'cwd': '', 'starred': True}, {'cwd': '/x'},
+                     {'cwd': '/x', 'starred': 1}, {'cwd': '/x', 'starred': 'yes'},
+                     ['/x']):
+            with self.subTest(body=body), self.assertRaises(HTTPError) as error:
+                self.request('/projects/starred', body, headers)
+            self.assertEqual(error.exception.code, 400)
+        # 文件损坏/磁盘失败属于服务端状态，返回 500 而不是 400
+        with patch.object(self.mon.project_stars, 'set',
+                          side_effect=PreferenceStoreError('disk failed')):
+            with self.assertRaises(HTTPError) as error:
+                self.request('/projects/starred', {'cwd': '/x', 'starred': True}, headers)
+            self.assertEqual(error.exception.code, 500)
 
     def test_hosted_rate_limit_and_reset_projection(self):
         from claude_sessions import hosted

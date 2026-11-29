@@ -20,7 +20,7 @@ from pathlib import Path
 
 from scan_cache import ScanCache
 from session_preferences import (APPROVAL_MODES, ApprovalPreferences, EFFORT_LEVELS,
-                                 EffortPreferences, ModelPreferences,
+                                 EffortPreferences, ModelPreferences, ProjectStars,
                                  SessionMetadata, UNSET, default_model, effort_args,
                                  model_args, validate_effort, validate_model)
 from cc_switch import CCSwitch
@@ -82,6 +82,7 @@ class Monitor:
         self.approvals = ApprovalPreferences(config.CLAUDE_DIR / "claude-sessions" / "approvals.json")
         self.efforts = EffortPreferences(config.CLAUDE_DIR / "claude-sessions" / "efforts.json")
         self.metadata = SessionMetadata(config.CLAUDE_DIR / "claude-sessions" / "session-metadata.json")
+        self.project_stars = ProjectStars(config.CLAUDE_DIR / "claude-sessions" / "project-stars.json")
         self.prompts = PromptTemplates(
             config.CLAUDE_DIR / "claude-sessions" / "prompt-templates.json")
         self.cc_switch = CCSwitch(config.CLAUDE_DIR)
@@ -162,6 +163,17 @@ class Monitor:
         if summary is not None:
             summary.update(self.metadata.get(summary["id"]))
         return summary
+
+    def set_project_starred(self, cwd, starred):
+        """设置项目星标并广播；星标只影响看板侧栏顺序，不改转录或扫描缓存。"""
+        cwd, starred_projects, revision, changed = self.project_stars.set(cwd, starred)
+        # transient：只给在线看板同步排序，不写会话 recent，也不投递 webhook。
+        # revision 让客户端能丢弃乱序到达的旧列表；无实际变化时不广播。
+        if changed:
+            self.emit(None, "projects_starred_changed",
+                      {"starred": starred_projects, "revision": revision}, transient=True)
+        return {"cwd": cwd, "starred": starred, "starred_projects": starred_projects,
+                "revision": revision}
 
     def set_sleep_timer(self, minutes):
         """设定/替换定时睡眠（minutes 分钟后执行 sleep 动作）；0 取消。
