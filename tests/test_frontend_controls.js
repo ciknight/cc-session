@@ -2690,6 +2690,11 @@ test("文件预览链接解析纯函数", () => {
   assert.equal(b.run(`localPathFromHref("//cdn.example/x", "${cwd}")`), null);
   assert.equal(b.run(`localPathFromHref("中文 文档.md", "${cwd}")`), "F:/code/proj/中文 文档.md");
   assert.equal(b.run(`localPathFromHref("a%20b.md", "${cwd}")`), "F:/code/proj/a b.md");
+  // 行锚点不参与路径；真含 # 的文件名写成 %23 仍能还原
+  assert.equal(b.run(`localPathFromHref("docs/map.json#L892", "${cwd}")`), "F:/code/proj/docs/map.json");
+  assert.equal(b.run(`localPathFromHref("F:\\\\code\\\\x.md#L1", "${cwd}")`), "F:/code/x.md");
+  assert.equal(b.run(`localPathFromHref("file:///F:/code/x.md#L7", "${cwd}")`), "F:/code/x.md");
+  assert.equal(b.run(`localPathFromHref("a%23b.md", "${cwd}")`), "F:/code/proj/a#b.md");
   const enc = encodeURIComponent("F:/code/proj/docs/a/b.md");
   assert.equal(b.run('routeFileUrl([{cwd:"F:/code/proj"}], "F:/code/proj/s/docs/a/b.md")'),
     "/view?path=" + enc);

@@ -863,9 +863,12 @@ function decodeMaybe(s){
   try{ return decodeURIComponent(s); }catch(e){ return s; }
 }
 // 把消息里的 <a href> 解析成本地绝对路径；非本地路径（http/锚点/协议相对）返回 null。
-// md 链接里的 %20 等百分号转义还原成真实文件名
+// md 链接里的 %20 等百分号转义还原成真实文件名；GitHub 风格行锚点（x.md#L892）
+// 在解码前剥掉，否则 #L892 会被当成文件名的一部分（写成 %23 的真 # 文件名仍可还原）
 function localPathFromHref(href, cwd){
   if(!href || href.charAt(0) === "#") return null;
+  const hash = href.indexOf("#");
+  if(hash > 0) href = href.slice(0, hash);
   if(/^[a-z]:([\\/]|$)/i.test(href))   // 盘符路径要先于 scheme 判定（F: 会被当成单字母协议）
     return normLocalPath(href);
   const m = /^([a-z][a-z0-9+.-]*):/i.exec(href);

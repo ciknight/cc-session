@@ -84,6 +84,8 @@ img{max-width:100%;border-radius:8px}
   }
   function localPathFromHref(href, baseDir){
     if(!href || href.charAt(0) === "#") return null;
+    var hash = href.indexOf("#");   /* 行锚点 x.md#L892：解码前剥掉，%23 仍是真 # 文件名 */
+    if(hash > 0) href = href.slice(0, hash);
     if(/^[a-z]:([\\/]|$)/i.test(href))   // 盘符路径要先于 scheme 判定（F: 会被当成单字母协议）
       return normLocalPath(href);
     var m = /^([a-z][a-z0-9+.-]*):/i.exec(href);
