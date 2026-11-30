@@ -52,6 +52,18 @@ class FileViewPureTests(unittest.TestCase):
         # 无法识别的字节不抛异常，替换为 U+FFFD
         self.assertIsInstance(fileview.decode_text(b"\xff\xfe\x00abc"), str)
 
+    def test_渲染模式类型(self):
+        self.assertEqual(fileview.render_content_type(Path("a.html")), "text/html; charset=utf-8")
+        self.assertEqual(fileview.render_content_type(Path("a.HTM")), "text/html; charset=utf-8")
+        self.assertEqual(fileview.render_content_type(Path("a.css")), "text/css; charset=utf-8")
+        self.assertEqual(fileview.render_content_type(Path("a.mjs")), "text/javascript; charset=utf-8")
+        self.assertEqual(fileview.render_content_type(Path("a.svg")), "image/svg+xml")
+        self.assertEqual(fileview.render_content_type(Path("a.png")), "image/png")
+        self.assertEqual(fileview.render_content_type(Path("a.wasm")), "application/wasm")
+        self.assertEqual(fileview.render_content_type(Path("a.avif")), "image/avif")
+        self.assertEqual(fileview.render_content_type(Path("a.mp4")), "video/mp4")
+        self.assertIsNone(fileview.render_content_type(Path("a.zip")))
+
     def test_decode_utf16_bom与无bom启发(self):
         # 带 BOM 的 UTF-16（Windows 记事本常见）
         self.assertEqual(fileview.decode_text("中文doc".encode("utf-16")), "中文doc")
@@ -97,9 +109,11 @@ class FileEndpointTests(unittest.TestCase):
         self.assertEqual(meta["size"], len("# 标题\n\n正文".encode("utf-8")))
         r = self.get("/file?path=" + urllib.parse.quote(str(self.root / "doc.md")))
         self.assertEqual(r.headers["Content-Type"], "text/plain; charset=utf-8")
+        self.assertEqual(r.headers["Cache-Control"], "no-store")
         self.assertEqual(r.read().decode("utf-8"), "# 标题\n\n正文")
         r = self.get("/file?path=" + urllib.parse.quote(str(self.root / "pic.png")))
         self.assertEqual(r.headers["Content-Type"], "image/png")
+        self.assertEqual(r.headers["Cache-Control"], "no-store")
         self.assertEqual(r.read(), b"\x89PNG\r\n\x1a\n")
         r = self.get("/file?path=" + urllib.parse.quote(str(self.root / "run.ps1")))
         self.assertEqual(r.read().decode("utf-8"), "echo hi")
@@ -132,6 +146,90 @@ class FileEndpointTests(unittest.TestCase):
             self.get("/file?path=" + urllib.parse.quote("relative/x.md") + "&meta=1")
         self.assertEqual(ctx.exception.code, 400)
         self.assertFalse(json.load(ctx.exception)["ok"])
+
+    def fs_url(self, path):
+        # 与前端 preview.html 的 fsUrl 一致：保留 / 分隔、逐段百分号编码
+        return "/fs/" + urllib.parse.quote(str(path).replace("\\", "/"), safe="/")
+
+    def test_fs_按真实类型渲染且相对资源可解析(self):
+        page = self.root / "page.html"
+        page.write_bytes('<link rel="stylesheet" href="style.css"><h1>标题</h1>'.encode("utf-8"))
+        (self.root / "style.css").write_bytes(b"h1{color:red}")
+        (self.root / "pic.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+        base = self.fs_url(page)
+        r = self.get(base)
+        self.assertEqual(r.headers["Content-Type"], "text/html; charset=utf-8")
+        self.assertIn("sandbox", r.headers["Content-Security-Policy"])
+        self.assertEqual(r.headers["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(r.headers["Cache-Control"], "no-store")
+        self.assertIn("<h1>标题</h1>", r.read().decode("utf-8"))
+        # 浏览器按文档 URL 解析相对资源；服务端从 /fs/ 路径还原同目录文件
+        css_url = urllib.parse.urljoin(base, "style.css")
+        r = self.get(css_url)
+        self.assertEqual(r.headers["Content-Type"], "text/css; charset=utf-8")
+        self.assertEqual(r.read(), b"h1{color:red}")
+        r = self.get(urllib.parse.urljoin(base, "pic.png"))
+        self.assertEqual(r.headers["Content-Type"], "image/png")
+        self.assertEqual(r.read(), b"\x89PNG\r\n\x1a\n")
+        # svg 作为资源给正确类型，但直接打开时不执行脚本
+        (self.root / "icon.svg").write_bytes(b'<svg xmlns="http://www.w3.org/2000/svg"/>')
+        r = self.get(self.fs_url(self.root / "icon.svg"))
+        self.assertEqual(r.headers["Content-Type"], "image/svg+xml")
+        self.assertEqual(r.headers["Content-Security-Policy"], "sandbox")
+
+    def test_fs_字体与二进制原样下发(self):
+        # 字体是二进制资源：不能走 decode_text 转码，否则字节被改写、字体加载失败
+        font = self.root / "font.woff2"
+        font_bytes = b"\x00\x01\x02\xffwoff2data"
+        font.write_bytes(font_bytes)
+        r = self.get(self.fs_url(font))
+        self.assertEqual(r.headers["Content-Type"], "font/woff2")
+        self.assertEqual(r.headers["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(r.read(), font_bytes)
+        blob = self.root / "blob.bin"
+        blob.write_bytes(b"\x00\xff\x00\x01")
+        r = self.get(self.fs_url(blob))
+        self.assertEqual(r.headers["Content-Type"], "application/octet-stream")
+        self.assertEqual(r.read(), b"\x00\xff\x00\x01")
+
+    def test_fs_trusted_去掉沙箱(self):
+        page = self.root / "trusted.html"
+        page.write_bytes(b"<p>trusted</p>")
+        url = self.fs_url(page)
+        r = self.get(url)
+        self.assertIn("sandbox", r.headers["Content-Security-Policy"])
+        r = self.get(url + "?trusted=1")
+        self.assertNotIn("Content-Security-Policy", r.headers)
+        self.assertEqual(r.read(), b"<p>trusted</p>")
+        # 非 HTML 资源不受 trusted 影响
+        (self.root / "plain.css").write_bytes(b"a{}")
+        r = self.get(self.fs_url(self.root / "plain.css") + "?trusted=1")
+        self.assertEqual(r.headers["Content-Type"], "text/css; charset=utf-8")
+
+    def test_fs_超过渲染上限返回413(self):
+        css = self.root / "big.css"
+        css.write_bytes(b"x" * 20)
+        with patch.object(fileview, "TEXT_HEAD_BYTES", 10):
+            with self.assertRaises(HTTPError) as ctx:
+                self.get(self.fs_url(css))
+            self.assertEqual(ctx.exception.code, 413)
+        # /file 的源码预览仍是截断而不是报错
+        r = self.get("/file?path=" + urllib.parse.quote(str(css)))
+        self.assertEqual(r.status, 200)
+
+    def test_fs_转码与错误路径(self):
+        gbk = self.root / "gbk page.html"
+        gbk.write_bytes('<p>中文页面</p>'.encode("gb18030"))
+        r = self.get(self.fs_url(gbk))
+        self.assertEqual(r.read().decode("utf-8"), '<p>中文页面</p>')
+        for path, code in [("relative/x.html", 400), (str(self.root / "nope.html"), 404),
+                           (str(self.root), 400)]:
+            with self.assertRaises(HTTPError) as ctx:
+                self.get(self.fs_url(path))
+            self.assertEqual(ctx.exception.code, code)
+        with self.assertRaises(HTTPError) as ctx:
+            self.get("/fs/")
+        self.assertEqual(ctx.exception.code, 400)
 
     def test_view_预览壳(self):
         for q in ("", "?path=" + urllib.parse.quote(str(self.root / "doc.md"))):

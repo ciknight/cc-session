@@ -2792,6 +2792,8 @@ test("文件预览链接解析纯函数", () => {
   assert.equal(b.run(`localPathFromHref("../x.md", "${cwd}")`), "F:/code/x.md");
   assert.equal(b.run(`localPathFromHref("F:\\\\code\\\\x.md", "${cwd}")`), "F:/code/x.md");
   assert.equal(b.run(`localPathFromHref("file:///F:/code/x.md", "${cwd}")`), "F:/code/x.md");
+  assert.equal(b.run(`localPathFromHref("file://server/share/x.md", "${cwd}")`), "//server/share/x.md");
+  assert.equal(b.run(`localPathFromHref("file:///home/u/x.md", "${cwd}")`), "/home/u/x.md");
   assert.equal(b.run(`localPathFromHref("https://a.b/c", "${cwd}")`), null);
   assert.equal(b.run(`localPathFromHref("#anchor", "${cwd}")`), null);
   assert.equal(b.run(`localPathFromHref("//cdn.example/x", "${cwd}")`), null);
@@ -2808,6 +2810,67 @@ test("文件预览链接解析纯函数", () => {
   assert.equal(b.run('routeFileUrl([{cwd:"F:/code/proj"}], "F:/code/proj/docs/a/b.md")'), null);
   assert.equal(b.run('routeFileUrl([{cwd:"F:/code/proj"}], "F:/other/s/x.md")'), null);
   assert.equal(b.run('routeFileUrl([{cwd:"F:/code/proj"}], "F:/code/proj/s/")'), null);
+});
+
+test("inline code 中的完整路径解析为预览链接", () => {
+  const b = boot();
+  const cwd = "F:/code/proj";
+  assert.equal(b.run(`codePathFromText("F:\\\\code\\\\LiveGameLauncher-overlay-mockups\\\\sc1-gift-feed-placement.png", "${cwd}")`),
+    "F:/code/LiveGameLauncher-overlay-mockups/sc1-gift-feed-placement.png");
+  assert.equal(b.run(`codePathFromText("F:\\\\code\\\\a.png#L12-L20", "${cwd}")`), "F:/code/a.png");
+  assert.equal(b.run(`codePathFromText("F:\\\\code\\\\a.py:42", "${cwd}")`), "F:/code/a.py");
+  assert.equal(b.run(`codePathFromText("file:///F:/code/x.md", "${cwd}")`), "F:/code/x.md");
+  assert.equal(b.run(`codePathFromText("file://server/share/x.png", "${cwd}")`), "//server/share/x.png");
+  assert.equal(b.run(`codePathFromText("file:///home/u/x.png", "${cwd}")`), "/home/u/x.png");
+  assert.equal(b.run(`codePathFromText("\\\\\\\\srv\\\\share\\\\x.png", "${cwd}")`), "//srv/share/x.png");
+  assert.equal(b.run(`codePathFromText("/home/u/x.png", "${cwd}")`), "/home/u/x.png");
+  assert.equal(b.run(`codePathFromText("./docs/x.md", "${cwd}")`), "F:/code/proj/docs/x.md");
+  assert.equal(b.run(`codePathFromText("../x.md", "${cwd}")`), "F:/code/x.md");
+  assert.equal(b.run(`codePathFromText("F:\\\\code\\\\my file.png", "${cwd}")`),
+    "F:/code/my file.png");
+  // 普通代码片段、mime、无扩展名、协议 URL 不动
+  for(const s of ["text/html", "docs/x.md", "F:\\\\code\\\\x", "https://a.b/c.png",
+                  "`F:\\\\code\\\\a.png`", "F:\\\\code\\\\\${name}.png", "file:foo.png", "()"]){
+    assert.equal(b.run(`codePathFromText(${JSON.stringify(s)}, "${cwd}")`), null, s);
+  }
+  assert.equal(b.run('codePathFromText("./x.md", "")'), null);
+});
+
+test("rewriteCodeFileLinks 包裹灰底路径且跳过代码块/已有链接", () => {
+  const b = boot();
+  const made = [];
+  b.context.document.createElement = tag => {
+    const a = {tagName: tag.toUpperCase(), attrs: {}, children: [],
+      setAttribute(n, v){ this.attrs[n] = String(v); }, appendChild(c){ this.children.push(c); }};
+    made.push(a);
+    return a;
+  };
+  const mk = (text, near) => ({tagName: "CODE", textContent: text, children: [],
+    closest: sel => (near && near.indexOf(sel) >= 0 ? {} : null)});
+  const linkable = mk("F:\\code\\a.png");
+  const nearPre = mk("F:\\code\\a.png", ["pre"]);
+  const inAnchor = mk("F:\\code\\a.png", ["a"]);
+  const plain = mk("text/html");
+  b.run('__codes=[]; __parent={inserted:[], insertBefore(a,c){this.inserted.push([a,c]);}}');
+  b.context.__codes = [linkable, nearPre, inAnchor, plain];
+  for(const c of b.context.__codes) c.parentNode = b.context.__parent;
+  b.run('rewriteCodeFileLinks({querySelectorAll:()=>__codes}, "F:/code/proj")');
+  assert.equal(made.length, 1);
+  assert.equal(made[0].tagName, "A");
+  assert.equal(made[0].className, "filelink");
+  assert.equal(made[0].attrs.href, "/view?path=" + encodeURIComponent("F:/code/a.png"));
+  assert.equal(made[0].attrs.target, "_blank");
+  assert.equal(made[0].attrs.rel, "noopener");
+  assert.equal(made[0].title, "F:/code/a.png");
+  assert.deepEqual(made[0].children, [linkable]);
+  assert.equal(b.context.__parent.inserted.length, 1);
+  assert.equal(b.context.__parent.inserted[0][1], linkable);
+  // 无 cwd 时不动
+  made.length = 0;
+  b.context.__parent.inserted.length = 0;
+  b.run('rewriteCodeFileLinks({querySelectorAll:()=>__codes}, "")');
+  assert.equal(made.length, 0);
+  assert.equal(b.context.__parent.inserted.length, 0);
 });
 
 test("looksLikeFileName 区分文件名与会话 ID", () => {

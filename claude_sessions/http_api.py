@@ -109,9 +109,11 @@ def make_handler(mon, refresh_interval):
             body = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode()
             self._raw(body, code)
 
-        def _raw(self, body, code=200, ctype="application/json; charset=utf-8"):
+        def _raw(self, body, code=200, ctype="application/json; charset=utf-8", headers=()):
             self.send_response(code)
             self.send_header("Content-Type", ctype)
+            for name, value in headers:
+                self.send_header(name, value)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -162,6 +164,8 @@ def make_handler(mon, refresh_interval):
                 return self._json({"starred": starred, "revision": revision})
             if u.path == "/file":
                 return self._file_endpoint(u)
+            if u.path.startswith("/fs/"):
+                return self._fs_endpoint(u)
             if u.path == "/view":
                 return self._preview()
             if u.path in ("/", "/pending", "/hosted") or u.path.startswith("/p/"):
@@ -694,6 +698,18 @@ def make_handler(mon, refresh_interval):
                 return self._json(h.info())
             self._json({"error": "not found"}, 404)
 
+        def _resolve_file_path(self, raw):
+            # /file 与 /fs 共用的路径校验；失败返回 (None, (错误消息, 状态码))
+            fp = Path(raw)
+            if not fp.is_absolute():
+                return None, ("path 必须是绝对路径", 400)
+            fp = fp.resolve()
+            if not fp.exists():
+                return None, ("文件不存在", 404)
+            if not fp.is_file():
+                return None, ("path 不是普通文件", 400)
+            return fp, None
+
         def _file_endpoint(self, u):
             # /file?path=<绝对路径>[&meta=1]：预览页内容/元信息与会话链接共用。
             # query 里的 + 会被 parse_qs 当成空格，文件名可能真含 +，先保护回来
@@ -701,24 +717,20 @@ def make_handler(mon, refresh_interval):
             raw = (qs.get("path") or [""])[0]
             if not raw:
                 return self._json({"ok": False, "error": "缺少 path 参数"}, 400)
-            fp = Path(raw)
-            if not fp.is_absolute():
-                return self._json({"ok": False, "error": "path 必须是绝对路径"}, 400)
-            fp = fp.resolve()
-            if not fp.exists():
-                return self._json({"ok": False, "error": "文件不存在"}, 404)
-            if not fp.is_file():
-                return self._json({"ok": False, "error": "path 不是普通文件"}, 400)
+            fp, err = self._resolve_file_path(raw)
+            if err:
+                return self._json({"ok": False, "error": err[0]}, err[1])
             kind = fileview.classify_file(fp)
             size = fp.stat().st_size
             if qs.get("meta", ["0"])[0] in ("1", "true"):
                 return self._json({"ok": True, "path": str(fp), "name": fp.name,
                                    "size": size, "kind": kind})
+            no_store = (("Cache-Control", "no-store"),)
             if kind == "image":
                 if size > config.PREVIEW_IMAGE_LIMIT:
                     return self._json({"ok": False, "error": "图片超过预览大小上限"}, 413)
                 ctype = fileview.IMAGE_TYPES.get(fp.suffix.lower(), "application/octet-stream")
-                return self._raw(fp.read_bytes(), ctype=ctype)
+                return self._raw(fp.read_bytes(), ctype=ctype, headers=no_store)
             if kind in ("markdown", "text"):
                 # 只读头部：几十 MB 的日志也不能整读进内存
                 with open(fp, "rb") as f:
@@ -727,12 +739,20 @@ def make_handler(mon, refresh_interval):
                 if len(text) > config.PREVIEW_TEXT_CHARS:
                     text = text[:config.PREVIEW_TEXT_CHARS] + \
                         f"\n\n[已截断：原文件 {size} 字节，完整内容请用「原始内容」下载]"
-                return self._raw(text.encode("utf-8"), ctype="text/plain; charset=utf-8")
+                return self._raw(text.encode("utf-8"),
+                                 ctype="text/plain; charset=utf-8", headers=no_store)
             # 二进制：流式下发并作为附件下载，不整读大文件
+            self._send_stream(fp, "application/octet-stream", size, attachment=True)
+
+        def _send_stream(self, fp, ctype, size, attachment=False, headers=()):
             self.send_response(200)
-            self.send_header("Content-Type", "application/octet-stream")
-            self.send_header("Content-Disposition",
-                             "attachment; filename*=UTF-8''" + quote(fp.name))
+            self.send_header("Content-Type", ctype)
+            self.send_header("Cache-Control", "no-store")
+            if attachment:
+                self.send_header("Content-Disposition",
+                                 "attachment; filename*=UTF-8''" + quote(fp.name))
+            for name, value in headers:
+                self.send_header(name, value)
             self.send_header("Content-Length", str(size))
             self.end_headers()
             with open(fp, "rb") as f:
@@ -741,6 +761,52 @@ def make_handler(mon, refresh_interval):
                     if not chunk:
                         break
                     self.wfile.write(chunk)
+
+        def _fs_endpoint(self, u):
+            # /fs/<绝对路径>：浏览器直接打开原始文件时按真实类型渲染（HTML/CSS/JS/图片）。
+            # 文档 URL 保留目录层级，页面里的相对资源（css/js/图片）因此能按同目录继续走
+            # /fs；/file 仍返回源码文本，供预览页展示。
+            # ?trusted=1 只在预览页“完整渲染”入口使用：去掉沙箱，让 ES module/fetch/
+            # 字体/存储按同源工作（该页面的脚本因此能调用本服务接口，仅限可信文件）。
+            trusted = parse_qs(u.query).get("trusted", ["0"])[0] in ("1", "true")
+            raw = u.path[len("/fs/"):]
+            if not raw:
+                return self._json({"ok": False, "error": "缺少 path"}, 400)
+            fp, err = self._resolve_file_path(raw)
+            if err:
+                return self._json({"ok": False, "error": err[0]}, err[1])
+            size = fp.stat().st_size
+            ctype = fileview.render_content_type(fp)
+            if ctype is None:
+                kind = fileview.classify_file(fp)
+                ctype = ("text/plain; charset=utf-8" if kind in ("markdown", "text")
+                         else "application/octet-stream")
+            # 只有文本型响应走 utf-8 转码；图片/字体/svg/二进制必须原样流式，
+            # 否则 decode_text 会改写字体字节，浏览器加载字体失败
+            if not (ctype.startswith("text/") or ctype.startswith("application/json")):
+                headers = [("X-Content-Type-Options", "nosniff")]
+                if ctype == "image/svg+xml" and not trusted:
+                    headers.append(("Content-Security-Policy", "sandbox"))
+                return self._send_stream(fp, ctype, size, headers=headers)
+            # 渲染模式不做静默截断：超限直接报错，避免半截 HTML/CSS/JS 渲染出错
+            if size > fileview.TEXT_HEAD_BYTES:
+                return self._json({"ok": False, "error": "文件超过渲染大小上限"}, 413)
+            with open(fp, "rb") as f:
+                data = f.read()
+            body = fileview.decode_text(data).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if ctype.startswith("text/html") and not trusted:
+                # 本地服务没有鉴权：默认沙箱渲染，脚本可用但读不到同源 API/存储，
+                # 避免随手打开的 HTML 直接调用 /system/power 这类接口
+                self.send_header("Content-Security-Policy",
+                                 "sandbox allow-scripts allow-forms allow-modals "
+                                 "allow-popups allow-downloads")
+            self.end_headers()
+            self.wfile.write(body)
 
         def _static(self, name):
             # 防目录穿越，只允许 static 目录下的普通文件

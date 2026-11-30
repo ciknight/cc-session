@@ -18,6 +18,7 @@ header{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 16px
          font-size:12px;color:var(--mut);white-space:nowrap}
 .pv-path{color:var(--mut);font-size:12px;word-break:break-all;flex:1;min-width:200px}
 .pv-raw{color:var(--acc);text-decoration:none;white-space:nowrap}
+.pv-trusted{color:#b45309}
 main{max-width:860px;margin:0 auto;padding:20px 16px 60px}
 a{color:var(--acc)}
 pre{background:var(--card);border:1px solid var(--bd);border-radius:8px;padding:12px;margin:0;
@@ -41,6 +42,8 @@ img{max-width:100%;border-radius:8px}
   <span class="pv-chip" id="pv-chip"></span>
   <span class="pv-path" id="pv-path"></span>
   <a class="pv-raw" id="pv-raw" href="#" target="_blank" rel="noopener">原始内容</a>
+  <a class="pv-raw pv-trusted" id="pv-trusted" href="#" target="_blank" rel="noopener" hidden
+     title="去掉沙箱：ES module、fetch、字体与本地存储按同源工作，页面脚本也能调用本服务接口">完整渲染</a>
 </header>
 <main id="pv-main"><p class="pv-err">加载中…</p></main>
 <script>
@@ -48,8 +51,17 @@ img{max-width:100%;border-radius:8px}
   var qs = new URLSearchParams(location.search);
   var path = qs.get("path") || "";
   var fileUrl = "/file?path=" + encodeURIComponent(path);
+  /* 渲染模式 URL：保留目录层级，页面里的相对 css/js/图片才能按同目录继续走 /fs */
+  function fsUrl(p){
+    return "/fs/" + String(p).replace(/\\/g, "/").split("/")
+      .map(encodeURIComponent).join("/");
+  }
   var KIND_ZH = {markdown: "Markdown", text: "文本", image: "图片", binary: "二进制"};
   var main = document.getElementById("pv-main");
+  document.getElementById("pv-trusted").addEventListener("click", function(e){
+    if(!window.confirm("完整渲染会让该页面的脚本以同源运行，可调用本服务的接口（包括重启/关机）。仅对可信文件使用。"))
+      e.preventDefault();
+  });
 
   function esc(s){ return String(s).replace(/[&<>"']/g, function(c){
     return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]; }); }
@@ -82,6 +94,26 @@ img{max-width:100%;border-radius:8px}
     }
     return (unc ? "//" : "") + out.join("/");
   }
+  /* normLocalPath 丢前导斜杠；file URL 里的 POSIX 绝对路径要补回，盘符与 UNC 不补 */
+  function normalizeFileTarget(p){
+    var n = normLocalPath(p);
+    return (p.charAt(0) === "/" && n.charAt(0) !== "/" && !/^[a-z]:\//i.test(n))
+      ? "/" + n : n;
+  }
+  /* file:///F:/x 与 file:///home/x 是路径，file://host/share/x 是 UNC */
+  function fileUrlToLocalPath(u){
+    u = String(u || "");
+    if(/^file:\/{3}/i.test(u))   /* 去掉 scheme 与空 authority，保留根斜杠 */
+      return normalizeFileTarget(decodeMaybe(u.replace(/^file:\/{2}/i, "")));
+    if(/^file:\/{2}/i.test(u)){
+      var rest = decodeMaybe(u.replace(/^file:\/{2}/i, ""));
+      return /^[a-z]:([\\/]|$)/i.test(rest)
+        ? normalizeFileTarget(rest) : normLocalPath("//" + rest);
+    }
+    if(/^file:\//i.test(u))
+      return normalizeFileTarget(decodeMaybe(u.replace(/^file:/i, "")));
+    return null;
+  }
   function localPathFromHref(href, baseDir){
     if(!href || href.charAt(0) === "#") return null;
     var hash = href.indexOf("#");   /* 行锚点 x.md#L892：解码前剥掉，%23 仍是真 # 文件名 */
@@ -91,21 +123,64 @@ img{max-width:100%;border-radius:8px}
     var m = /^([a-z][a-z0-9+.-]*):/i.exec(href);
     if(m){
       if(m[1].toLowerCase() !== "file") return null;
-      return normLocalPath(decodeMaybe(href.replace(/^file:\/{2,3}/i, "")));
+      return fileUrlToLocalPath(href);
     }
     if(href.slice(0, 2) === "//") return null;
     return normLocalPath(baseDir + "/" + decodeMaybe(href));
   }
+  /* inline code 里的完整路径：规则与会话页的 codePathFromText 一致 */
+  function codePathFromText(text, cwd){
+    var s = String(text == null ? "" : text).trim();
+    if(!s || s.length > 400) return null;
+    if(/[\r\n\t`"'<>|$*?{}]/.test(s)) return null;
+    s = s.replace(/#L\d+(?:C\d+)?(?:-L?\d+(?:C\d+)?)?$/i, "")
+         .replace(/:\d+(?:[-,:]\d+)*$/, "");
+    var p, rel = false, posix = false;
+    if(/^file:/i.test(s)){
+      p = fileUrlToLocalPath(s);
+      return p && /\.[A-Za-z][A-Za-z0-9]{0,9}$/.test(p) ? p : null;
+    }
+    if(/^[a-z]:[\\/]/i.test(s)) p = s;
+    else if(/^\\\\[^\\]+\\/.test(s)) p = s;
+    else if(/^\/[^/]/.test(s)){ p = s; posix = true; }
+    else if(/^\.{1,2}[\\/]/.test(s)){ rel = true; p = s; }
+    else return null;
+    if(!/\.[A-Za-z][A-Za-z0-9]{0,9}$/.test(p)) return null;
+    if(rel) return cwd ? normLocalPath(cwd + "/" + p) : null;
+    var abs = normLocalPath(p);
+    return posix && abs.charAt(0) !== "/" ? "/" + abs : abs;
+  }
+  function rewriteCodeFileLinks(root, cwd){
+    if(!root || !cwd || !root.querySelectorAll) return;
+    var codes = root.querySelectorAll("code");
+    for(var i = 0; i < codes.length; i++){
+      var code = codes[i];
+      if(!code || !code.closest || code.closest("a") || code.closest("pre")) continue;
+      if(code.children && code.children.length) continue;
+      var p = codePathFromText(code.textContent, cwd);
+      if(!p || !code.parentNode || !code.parentNode.insertBefore) continue;
+      var a = document.createElement("a");
+      a.setAttribute("href", "/view?path=" + encodeURIComponent(p));
+      a.setAttribute("target", "_blank");
+      a.setAttribute("rel", "noopener");
+      a.title = p;
+      code.parentNode.insertBefore(a, code);
+      a.appendChild(code);
+    }
+  }
   function rewriteLinks(root, baseDir){
     var links = root.querySelectorAll ? root.querySelectorAll("a[href]") : [];
     for(var i = 0; i < links.length; i++){
-      var a = links[i], p = localPathFromHref(a.getAttribute("href"), baseDir);
+      var a = links[i], href = a.getAttribute("href");
+      if(!href || href.indexOf("/view?path=") === 0) continue;
+      var p = localPathFromHref(href, baseDir);
       if(p){
         a.setAttribute("href", "/view?path=" + encodeURIComponent(p));
         a.setAttribute("target", "_blank");
         a.setAttribute("rel", "noopener");
       }
     }
+    rewriteCodeFileLinks(root, baseDir);
   }
 
   function renderHead(meta){
@@ -117,8 +192,20 @@ img{max-width:100%;border-radius:8px}
     chip.textContent = (KIND_ZH[meta.kind] || meta.kind) + " · " + human(meta.size);
     document.getElementById("pv-path").textContent = meta.path;
     var raw = document.getElementById("pv-raw");
-    raw.href = fileUrl;
-    if(meta.kind === "binary") raw.textContent = "下载";
+    var trusted = document.getElementById("pv-trusted");
+    // HTML 走渲染模式（真实 Content-Type），其余仍给源码文本/下载
+    if(meta.kind === "text" && /\.html?$/i.test(meta.name)){
+      raw.href = fsUrl(meta.path);
+      raw.textContent = "渲染预览";
+      raw.title = "沙箱渲染：脚本可运行，但不能访问本服务同源接口";
+      trusted.hidden = false;
+      trusted.href = fsUrl(meta.path) + "?trusted=1";
+    }else{
+      raw.href = fileUrl;
+      raw.textContent = meta.kind === "binary" ? "下载" : "原始内容";
+      raw.title = "";
+      trusted.hidden = true;
+    }
   }
 
   function render(meta){

@@ -85,6 +85,9 @@ h4,h5{margin:10px 0 2px;font-size:12px;color:var(--mut);font-weight:600;text-tra
 .abody pre{background:var(--card2);border:1px solid var(--bd);border-radius:6px;padding:8px 10px;overflow-x:auto;font-size:12.5px}
 .abody code{font-family:ui-monospace,monospace;font-size:12.5px;background:var(--card2);padding:0 3px;border-radius:4px}
 .abody pre code{background:none;padding:0}
+.abody a.filelink{text-decoration:none;color:inherit}
+.abody a.filelink code{color:var(--acc);cursor:pointer}
+.abody a.filelink:hover code{text-decoration:underline}
 .abody p{margin:4px 0}
 .abody h1,.abody h2,.abody h3{font-size:15px;margin:8px 0 4px}
 .abody table{border-collapse:collapse}.abody td,.abody th{border:1px solid var(--bd);padding:2px 8px;font-size:13px}
@@ -865,6 +868,27 @@ function normLocalPath(p){
 function decodeMaybe(s){
   try{ return decodeURIComponent(s); }catch(e){ return s; }
 }
+// normLocalPath 丢前导斜杠；file URL 里的 POSIX 绝对路径要补回，盘符与 UNC 不补
+function normalizeFileTarget(p){
+  const n = normLocalPath(p);
+  return (p.charAt(0) === "/" && n.charAt(0) !== "/" && !/^[a-z]:\//i.test(n))
+    ? "/" + n : n;
+}
+// file URL → 本地路径：file:///F:/x 与 file:///home/x 是路径，file://host/share/x 是 UNC；
+// 其他非标准 file: 形式（file:foo.png）返回 null
+function fileUrlToLocalPath(u){
+  u = String(u || "");
+  if(/^file:\/{3}/i.test(u))   // file:///home/x → 去掉 scheme 与空 authority，保留根斜杠
+    return normalizeFileTarget(decodeMaybe(u.replace(/^file:\/{2}/i, "")));
+  if(/^file:\/{2}/i.test(u)){
+    const rest = decodeMaybe(u.replace(/^file:\/{2}/i, ""));
+    return /^[a-z]:([\\/]|$)/i.test(rest)
+      ? normalizeFileTarget(rest) : normLocalPath("//" + rest);
+  }
+  if(/^file:\//i.test(u))
+    return normalizeFileTarget(decodeMaybe(u.replace(/^file:/i, "")));
+  return null;
+}
 // 把消息里的 <a href> 解析成本地绝对路径；非本地路径（http/锚点/协议相对）返回 null。
 // md 链接里的 %20 等百分号转义还原成真实文件名；GitHub 风格行锚点（x.md#L892）
 // 在解码前剥掉，否则 #L892 会被当成文件名的一部分（写成 %23 的真 # 文件名仍可还原）
@@ -877,7 +901,7 @@ function localPathFromHref(href, cwd){
   const m = /^([a-z][a-z0-9+.-]*):/i.exec(href);
   if(m){
     if(m[1].toLowerCase() !== "file") return null;
-    return normLocalPath(decodeMaybe(href.replace(/^file:\/{2,3}/i, "")));
+    return fileUrlToLocalPath(href);
   }
   if(href.slice(0, 2) === "//") return null;
   return normLocalPath(cwd + "/" + decodeMaybe(href));
@@ -909,18 +933,69 @@ function sessionFileRedirectUrl(sid){
   if(sessions.some(s => s && s.id === sid)) return null;
   return viewFileUrl(normLocalPath(view.project + "/" + sid));
 }
+// inline code 里的本地路径（AI 常把完整路径写成 `F:\code\a.png`）同样可点：
+// 只认明确的绝对路径与 ./ ../ 相对路径，普通相对路径和 text/html 这类片段不处理，
+// 避免把代码里的词当文件；尾部行号（:12 / #L12-L20）随引用一起剥掉。
+function codePathFromText(text, cwd){
+  let s = String(text == null ? "" : text).trim();
+  if(!s || s.length > 400) return null;
+  if(/[\r\n\t`"'<>|$*?{}]/.test(s)) return null;
+  s = s.replace(/#L\d+(?:C\d+)?(?:-L?\d+(?:C\d+)?)?$/i, "")
+       .replace(/:\d+(?:[-,:]\d+)*$/, "");
+  let p, rel = false, posix = false;
+  if(/^file:/i.test(s)){
+    p = fileUrlToLocalPath(s);
+    if(!p || !/\.[A-Za-z][A-Za-z0-9]{0,9}$/.test(p)) return null;
+    return p;
+  }
+  else if(/^[a-z]:[\\/]/i.test(s)) p = s;
+  else if(/^\\\\[^\\]+\\/.test(s)) p = s;
+  else if(/^\/[^/]/.test(s)){ p = s; posix = true; }
+  else if(/^\.{1,2}[\\/]/.test(s)){ rel = true; p = s; }
+  else return null;
+  if(!/\.[A-Za-z][A-Za-z0-9]{0,9}$/.test(p)) return null;
+  if(rel) return cwd ? normLocalPath(cwd + "/" + p) : null;
+  // normLocalPath 以段拼接产出，POSIX 绝对路径要补回根斜杠
+  const abs = normLocalPath(p);
+  return posix && abs.charAt(0) !== "/" ? "/" + abs : abs;
+}
+// 把灰底的路径 code 包进 /view 链接：<code> 原地搬进 <a>，保留原有背景样式；
+// 代码块与已是链接的 code 跳过，重复调用幂等（处理后 code 的祖先就是 a）
+function rewriteCodeFileLinks(node, cwd){
+  if(!node || !cwd || !node.querySelectorAll) return;
+  for(const code of node.querySelectorAll("code")){
+    if(!code || !code.closest) continue;
+    if(code.closest("a") || code.closest("pre")) continue;
+    if(code.children && code.children.length) continue;
+    const p = codePathFromText(code.textContent, cwd);
+    const parent = code.parentNode;
+    if(!p || !parent || !parent.insertBefore) continue;
+    const a = document.createElement("a");
+    a.className = "filelink";
+    a.setAttribute("href", viewFileUrl(p));
+    a.setAttribute("target", "_blank");
+    a.setAttribute("rel", "noopener");
+    a.title = p;
+    parent.insertBefore(a, code);
+    a.appendChild(code);
+  }
+}
 // 消息组节点内的本地文件链接重写为 /view 预览、新标签打开；
 // 用 getAttribute 取原始 href（浏览器属性会解析成绝对 URL），无 DOM 原语的环境静默跳过
 function rewriteConvLinks(node, cwd){
   if(!node || !cwd || !node.querySelectorAll) return;
   for(const a of node.querySelectorAll("a[href]")){
-    const p = localPathFromHref(a.getAttribute("href"), cwd);
+    const href = a.getAttribute("href");
+    // 已重写过的预览链接不再参与（/view?path= 以 / 开头，会再被拼到 cwd 上）
+    if(!href || href.indexOf("/view?path=") === 0) continue;
+    const p = localPathFromHref(href, cwd);
     if(p){
       a.setAttribute("href", viewFileUrl(p));
       a.setAttribute("target", "_blank");
       a.setAttribute("rel", "noopener");
     }
   }
+  rewriteCodeFileLinks(node, cwd);
 }
 function sameProject(a, b){ return !!a && !!b && normPath(a) === normPath(b); }
 function projectUrlPath(cwd){
