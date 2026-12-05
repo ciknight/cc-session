@@ -105,9 +105,9 @@ def make_handler(mon, refresh_interval):
                 path = getattr(self, "path", None) or getattr(self, "requestline", "?")
                 print(f"[http] {self.command} {path} -> {code}", flush=True)
 
-        def _json(self, obj, code=200):
+        def _json(self, obj, code=200, headers=()):
             body = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode()
-            self._raw(body, code)
+            self._raw(body, code, headers=headers)
 
         def _raw(self, body, code=200, ctype="application/json; charset=utf-8", headers=()):
             self.send_response(code)
@@ -723,8 +723,12 @@ def make_handler(mon, refresh_interval):
             kind = fileview.classify_file(fp)
             size = fp.stat().st_size
             if qs.get("meta", ["0"])[0] in ("1", "true"):
-                return self._json({"ok": True, "path": str(fp), "name": fp.name,
-                                   "size": size, "kind": kind})
+                meta = {"ok": True, "path": str(fp), "name": fp.name,
+                        "size": size, "kind": kind}
+                if kind == "media":
+                    # 预览页据此选 <video>/<audio>；与 /fs 的应答类型同源
+                    meta["mime"] = fileview.render_content_type(fp)
+                return self._json(meta)
             no_store = (("Cache-Control", "no-store"),)
             if kind == "image":
                 if size > config.PREVIEW_IMAGE_LIMIT:
@@ -745,22 +749,49 @@ def make_handler(mon, refresh_interval):
             self._send_stream(fp, "application/octet-stream", size, attachment=True)
 
         def _send_stream(self, fp, ctype, size, attachment=False, headers=()):
-            self.send_response(200)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Cache-Control", "no-store")
-            if attachment:
-                self.send_header("Content-Disposition",
-                                 "attachment; filename*=UTF-8''" + quote(fp.name))
-            for name, value in headers:
-                self.send_header(name, value)
-            self.send_header("Content-Length", str(size))
-            self.end_headers()
-            with open(fp, "rb") as f:
-                while True:
-                    chunk = f.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    self.wfile.write(chunk)
+            # 音视频拖进度条、下载工具断点续传都靠 Range：命中给 206 切片，
+            # 没带或不支持（多段等）给整文件，越界回 416。Content-Range 的起止
+            # 必须与请求一致——Safari 的请求总带结束位置，对不上就拒绝播放
+            start, end = 0, size - 1
+            # 重复的 Range 头行按 RFC 9110 等价于逗号列表（多段），同样按不支持处理
+            ranges = self.headers.get_all("Range") or []
+            try:
+                rng = fileview.parse_range(ranges[0] if len(ranges) == 1 else None, size)
+            except fileview.RangeNotSatisfiable:
+                return self._json({"ok": False, "error": "Range 超出文件长度"}, 416,
+                                  headers=[("Content-Range", f"bytes */{size}"),
+                                           ("Accept-Ranges", "bytes")])
+            if rng:
+                start, end = rng
+            try:
+                self.send_response(206 if rng else 200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Accept-Ranges", "bytes")
+                if rng:
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                if attachment:
+                    self.send_header("Content-Disposition",
+                                     "attachment; filename*=UTF-8''" + quote(fp.name))
+                for name, value in headers:
+                    self.send_header(name, value)
+                self.send_header("Content-Length", str(end - start + 1))
+                self.end_headers()
+                with open(fp, "rb") as f:
+                    f.seek(start)
+                    remaining = end - start + 1
+                    while remaining > 0:
+                        chunk = f.read(min(1024 * 1024, remaining))
+                        if not chunk:
+                            break    # 文件在 stat 之后被截断，连接随长度不符中断
+                        remaining -= len(chunk)
+                        self.wfile.write(chunk)
+            except OSError:
+                # 客户端中途断开（浏览器 seek 会掐掉旧请求），响应头或正文写到一半
+                # 都落到这里：Windows 上是 ConnectionAbortedError，其他平台多为
+                # BrokenPipeError/ConnectionResetError。同一个 try 也包住了打开与读取：
+                # 文件在 stat 之后被删除或截断时响应头已发出，只能随连接中断结束
+                pass
 
         def _fs_endpoint(self, u):
             # /fs/<绝对路径>：浏览器直接打开原始文件时按真实类型渲染（HTML/CSS/JS/图片）。

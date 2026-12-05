@@ -24,6 +24,8 @@ a{color:var(--acc)}
 pre{background:var(--card);border:1px solid var(--bd);border-radius:8px;padding:12px;margin:0;
     overflow:auto;font:12.5px/1.5 ui-monospace,Consolas,monospace;white-space:pre-wrap;word-break:break-word}
 img{max-width:100%;border-radius:8px}
+video{display:block;max-width:100%;max-height:calc(100vh - 120px);margin:0 auto;border-radius:8px;background:#000}
+audio{display:block;width:100%;max-width:640px;margin:60px auto 0}
 .md h1,.md h2,.md h3,.md h4{line-height:1.3;margin:1.2em 0 .5em}
 .md h1{font-size:1.55em}.md h2{font-size:1.3em}.md h3{font-size:1.12em}
 .md code{background:var(--card2);padding:1px 5px;border-radius:4px;font:12.5px/1.5 ui-monospace,Consolas,monospace}
@@ -56,7 +58,7 @@ img{max-width:100%;border-radius:8px}
     return "/fs/" + String(p).replace(/\\/g, "/").split("/")
       .map(encodeURIComponent).join("/");
   }
-  var KIND_ZH = {markdown: "Markdown", text: "文本", image: "图片", binary: "二进制"};
+  var KIND_ZH = {markdown: "Markdown", text: "文本", image: "图片", media: "音视频", binary: "二进制"};
   var main = document.getElementById("pv-main");
   document.getElementById("pv-trusted").addEventListener("click", function(e){
     if(!window.confirm("完整渲染会让该页面的脚本以同源运行，可调用本服务的接口（包括重启/关机）。仅对可信文件使用。"))
@@ -183,13 +185,20 @@ img{max-width:100%;border-radius:8px}
     rewriteCodeFileLinks(root, baseDir);
   }
 
+  /* 类型 chip：音视频按 mime 细分视频/音频 */
+  function kindLabel(meta){
+    // 没拿到 mime 时退回笼统的「音视频」
+    if(meta.kind !== "media" || !meta.mime) return KIND_ZH[meta.kind] || meta.kind;
+    return /^audio\//i.test(meta.mime) ? "音频" : "视频";
+  }
+
   function renderHead(meta){
     var head = document.getElementById("pv-head");
     head.hidden = false;
     document.title = meta.name + " · 文件预览";
     document.getElementById("pv-name").textContent = meta.name;
     var chip = document.getElementById("pv-chip");
-    chip.textContent = (KIND_ZH[meta.kind] || meta.kind) + " · " + human(meta.size);
+    chip.textContent = kindLabel(meta) + " · " + human(meta.size);
     document.getElementById("pv-path").textContent = meta.path;
     var raw = document.getElementById("pv-raw");
     var trusted = document.getElementById("pv-trusted");
@@ -202,10 +211,36 @@ img{max-width:100%;border-radius:8px}
       trusted.href = fsUrl(meta.path) + "?trusted=1";
     }else{
       raw.href = fileUrl;
-      raw.textContent = meta.kind === "binary" ? "下载" : "原始内容";
+      raw.textContent = (meta.kind === "binary" || meta.kind === "media") ? "下载" : "原始内容";
       raw.title = "";
       trusted.hidden = true;
     }
+  }
+
+  /* 音视频：播放器走 /fs（真实 MIME、支持 Range，可拖进度条）；浏览器解不了码
+     （Safari 开 Ogg、Firefox 开 QuickTime 等）或读取失败时回退成提示与下载 */
+  function renderMedia(meta){
+    if(meta.size === 0){
+      // 文件刚建出来还在写（如 AI 正在生成）：建了播放器也只会报「无法播放」
+      main.innerHTML = '<div class="pv-bin">文件为空（可能尚未写入完成），稍后刷新页面再试。'
+        + '<a href="' + esc(fileUrl) + '" target="_blank" rel="noopener">下载原始文件</a></div>';
+      return;
+    }
+    var isAudio = /^audio\//i.test(meta.mime || "");
+    var el = document.createElement(isAudio ? "audio" : "video");
+    el.controls = true;
+    el.preload = "metadata";     // 打开页面不立刻整片下载
+    if(!isAudio) el.setAttribute("playsinline", "");   // iPhone 上点播放不强制全屏
+    el.addEventListener("error", function(){
+      var code = el.error && el.error.code;
+      main.innerHTML = '<div class="pv-bin">'
+        + esc(code === 2 ? "读取文件失败" : "当前浏览器无法播放该格式")
+        + "（" + esc(meta.mime || "") + '）。<a href="' + esc(fileUrl)
+        + '" target="_blank" rel="noopener">下载原始文件</a></div>';
+    });
+    main.innerHTML = "";
+    main.appendChild(el);
+    el.src = fsUrl(meta.path);
   }
 
   function render(meta){
@@ -213,6 +248,10 @@ img{max-width:100%;border-radius:8px}
     var baseDir = meta.path.replace(/[\\/][^\\/]*$/, "");
     if(meta.kind === "image"){
       main.innerHTML = '<img alt="' + esc(meta.name) + '" src="' + esc(fileUrl) + '">';
+      return;
+    }
+    if(meta.kind === "media"){
+      renderMedia(meta);
       return;
     }
     if(meta.kind === "binary"){

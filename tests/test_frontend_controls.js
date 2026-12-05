@@ -3284,3 +3284,83 @@ test('子代理会话只读：不装配发送框，可返回父会话', async ()
   b.node('openparent').onclick();
   assert.equal(b.run('view.session'), 'parent');
 });
+
+// 预览页（templates/preview.html）是自执行 IIFE：只注入它用到的最小 DOM
+const previewHtml = fs.readFileSync(path.join(__dirname, '../templates/preview.html'), 'utf8');
+const settle = async () => { for(let i=0;i<30;i++) await Promise.resolve(); };
+function bootPreview(meta){
+  const source = previewHtml.match(/<script>([\s\S]*?)<\/script>/)[1].replace(/\r\n/g, '\n');
+  const nodes = new Map(), created = [];
+  const node = id => {
+    if (!nodes.has(id)) nodes.set(id, {textContent:'', hidden:true, href:'#', title:'',
+      addEventListener(){}, appendChild(child){this.child = child;}});
+    const el = nodes.get(id);
+    if (!el.trackHTML) { let markup = ''; Object.defineProperty(el, 'innerHTML',
+      {get: () => markup, set: value => {markup = value;}}); el.trackHTML = true; }
+    return el;
+  };
+  const context = vm.createContext({document:{
+      getElementById:node, title:'',
+      createElement:tag=>{const el = {tagName:tag.toUpperCase(), attrs:{}, listeners:{},
+        setAttribute(n, v){this.attrs[n] = v;},
+        addEventListener(type, listener){(this.listeners[type] ||= []).push(listener);}};
+        created.push(el); return el;},
+    }, window:{confirm:()=>true}, location:{search:'?path=' + encodeURIComponent(meta.path)},
+    URLSearchParams, fetch:async () => ({ok:true, status:200, json:async () => meta}), console});
+  vm.runInContext(source, context);
+  return {node, created};
+}
+
+test('预览页：音视频用 video/audio 内联播放，src 走 /fs 并保留真实文件名', async () => {
+  const b = bootPreview({ok:true, kind:'media', mime:'video/mp4', name:'a b+1.mp4',
+    size:5000000, path:'F:\\v\\a b+1.mp4'});
+  await settle();
+  const [video] = b.created;
+  assert.equal(video.tagName, 'VIDEO');
+  assert.equal(video.src, '/fs/F%3A/v/a%20b%2B1.mp4');
+  assert.equal(video.controls, true);
+  assert.equal(video.preload, 'metadata');
+  assert.ok('playsinline' in video.attrs);
+  assert.equal(b.node('pv-main').child, video);
+  assert.equal(b.node('pv-raw').textContent, '下载');
+  assert.match(b.node('pv-chip').textContent, /^视频 · /);
+
+  const a = bootPreview({ok:true, kind:'media', mime:'audio/mpeg', name:'t.mp3',
+    size:1, path:'F:\\v\\t.mp3'});
+  await settle();
+  const [audio] = a.created;
+  assert.equal(audio.tagName, 'AUDIO');
+  assert.equal(audio.src, '/fs/F%3A/v/t.mp3');
+  assert.equal('playsinline' in audio.attrs, false);
+  assert.match(a.node('pv-chip').textContent, /^音频 · /);
+});
+
+test('预览页：浏览器解不了码或读取失败时回退为提示与下载链接', async () => {
+  for (const [code, text] of [[4, '无法播放'], [3, '无法播放'], [2, '读取文件失败']]) {
+    const b = bootPreview({ok:true, kind:'media', mime:'video/quicktime', name:'c.mov',
+      size:1, path:'F:\\v\\c.mov'});
+    await settle();
+    const [video] = b.created;
+    video.error = {code};
+    for (const listener of video.listeners.error) listener();
+    assert.match(b.node('pv-main').innerHTML, new RegExp(text));
+    assert.match(b.node('pv-main').innerHTML, /href="\/file\?path=F%3A%5Cv%5Cc\.mov"/);
+    assert.equal(b.node('pv-raw').textContent, '下载');
+  }
+});
+
+test('预览页：空的媒体文件不建播放器，直接说明文件为空', async () => {
+  // AI 刚建出文件还在写：浏览器只会报「无法播放」，对不上真实原因
+  const b = bootPreview({ok:true, kind:'media', mime:'video/mp4', name:'empty.mp4',
+    size:0, path:'F:\\v\\empty.mp4'});
+  await settle();
+  assert.equal(b.created.length, 0);
+  assert.match(b.node('pv-main').innerHTML, /文件为空/);
+  assert.match(b.node('pv-main').innerHTML, /href="\/file\?path=F%3A%5Cv%5Cempty\.mp4"/);
+});
+
+test('预览页：meta 缺少 mime 时类型 chip 回落到「音视频」', async () => {
+  const b = bootPreview({ok:true, kind:'media', name:'x.mp4', size:10, path:'F:\\v\\x.mp4'});
+  await settle();
+  assert.match(b.node('pv-chip').textContent, /^音视频 · /);
+});

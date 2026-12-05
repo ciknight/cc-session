@@ -36,7 +36,7 @@ uv run monitor.py --webhook http://localhost:3000/hook
 - `interactions.py` — `Interaction` 与审批预览；`system.py` — 系统采样、电源与推迟睡眠；
   `orphans.py` — 托管残留进程观察；`commands.py` — slash 命令扫描；
   `prompts.py` — 常用提示词模板的服务端 JSON 存储（原子写、mtime 自动重载、数量/长度/字符校验）；
-  `fileview.py` — 文件预览的分类与文本解码（BOM/UTF-16 启发 → utf-8 → gb18030 回退）；
+  `fileview.py` — 文件预览的分类、文本解码（BOM/UTF-16 启发 → utf-8 → gb18030 回退）与单段 Range 解析；
   `util.py` — 纯工具函数；`config.py` — 路径与可调常量；
   `hook.py` — hook 客户端；`app.py` — CLI 入口与完整用法文档
 
@@ -78,11 +78,11 @@ uv run monitor.py --webhook http://localhost:3000/hook
 3. **HTTP 层**（`make_handler`，`ThreadingHTTPServer` + `BaseHTTPRequestHandler`）：
    `GET /` 渲染看板模板，`/sessions`、`/sessions/<id>`、`/sessions/<id>/messages` 返回 JSON，
    `/events` 是 SSE 流（连接先发 `snapshot`，随后推增量），`/static/` 提供静态文件。
-   `GET /view?path=<绝对路径>` 渲染独立预览页（`preview.html`：md 渲染/文本/图片，
-   页内相对链接按被预览文件所在目录继续跳 `/view`）；`GET /file?path=` 按类型返回
-   文件内容，`&meta=1` 只回元信息（`fileview.classify_file` 四类；文本截断
+   `GET /view?path=<绝对路径>` 渲染独立预览页（`preview.html`：md 渲染/文本/图片/
+   音视频内联播放，页内相对链接按被预览文件所在目录继续跳 `/view`）；`GET /file?path=` 按类型返回
+   文件内容，`&meta=1` 只回元信息（`fileview.classify_file` 五类，音视频为 `media`、附 `mime`；文本截断
    `config.PREVIEW_TEXT_CHARS`、只读头部字节，图片限 `config.PREVIEW_IMAGE_LIMIT`，
-   svg 按文本防同源脚本，二进制流式下发带附件头；query 里的 `+` 先还原成
+   svg 按文本防同源脚本，二进制与音视频流式下发带附件头（「下载」入口）；query 里的 `+` 先还原成
    `%2B` 再 parse_qs，文件名里的真实 `+` 不被吞成空格）。
    HTML 文件的预览页“渲染预览”入口改走 `GET /fs/<绝对路径>`：文档 URL 保留目录层级，
    按扩展名返回真实 Content-Type（`fileview.render_content_type`：html/css/js/json/
@@ -93,6 +93,14 @@ uv run monitor.py --webhook http://localhost:3000/hook
    ES module/fetch/字体/localStorage 按同源工作，页面脚本也能调用本服务接口。
    渲染响应带 `Cache-Control: no-store`；文本超过 `TEXT_HEAD_BYTES` 返回 413
    （渲染模式不静默截断，否则只加载半截 HTML/CSS/JS）。`/file` 的内容响应同样 no-store。
+   流式应答支持单段 `Range`（`fileview.parse_range`：命中回 206 + `Content-Range`，越界回
+   416，多段/非法/重复头行忽略给整文件，一律带 `Accept-Ranges: bytes`；`Content-Range` 的
+   起止与请求一致、只在越界时截短——Safari 的请求总带结束位置，对不上就拒绝播放）。
+   预览页的音视频用原生 `<video>`/`<audio>`（`controls`、`preload="metadata"`、视频
+   `playsinline`），`src` 走 `/fs`：拖进度条与 iPhone Safari 的 `Range` 探测都靠它。能否
+   解码由浏览器决定（Safari 不解 Ogg、Firefox 不解 QuickTime），元素 `error` 时回退为
+   提示 + 下载；0 字节文件（尚未写入完成）不建播放器，直接提示文件为空。浏览器 seek
+   会掐掉旧请求，响应头或正文写入遇 `OSError` 静默返回。
    `/sessions/<id>/messages` 支持 `limit`（默认 100）、`before`、`from` 分页。
    会话列表/详情额外投影 `activity`（当前步骤）、`active_model`（当前模型）、
    `cli_live`（外部 CLI 进程仍存活），详情合并托管重试后的 `last_api_error`。

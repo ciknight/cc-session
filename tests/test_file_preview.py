@@ -1,9 +1,11 @@
 """文件在线预览：分类/解码纯函数与 /file、/view 端点测试。"""
+import http.client
 import json
 import tempfile
 import threading
 import unittest
 import urllib.parse
+from email.message import Message
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -71,6 +73,38 @@ class FileViewPureTests(unittest.TestCase):
         # 无 BOM 的 UTF-16：NUL 字节位置启发 LE/BE（ASCII 为主的文件）
         self.assertEqual(fileview.decode_text("plain text".encode("utf-16-le")), "plain text")
         self.assertEqual(fileview.decode_text("plain text".encode("utf-16-be")), "plain text")
+
+    def test_音视频归为media(self):
+        for name in ("a.mp4", "b.webm", "c.mov", "d.mp3", "e.wav", "f.ogg",
+                     "g.m4a", "h.flac", "I.MP4"):
+            (self.tmp / name).write_bytes(b"")
+            self.assertEqual(fileview.classify_file(self.tmp / name), "media")
+        # /fs 能按真实类型输出的音视频扩展名，预览页都必须能内联播放（两处不能不同步）
+        for ext, ctype in fileview.RENDER_TYPES.items():
+            if ctype.startswith(("video/", "audio/")):
+                (self.tmp / ("x" + ext)).write_bytes(b"")
+                self.assertEqual(fileview.classify_file(self.tmp / ("x" + ext)), "media", ext)
+
+    def test_parse_range_单段各种形式(self):
+        parse = fileview.parse_range
+        for value in (None, "", "bytes=-", "bytes=0-1,5-9", "items=0-1",
+                      "bytes=abc-", "bytes=8-2", "bytes=" + "9" * 19 + "-",
+                      "bytes=٠-٥"):      # 非 ASCII 数字不是字节位置
+            self.assertIsNone(parse(value, 10))
+        self.assertEqual(parse("bytes=0-", 10), (0, 9))
+        self.assertEqual(parse("BYTES=0-1", 10), (0, 1))
+        self.assertEqual(parse("bytes=2-5", 10), (2, 5))
+        self.assertEqual(parse("bytes=4-", 10), (4, 9))
+        self.assertEqual(parse("bytes=2-99", 10), (2, 9))     # end 夹到末尾
+        self.assertEqual(parse("bytes=-3", 10), (7, 9))
+        self.assertEqual(parse("bytes=-99", 10), (0, 9))      # 后缀超过文件：整个文件
+        self.assertEqual(parse("bytes=0-1", 1), (0, 0))
+
+    def test_parse_range_越界抛异常(self):
+        for value, size in (("bytes=10-", 10), ("bytes=10-15", 10),
+                            ("bytes=0-", 0), ("bytes=-1", 0), ("bytes=-0", 10)):
+            with self.assertRaises(fileview.RangeNotSatisfiable):
+                fileview.parse_range(value, size)
 
 
 class FileEndpointTests(unittest.TestCase):
@@ -240,6 +274,120 @@ class FileEndpointTests(unittest.TestCase):
             self.assertIn("pv-shell", body)
             self.assertIn("marked.min.js", body)
             self.assertIn("purify.min.js", body)
+
+    def ranged(self, path, value):
+        return urlopen(Request(self.base + path, headers={"Range": value}))
+
+    def test_meta_音视频带mime(self):
+        clip = self.root / "clip.mp4"
+        clip.write_bytes(b"\x00" * 1024)
+        (self.root / "tone.mp3").write_bytes(b"\xff\xfb\x90\x64")
+
+        def q(p):
+            return urllib.parse.quote(str(p))
+        meta = json.load(self.get("/file?path=" + q(clip) + "&meta=1"))
+        self.assertEqual((meta["kind"], meta["mime"]), ("media", "video/mp4"))
+        meta = json.load(self.get("/file?path=" + q(self.root / "tone.mp3") + "&meta=1"))
+        self.assertEqual((meta["kind"], meta["mime"]), ("media", "audio/mpeg"))
+
+    def test_fs_流式应答支持Range(self):
+        clip = self.root / "clip.mp4"
+        data = bytes(range(256)) * 40
+        clip.write_bytes(data)
+        url, n = self.fs_url(clip), 40 * 256
+        r = self.get(url)
+        self.assertEqual((r.status, r.headers["Accept-Ranges"], r.read()), (200, "bytes", data))
+        self.assertNotIn("Content-Range", r.headers)
+        for value, chunk, crange in [
+            ("bytes=0-", data, f"bytes 0-{n-1}/{n}"),            # Chrome 起播
+            ("bytes=0-1", data[:2], f"bytes 0-1/{n}"),           # Safari 探测
+            ("bytes=2-5", data[2:6], f"bytes 2-5/{n}"),
+            ("bytes=4096-", data[4096:], f"bytes 4096-{n-1}/{n}"),
+            ("bytes=-4", data[-4:], f"bytes {n-4}-{n-1}/{n}"),
+            ("bytes=8-999999", data[8:], f"bytes 8-{n-1}/{n}"),
+        ]:
+            r = self.ranged(url, value)
+            self.assertEqual(r.status, 206)
+            self.assertEqual((r.headers["Content-Range"], r.headers["Content-Length"],
+                              r.headers["Accept-Ranges"], r.headers["Content-Type"]),
+                             (crange, str(len(chunk)), "bytes", "video/mp4"))
+            self.assertEqual(r.read(), chunk)
+        # 多段 / 非法 / 非 bytes 单位：忽略 Range，给整文件
+        for value in ("bytes=0-1,5-9", "bytes=8-2", "items=0-1", "bytes=-"):
+            r = self.ranged(url, value)
+            self.assertEqual((r.status, r.read()), (200, data))
+        # 越界：416 + Content-Range: bytes */size
+        with self.assertRaises(HTTPError) as ctx:
+            self.ranged(url, "bytes=999999-")
+        self.assertEqual((ctx.exception.code, ctx.exception.headers["Content-Range"],
+                          ctx.exception.headers["Accept-Ranges"]), (416, f"bytes */{n}", "bytes"))
+
+    def test_file_附件下载保留且支持Range(self):
+        # 「下载」入口走 /file 内容模式：音视频不因为能内联播放就改成内联应答；
+        # 附件的断点续传同样走 Range
+        blob = self.root / "blob.bin"
+        blob.write_bytes(b"\x00\xff" * 8)
+        clip = self.root / "clip.mp4"
+        clip.write_bytes(b"\x00" * 1024)
+
+        def q(p):
+            return urllib.parse.quote(str(p))
+        r = self.get("/file?path=" + q(clip))
+        self.assertEqual((r.status, r.headers["Content-Type"], r.read()),
+                         (200, "application/octet-stream", b"\x00" * 1024))
+        self.assertIn("attachment", r.headers["Content-Disposition"])
+        r = self.ranged("/file?path=" + q(blob), "bytes=2-3")
+        self.assertEqual(r.status, 206)
+        self.assertIn("attachment", r.headers["Content-Disposition"])
+        self.assertEqual(r.read(), b"\x00\xff")
+
+    def test_流式写入途中客户端断开不抛异常(self):
+        # 浏览器 seek 会掐掉旧请求：写入失败必须静默返回，而不是向 stderr 打 traceback
+        Handler = monitor.make_handler(self.mon, 3)
+        h = Handler.__new__(Handler)
+        codes = []
+        h.send_response = codes.append
+        h.send_header = h.end_headers = lambda *a: None
+
+        class Closed:
+            def write(self, chunk):
+                raise ConnectionAbortedError(10053, "客户端已断开")
+        headers = Message()          # 真实的请求头容器：实现靠 get_all 识别重复的 Range 头行
+        headers["Range"] = "bytes=0-"
+        h.wfile, h.headers = Closed(), headers
+        big = self.root / "big.mp4"
+        big.write_bytes(b"\x00" * (3 << 20))
+        h._send_stream(big, "video/mp4", big.stat().st_size)      # 不抛异常
+        self.assertEqual(codes, [206])
+
+    def test_响应头写入途中客户端断开不抛异常(self):
+        # 断开发生在发响应头时（而不只是写正文时）同样必须静默返回
+        Handler = monitor.make_handler(self.mon, 3)
+        h = Handler.__new__(Handler)
+        h.send_response = lambda code: None
+        h.send_header = lambda *a: None
+
+        def gone(*a):
+            raise ConnectionAbortedError(10053, "客户端已断开")
+        h.end_headers = gone
+        h.headers = Message()
+        h.headers["Range"] = "bytes=0-"
+        clip = self.root / "clip.mp4"
+        clip.write_bytes(b"\x00" * 16)
+        h._send_stream(clip, "video/mp4", clip.stat().st_size)       # 不抛异常
+
+    def test_重复的Range头行按多段忽略给整文件(self):
+        # RFC 9110：重复的头行等价于逗号列表，也就是多段
+        clip = self.root / "clip.mp4"
+        clip.write_bytes(b"\x00\x01\x02\x03\x04")
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_port)
+        conn.putrequest("GET", self.fs_url(clip))
+        conn.putheader("Range", "bytes=0-1")
+        conn.putheader("Range", "bytes=3-4")
+        conn.endheaders()
+        r = conn.getresponse()
+        self.assertEqual((r.status, r.read()), (200, b"\x00\x01\x02\x03\x04"))
+        conn.close()
 
 
 if __name__ == "__main__":
