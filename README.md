@@ -85,7 +85,9 @@ uv run monitor.py --host 0.0.0.0 --port 8765
 When hosting an existing session, exit its terminal process first so two processes do not write to the same conversation.
 Mid-turn absorption of follow-ups relies on a recent Claude Code CLI; older versions fall back to the CLI's own queue and still work.
 
-Hosted sessions default to the **`full`** approval mode, which automatically approves permission requests. Switch to **`ask`** in the session view when you want to review each request, or **`auto`** to use Claude Code's own permission mode.
+Hosted sessions default to the **`full`** approval mode, which automatically approves permission requests. Switch to **`ask`** in the session view when you want to review each request, **`auto`** to use Claude Code's own permission mode, **`plan`** for read-only planning (the plan arrives as an approval card), or **`acceptEdits`** to let file edits through automatically. `ask` only shows requests that Claude Code itself would ask for: allow rules or a `bypassPermissions` default in your Claude Code settings mean nothing reaches the approval card.
+
+If the service stops while a hosted turn is still running, the session is marked **interrupted** after the restart and its session view offers **Resume** (re-host the session and send a continue prompt) or **Dismiss**. Nothing is resumed automatically.
 
 ## Configuration
 
@@ -138,7 +140,9 @@ The dashboard is only one client of the service. You can use the same live data 
 | `POST /hosted` | Start or resume a persistent hosted session. |
 | `GET /sessions/<id>/jobs` | Inspect running, queued, and recently completed jobs. |
 | `POST /sessions/<id>/interrupt` | Interrupt the active hosted turn and clear its queued messages. |
-| `POST /sessions/<id>/approval` | Set `ask`, `auto`, or `full` approval mode. |
+| `POST /sessions/<id>/approval` | Set `ask`, `auto`, `full`, `plan`, or `acceptEdits` approval mode. |
+| `POST /sessions/<id>/resume` | Re-host a session whose hosted turn did not finish and send a continue prompt (at most 3 times per session in 5 minutes). |
+| `POST /sessions/<id>/dismiss-interrupted` | Dismiss the "interrupted turn" marker of a session. |
 | `POST /sessions/<id>/effort` | Set hosted effort to `low`, `medium`, `high`, or `default`. |
 | `GET /jobs/<id>` | Query a messaging job. |
 | `GET /healthz` | Health check. |

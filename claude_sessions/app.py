@@ -19,7 +19,9 @@
   POST /prompt-templates      新建/更新模板 {"id"?: "...", "title": "...", "text": "..."}
   DELETE /prompt-templates/<id> 删除模板
   POST /sessions/<id>/interrupt   中断托管会话当前回合并清空排队消息
-  POST /sessions/<id>/approval    设置审批模式 {"approval":"ask|auto|full"}
+  POST /sessions/<id>/approval    设置审批模式 {"approval":"ask|auto|full|plan|acceptEdits"}
+  POST /sessions/<id>/resume       重新托管没跑完的托管回合并发送续跑提示（同会话 5 分钟内最多 3 次）
+  POST /sessions/<id>/dismiss-interrupted  忽略"没跑完的托管回合"（服务重启后会话卡片标"被中断"）
   POST /sessions/<id>/effort      设置托管思考档位 {"effort":"low|medium|high|xhigh|max|default"}
   POST /sessions/<id>/fast        切换托管会话 fast mode {"fast":true|false}（会话级，不持久化）
   GET /static/<file>          前端静态资源（marked / DOMPurify）
@@ -47,15 +49,17 @@ hook 子命令（由托管进程的内联 --settings 调用，不面向用户）
 托管会话（常驻 claude 进程，后续消息直接写 stdin，不再每次重启）:
   POST /hosted                 {"resume_id": "<已有会话id>" 或 "cwd": "<新建会话的目录>",
                                "text": "第一条消息", "force": false,
-                               "approval": "ask|auto|full"}
+                               "approval": "ask|auto|full|plan|acceptEdits"}
                                之后给该会话 POST /sessions/<id>/message 会自动走常驻进程，
                                消息立即写入常驻进程 stdin；模型忙时由 CLI 排队，
                                并在工具轮之间把新消息折叠进当前回合
   GET /hosted                  托管进程列表（状态、是否忙、排队数、审批模式、轮数、
                                last_rate_limit / last_conversation_reset）
   DELETE /hosted/<hid>         正常退出（做完当前一轮）；加 ?kill=1 立即终止
-  托管进程带 --permission-prompt-tool stdio：ask 模式在网页审批，auto 交给 CLI（默认模式），
-  full 自动放行；超时（--permission-timeout，默认 1800 秒）自动拒绝。
+  托管进程带 --permission-prompt-tool stdio：ask 在网页审批，auto 交给 CLI 权限模式，
+  full 自动放行，plan 只读规划（计划经网页审批卡批准，批准后档位随命令行实际上报的模式同步），
+  acceptEdits 自动放行文件修改；超时（--permission-timeout，默认 1800 秒）自动拒绝。
+  服务在回合没跑完时退出：重启后该会话标"被中断"，POST /sessions/<id>/resume 一键重新托管续跑。
   ExitPlanMode 显示计划卡片；AskUserQuestion 通过 PreToolUse hook 在网页回答。
   注意: 要托管已有会话，先在终端里把它退出，避免两个进程同时写一个会话。
 

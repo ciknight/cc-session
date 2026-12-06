@@ -36,6 +36,7 @@ uv run monitor.py --webhook http://localhost:3000/hook
 - `http_api.py` — `make_handler`：REST/SSE/hook 回调/静态资源
 - `interactions.py` — `Interaction` 与审批预览；`system.py` — 系统采样、电源与推迟睡眠；
   `orphans.py` — 托管残留进程观察；`commands.py` — slash 命令扫描；
+  `turn_ledger.py` — 正在执行的托管回合登记表（原子写、宽松加载）；
   `prompts.py` — 常用提示词模板的服务端 JSON 存储（原子写、mtime 自动重载、数量/长度/字符校验）；
   `fileview.py` — 文件预览的分类、文本解码（BOM/UTF-16 启发 → utf-8 → gb18030 回退）与单段 Range 解析；
   `util.py` — 纯工具函数；`config.py` — 路径与可调常量；
@@ -109,7 +110,10 @@ uv run monitor.py --webhook http://localhost:3000/hook
    `POST /sessions/<id>/approval` 设置审批模式，`POST /sessions/<id>/effort`
    设置托管思考档位（low/medium/high/xhigh/max/default），
    `POST /sessions/<id>/fast` 切换托管会话的 fast mode（body `{"fast": bool}`，
-   仅托管支持，会话级不持久化）。
+   仅托管支持，会话级不持久化）。`POST /sessions/<id>/resume` 重新托管没跑完的托管回合并发
+   续跑提示（同会话 5 分钟内最多 3 次；404 会话不存在、409 没有被打断的回合或还有进程开着它、
+   400 目录不可用），`POST /sessions/<id>/dismiss-interrupted` 忽略它；两者与其他执行类写接口
+   一样要求 JSON 内容类型。
    `GET /projects/starred` 读取项目星标（含 `revision`），`POST /projects/starred`（body
    `{"cwd": 项目路径, "starred": bool}`）切换星标并广播 `projects_starred_changed`（transient，
    带全量列表与 `revision`），全局 SSE 快照带 `starred_projects` + `starred_revision`；
@@ -181,7 +185,9 @@ uv run monitor.py --webhook http://localhost:3000/hook
 - **worktree 归并**（`project_root`）：`<proj>/.claude/worktrees/<name>` 视为属于 `<proj>`，
   看板按项目分组依赖此逻辑。
 - **状态机**：`working`（有活动且助手未完成回复）/ `idle`（`system/turn_duration`；
-  该会话从未出现该标记时才回退到 `stop_reason=end_turn`；turn_duration 清扫时
+  该会话从未出现该标记时才回退到 `stop_reason=end_turn`；主链上助手以 `end_turn` 正常收尾且
+  没有待回传工具时记 `last_end_turn_ts`——随缓存落盘，托管/SDK 模式的 CLI 不写 `turn_duration`，
+  回合何时跑完只有这个信号，但它不改状态机；turn_duration 清扫时
   `active_agents` 收敛到仍运行的异步 Agent）/ `stale`（超过 `--stale`
   秒无内容事件，在 `summary()` 输出时动态计算）。
   重试耗尽的 `assistant/isApiErrorMessage` 是**回合终态**（CLI 不再写
@@ -255,14 +261,41 @@ uv run monitor.py --webhook http://localhost:3000/hook
   `.cmd/.bat` 只能经 cmd.exe 执行、参数会被二次解析且超时只杀到 cmd.exe。子进程统一用
   `util.child_env` 去掉 `CLAUDECODE`、父会话 id、消息 socket/token 等变量，
   保留 `ANTHROPIC_*`、代理等用户配置，并把 `PWD` 对齐到 `cwd`。
-- **托管审批**：模式为 `ask`/`auto`/`full`，**默认 `full`（服务自动放行）**，持久化在
-  `~/.claude/claude-sessions/approvals.json`；已有明确保存的模式优先。`ask` 等待网页响应
-  （`--permission-timeout` 默认 1800 秒，超时自动拒绝），`auto` 交给 CLI 权限模式。
+- **托管审批**：五档 `full`（全部允许，**默认，服务自动放行**）/ `ask`（询问）/ `auto`（自动）/
+  `plan`（只读规划）/ `acceptEdits`（自动改文件），持久化在 `~/.claude/claude-sessions/approvals.json`；
+  已有明确保存的模式优先，新建对话框里选的非默认档在 init 后绑定成会话偏好。档位与命令行权限
+  模式的对应（`hosted.CLI_PERMISSION_MODE`）：`full`/`ask` → `default`，其余同名。启动时只在档位是
+  auto/plan/acceptEdits 且用户 `--claude-args` 没给 `--permission-mode` 时追加 `--permission-mode`，
+  并记 `Hosted.owned_cli_mode`（服务自己设过的命令行模式）；在线切换发 `set_permission_mode`，
+  切回询问/全部允许时只在 `owned_cli_mode` 非空才发（发回用户给的模式，没给才是 `default`），
+  不覆盖用户 `--claude-args`。`ask` 等待网页响应（`--permission-timeout` 默认 1800 秒，超时自动
+  拒绝），`auto` 交给 CLI 权限模式；规划模式下 CLI 自己拦截非只读工具，网页只会收到 `ExitPlanMode`
+  （已有的计划审批卡）与提问。CLI 每次权限模式变化都发 `system/status`（`permissionMode`）：
+  按 `default → ask`、`bypassPermissions → full`、其余同名回写档位、持久化并广播 `hosted_approval`
+  （表外的模式忽略；服务自己切换后 0.5 秒内的状态帧当作迟到的旧状态；`default` 不在询问与全部
+  允许之间翻转——两档的区别只在服务是否自动放行）。`system/init` 的初始模式只记进
+  `cli_permission_mode`（详情与 `/hosted` 的 `permission_mode`），不回写档位：那是用户设置的默认
+  模式，不是变化（用户默认模式是 `bypassPermissions` 时“询问”与“全部允许”都不会有请求可问）。
   `full` 下 CLI 仍会为每次工具权限请求走 `can_use_tool`，服务在毫秒级自动放行；这类**瞬时交互
   不广播** `interaction_pending`/`interaction_resolved`，也**不登记**进待审批列表（用户看不到
   审批卡，广播只会让网页对每次工具调用弹「待审批」通知并响铃，登记则可能被快照渲染成卡）。
   例外：AskUserQuestion 的 `can_use_tool` 兜底在 full 下仍广播并等待用户作答——自动放行不能
   替用户回答问题。
+- **没跑完的托管回合（续跑）**：`turn_ledger.TurnLedger` 把**正在执行**的托管回合登记到
+  `~/.claude/claude-sessions/hosted-turns.json`（`{cwd, started_at, prompt（≤200 字）, approval,
+  effort, model, hosted_id}`，键是会话 id）：开始执行时写——`started_at` 取执行时刻而不是提交
+  时间，排队中的消息提交得比上一轮结束还早；命令行给出终态时销；进程退出、控制失败这些
+  “被切断”的地方不销。启动时表非空打印 `[hosted] 上次运行有 N 个托管回合没跑完`。
+  `Monitor.interrupted_info` 判断会话是否“被打断”（列表、详情与两路 SSE 快照的 `interrupted`
+  字段，每次轮询都会调用）：表里有记录、没有活着的托管进程、没有别的 CLI 进程开着它
+  （`sess.cli_live`：服务被硬杀后残留的托管进程会把正在跑的工具做完再退出，用户也可能已在
+  终端里接着干）、且中断之后没有再正常收尾过回合（`max(last_turn_end_ts, last_end_turn_ts) >=
+  started_at` 时销记录）。进程还活着时只返回 `None`、不动记录——销掉它，服务随后被杀就认不出
+  这一轮了。`POST /sessions/<id>/resume` 先销记录再 `host_session(force=True)`（模型/审批档/思考档
+  按会话保存的来；审批档没保存过就沿用那一轮实际用的并绑定成偏好），发 `core.RESUME_PROMPT`
+  （先核对状态再从中断处继续，已完成的步骤不重做）；没续上（目录已删、启动失败）把记录放回去。
+  不自动续跑。转录已不在、没人能再续跑的记录在扫描里清掉（`_prune_turn_ledger`，登记不到
+  `config.TURN_LEDGER_GRACE_SECONDS` 秒或进程还活着的先留着）。
 - **思考档位（effort）**：仅托管会话；`POST /sessions/<id>/effort` 在线切换
   （control `apply_flag_settings` 的 `effortLevel`，`default` 传 null 回落模型默认），
   档位持久化在 `~/.claude/claude-sessions/efforts.json`，重托管 spawn 带 `--effort`（有档位时
@@ -458,7 +491,11 @@ working 或失败后 180 秒内把错误顶在头部，更早的历史失败留�
 发送区提供中断按钮、审批
 模式选择与思考档位（effort）下拉（托管中 onchange 即切，未托管保存待下次托管生效；新建页未勾选
 托管时禁用）与 fast 开关（仅会话页渲染，未托管禁用；切换失败回滚勾选，结果看对话里的命令气泡）；
-审批默认 `full`，发送按钮在托管会话运行/排队期间保持可用。会话页和新建会话页共用
+审批下拉五档（默认 `full`；SSE `hosted_approval` 到达时下拉跟着命令行实际生效的档位变），发送按钮在
+托管会话运行/排队期间保持可用。被打断的会话（详情的 `interrupted`）在卡片上标「被中断」，会话头
+审批卡之上有横幅（`renderInterrupted`：时间与当时的提示词摘要，「重新托管并续跑」「忽略」；请求
+进行中两个按钮禁用，失败原因写进横幅）。状态行 `#sendst` 的瞬时提示（`flashSendSt`）显示期间，
+每秒的例行刷新（`updateSendSt`）不覆盖它，发送状态与图片错误优先。会话页和新建会话页共用
 同一个 `composerHtml` 输入对话框；输入框下有斜杠指令提示面板（`wireCommandHints`，目录来自
 detail 轮询的 `commands`，仅托管会话有），`<details>` 的展开状态按稳定 key 记录在 `detailsOpen`，
 自动刷新/整页刷新后恢复（`sessionStorage`）。子代理折叠区与会话卡片显示运行中数量

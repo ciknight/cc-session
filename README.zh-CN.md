@@ -85,7 +85,9 @@ uv run monitor.py --host 0.0.0.0 --port 8765
 托管已有会话前，请先退出它原来的终端进程，避免两个进程同时写入同一会话。
 忙碌时追问的即时吸收依赖较新的 Claude Code CLI；旧版会退化为 CLI 内部排队，发送仍然可用。
 
-托管会话默认使用 **`full`** 审批模式，会自动批准权限请求。如果希望逐条审查，请在会话页切换为 **`ask`**；选择 **`auto`** 则交给 Claude Code 自己的权限模式处理。
+托管会话默认使用 **`full`** 审批模式，会自动批准权限请求。如果希望逐条审查，请在会话页切换为 **`ask`**；选择 **`auto`** 则交给 Claude Code 自己的权限模式处理；**`plan`** 是只读规划（计划以审批卡的形式送到网页）；**`acceptEdits`** 自动放行文件修改。`ask` 只会看到 Claude Code 自己会询问的请求：放行规则或 Claude Code 设置里的 `bypassPermissions` 默认模式下，不会有请求到达审批卡。
+
+服务在托管回合没跑完时退出：重启后该会话标为**被中断**，会话页提供「重新托管并续跑」（重新托管并发一句续跑提示）或「忽略」。不会自动续跑。
 
 ## 配置
 
@@ -138,7 +140,9 @@ CLAUDE_CONFIG_DIR=/path/to/.claude uv run monitor.py --host 127.0.0.1
 | `POST /hosted` | 创建或恢复常驻托管会话。 |
 | `GET /sessions/<id>/jobs` | 查看执行中、排队中和最近结束的任务。 |
 | `POST /sessions/<id>/interrupt` | 中断当前托管回合并清空排队消息。 |
-| `POST /sessions/<id>/approval` | 设置 `ask`、`auto` 或 `full` 审批模式。 |
+| `POST /sessions/<id>/approval` | 设置 `ask`、`auto`、`full`、`plan` 或 `acceptEdits` 审批模式。 |
+| `POST /sessions/<id>/resume` | 重新托管没跑完的托管回合并发送续跑提示（同会话 5 分钟内最多 3 次）。 |
+| `POST /sessions/<id>/dismiss-interrupted` | 忽略会话的"没跑完的托管回合"标记。 |
 | `POST /sessions/<id>/effort` | 设置托管思考档位：`low`、`medium`、`high` 或 `default`。 |
 | `GET /jobs/<id>` | 查询发消息任务。 |
 | `GET /healthz` | 健康检查。 |

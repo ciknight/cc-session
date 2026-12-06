@@ -123,7 +123,8 @@ still be used.
 | `ask` | 不注入权限模式 | 权限请求经 `--permission-prompt-tool stdio` 发网页审批卡片，人工放行 |
 | `full` | 服务自动放行 | 权限请求照常产生，monitor 自动点同意 |
 
-`bypassPermissions` **不在** monitor 审批三档里，目前只能通过启动参数全局注入：
+`bypassPermissions` **不在** monitor 审批档位里（2026-12-06 起为五档：ask / auto / full / plan /
+acceptEdits，仍不含它），只能通过启动参数全局注入：
 monitor.py:1330 检测到 `--claude-args` 已含 `--permission-mode` 时不再追加 auto
 （`session_preferences.py:35` 的 `model_args` 会透传其余参数）。
 
