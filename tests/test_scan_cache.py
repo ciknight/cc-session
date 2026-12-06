@@ -1,4 +1,5 @@
 import builtins
+import hashlib
 import json
 import tempfile
 import threading
@@ -8,7 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import monitor
-from claude_sessions import config, core
+from claude_sessions import config, core, usage
 
 
 def _ts(epoch):
@@ -316,6 +317,139 @@ class ScanCacheTests(unittest.TestCase):
         self.assertEqual(sess.assistant_msgs, 1)
         self.assertEqual(sess.tokens["input"], 10)
         self.assertEqual(sess.usage_v, config.USAGE_VERSION)
+
+    def legacy_line(self, mid, text, epoch):
+        return {"type": "assistant", "timestamp": _ts(epoch),
+                "message": {"id": mid, "content": [{"type": "text", "text": text}], "usage": {
+                    "input_tokens": 10, "output_tokens": 2,
+                    "cache_read_input_tokens": 30, "cache_creation_input_tokens": 0}}}
+
+    def write_legacy_cache(self):
+        """按旧格式落一份扫描缓存：tokens 与 assistant_msgs 是虚高值，没有 usage_v。"""
+        data = self.transcript.read_bytes()
+        entry = {"offset": len(data),
+                 "tail_sha256": hashlib.sha256(data[-config.SCAN_TAIL_SAMPLE_BYTES:]).hexdigest(),
+                 "buf": "", "session": {
+                     "tokens": {"input": 90, "output": 18, "cache_read": 270, "cache_creation": 0},
+                     "user_msgs": 1, "assistant_msgs": 9, "state": "idle"}}
+        self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+        self.cache_path.write_text(json.dumps(
+            {"version": 1, "files": {str(self.transcript): entry}}), encoding="utf-8")
+
+    def legacy_setup(self):
+        # 两条不同的消息：重算后应是 (input 20, 2 条)，旧条目里的 90/9 是虚高值
+        self.write([self.user_line("hello"), self.legacy_line("m1", "a", 1_700_000_001),
+                    self.legacy_line("m2", "b", 1_700_000_002)])
+        self.write_legacy_cache()
+
+    def split_setup(self):
+        """旧缓存停在 m2 的第一行之后，重启后又追加了两行：m2 被缓存边界劈开。"""
+        self.write([self.user_line("hello"), self.legacy_line("m1", "a", 1_700_000_001),
+                    self.legacy_line("m1", "b", 1_700_000_002),
+                    self.legacy_line("m2", "c", 1_700_000_003)])
+        self.write_legacy_cache()
+        self.append(self.legacy_line("m2", "d", 1_700_000_004))
+        self.append(self.legacy_line("m3", "e", 1_700_000_005))
+
+    def test_legacy_cache_is_recounted_before_new_lines(self):
+        self.split_setup()
+        mon = monitor.Monitor(600)
+        mon.usage_recount_inline = True
+        mon.scan_once()
+        sess = mon.by_sid("sid-1")
+        self.assertEqual(sess.usage_v, config.USAGE_VERSION)
+        self.assertEqual(sess.tokens,
+                         {"input": 30, "output": 6, "cache_read": 90, "cache_creation": 0})
+        self.assertEqual(sess.assistant_msgs, 3)
+        self.assertEqual(sess.subagent_tokens["input"], 0)
+        self.append(self.legacy_line("m2", "f", 1_700_000_006))
+        mon.scan_once()
+        self.assertEqual((sess.tokens["input"], sess.assistant_msgs), (30, 3),
+                         "跨边界消息的后续行不再重复计")
+
+    def test_straddling_message_is_removed_from_post_restore_delta(self):
+        self.split_setup()
+        mon = monitor.Monitor(600)
+        with patch.object(monitor.Monitor, "_start_usage_recount_thread", lambda self: None):
+            mon.scan_once()
+        sess = mon.by_sid("sid-1")
+        self.assertEqual((sess.tokens["input"], sess.assistant_msgs), (110, 11),
+                         "重算前：旧值加上重启后新增")
+        job = mon.usage_recount_queue.get_nowait()
+        self.assertTrue(mon._apply_usage_recount(job, usage.recount(self.transcript, job[2])))
+        self.assertEqual(sess.tokens,
+                         {"input": 30, "output": 6, "cache_read": 90, "cache_creation": 0})
+        self.assertEqual(sess.assistant_msgs, 3)
+        self.append(self.legacy_line("m2", "f", 1_700_000_006))
+        mon.scan_once()
+        self.assertEqual((sess.tokens["input"], sess.assistant_msgs), (30, 3))
+
+    def test_legacy_entry_stays_frozen_until_recount_applies(self):
+        self.legacy_setup()
+        mon = monitor.Monitor(600)
+        with patch.object(monitor.Monitor, "_start_usage_recount_thread", lambda self: None):
+            mon.scan_once()
+        mon.save_scan_cache()
+        saved = json.loads(self.cache_path.read_text(encoding="utf-8"))["files"]
+        saved = saved[str(self.transcript)]["session"]
+        self.assertNotIn("usage_v", saved, "重算完成前沿用旧条目")
+        self.assertEqual(saved["assistant_msgs"], 9)
+        job = mon.usage_recount_queue.get_nowait()
+        self.assertTrue(mon._apply_usage_recount(job, usage.recount(self.transcript, job[2])))
+        mon.save_scan_cache()
+        saved = json.loads(self.cache_path.read_text(encoding="utf-8"))["files"]
+        saved = saved[str(self.transcript)]["session"]
+        self.assertEqual(saved["usage_v"], config.USAGE_VERSION)
+        self.assertEqual((saved["tokens"]["input"], saved["assistant_msgs"]), (20, 2))
+
+    def test_recount_leaves_session_untouched_on_abort_and_gives_up_on_read_error(self):
+        self.legacy_setup()
+        mon = monitor.Monitor(600)
+        with patch.object(monitor.Monitor, "_start_usage_recount_thread", lambda self: None):
+            mon.scan_once()
+        sess = mon.by_sid("sid-1")
+        job = mon.usage_recount_queue.get_nowait()
+        self.assertFalse(mon._apply_usage_recount(job, usage.RECOUNT_ABORTED))
+        self.assertEqual(sess.usage_v, 1, "服务关闭时不改动会话，下次重来")
+        self.assertFalse(mon._apply_usage_recount(job, None))
+        self.assertEqual(sess.usage_v, config.USAGE_VERSION, "读取失败：放弃校正但推进版本")
+        self.assertEqual(sess.tokens["input"], 90, "旧值保留")
+
+    def test_recount_skips_session_reset_by_truncation(self):
+        self.legacy_setup()
+        mon = monitor.Monitor(600)
+        with patch.object(monitor.Monitor, "_start_usage_recount_thread", lambda self: None):
+            mon.scan_once()
+        fresh = monitor.Session("sid-1", self.transcript)   # 模拟截断重置换出的新会话
+        mon.sessions[str(self.transcript)] = fresh
+        job = mon.usage_recount_queue.get_nowait()
+        self.assertFalse(mon._apply_usage_recount(job, usage.recount(self.transcript, job[2])))
+        self.assertIs(mon.sessions[str(self.transcript)], fresh)
+        self.assertEqual((fresh.tokens["input"], mon.usage_recounted), (0, 0))
+
+    def test_background_worker_corrects_legacy_session(self):
+        self.legacy_setup()
+        mon = monitor.Monitor(600)
+        self.addCleanup(mon.shutdown_event.set)
+        mon.scan_once()
+        mon.usage_recount_queue.join()
+        sess = mon.by_sid("sid-1")
+        self.assertEqual((sess.tokens["input"], sess.assistant_msgs), (20, 2))
+        self.assertEqual((sess.usage_v, mon.usage_recounted), (config.USAGE_VERSION, 1))
+
+    def test_truncated_legacy_cache_reparses_from_scratch(self):
+        self.legacy_setup()
+        # 文件被换成更短的新内容：旧条目的 offset 比文件还长
+        self.write([self.user_line("new", 1_700_000_009),
+                    self.legacy_line("m9", "z", 1_700_000_010)])
+        mon = monitor.Monitor(600)
+        mon.usage_recount_inline = True
+        mon.scan_once()
+        sess = mon.by_sid("sid-1")
+        self.assertEqual((sess.tokens["input"], sess.assistant_msgs), (10, 1))
+        self.assertEqual((sess.usage_v, mon.usage_recounted),
+                         (config.USAGE_VERSION, 0))
+        self.assertTrue(mon.usage_recount_queue.empty(), "截断分支不登记重算")
 
 
 class ScanLockTests(unittest.TestCase):

@@ -95,6 +95,14 @@ class Monitor:
         self.scan_cache_entries = {}
         self.cache_dirty = False
         self.last_cache_save = 0.0
+        # 旧扫描缓存的用量重算：没有 usage_v 的条目恢复后登记一个任务，由单条守护
+        # 线程按登记顺序把缓存 offset 之前的用量重算一遍再并回会话；
+        # usage_recount_inline 供测试在登记时同步执行，不依赖线程时序
+        self.usage_recount_inline = False
+        self.usage_recount_queue = queue.Queue()
+        self.usage_recount_thread = None
+        self.usage_recount_thread_lock = threading.Lock()
+        self.usage_recounted = 0
         self.shutdown_event = threading.Event()
         # 定时睡眠：内存态 threading.Timer，服务重启不恢复
         self.sleep_timer_lock = threading.Lock()
@@ -1321,6 +1329,10 @@ class Monitor:
                 with self.lock:
                     self.sessions[key] = sess
                     self.emit(sess, "session_discovered", {"path": str(path)})
+                if sess.usage_v != config.USAGE_VERSION:
+                    # 旧缓存条目的用量是按行累计的虚高值：只重算缓存 offset 之前的部分，
+                    # 之后的新行已由新口径解析；截断分支走不到这里（新会话直接是新版本）
+                    self._schedule_usage_recount(sess, entry["offset"])
         with self.lock:
             if size < sess.offset:
                 # 文件被截断/重写：丢弃全部派生状态，避免二次累计
@@ -1507,6 +1519,13 @@ class Monitor:
                 # 默认只缓存主会话，避免开启全量扫描时反复写数 MB 子代理状态
                 if sess.is_subagent and not self.scan_subagents:
                     continue
+                if sess.usage_v != config.USAGE_VERSION:
+                    # 旧版本的会话：重算完成前不推进 offset，沿用磁盘上的旧条目；
+                    # 中途退出下次仍从干净的旧条目重来，不会留下"版本已标记但数字没校正"
+                    previous = (self.scan_cache_entries or {}).get(key)
+                    if previous:
+                        entries[key] = previous
+                    continue
                 baseline = sess.scan_baseline
                 if baseline is not None:
                     # 解析进行中：缓存写到解析前的状态，重启后重新应用这批行
@@ -1543,6 +1562,98 @@ class Monitor:
         except (OSError, TypeError, ValueError) as e:
             self.cache_dirty = True
             print(f"[scan-cache] 保存失败: {e}", flush=True)
+
+    # ---------- 旧缓存条目的用量重算 ----------
+    def _schedule_usage_recount(self, sess, limit):
+        """登记重算任务：基线是恢复那一刻、尚未解析任何新行的用量快照。"""
+        with sess.usage_lock:
+            base = {"tokens": dict(sess.tokens),
+                    "subagent_tokens": dict(sess.subagent_tokens),
+                    "assistant_msgs": sess.assistant_msgs}
+        job = (sess, sess.path, limit, base)
+        if self.usage_recount_inline:
+            self._run_usage_recount(job)
+            return
+        self.usage_recount_queue.put(job)
+        self._start_usage_recount_thread()
+
+    def _start_usage_recount_thread(self):
+        """第一次登记时才启动；线程闲置退出后再有登记时重新启动。"""
+        with self.usage_recount_thread_lock:
+            thread = self.usage_recount_thread
+            if thread is not None and thread.is_alive():
+                return
+            self.usage_recount_thread = threading.Thread(
+                target=self._usage_recount_worker, daemon=True, name="usage-recount")
+            self.usage_recount_thread.start()
+
+    def _usage_recount_worker(self):
+        """按登记顺序逐个处理。队列连续约 10 秒为空才退出（首轮扫描会跨多个
+        轮次登记任务，不能一空就退）；退出前报告本次运行校正的会话数。"""
+        empty = 0
+        while True:
+            try:
+                job = self.usage_recount_queue.get(timeout=1)
+            except queue.Empty:
+                if self.shutdown_event.is_set():
+                    break
+                empty += 1
+                if empty >= 10:
+                    break
+                continue
+            empty = 0
+            try:
+                self._run_usage_recount(job)
+            except Exception as e:
+                print(f"[usage] 重算失败 ({job[1]}): {e}", flush=True)
+            finally:
+                self.usage_recount_queue.task_done()
+        if self.usage_recounted:
+            print(f"[usage] 已校正 {self.usage_recounted} 个旧会话的用量", flush=True)
+
+    def _run_usage_recount(self, job):
+        """重算缓存 offset 之前的文件前缀并并回会话；服务关闭时中止、不改动会话。"""
+        sess, path, limit, base = job
+        result = usage.recount(path, limit, is_subagent=sess.is_subagent,
+                               should_stop=self.shutdown_event.is_set,
+                               pause=self.shutdown_event.wait)
+        return self._apply_usage_recount(job, result)
+
+    def _apply_usage_recount(self, job, result):
+        """把重算结果并回会话；返回是否实际校正了数字。"""
+        sess, path, limit, base = job
+        key = str(path)
+        if result is usage.RECOUNT_ABORTED:
+            # 服务关闭：不改动会话，缓存仍是旧条目，下次启动重来
+            return False
+        with self.lock:
+            # 截断重置会把会话换成新对象：旧任务的结果丢弃；已是新版本也不重复应用
+            if self.sessions.get(key) is not sess or sess.usage_v == config.USAGE_VERSION:
+                return False
+            if result is None:
+                # 读取失败（文件已删除/无权限）：放弃校正但推进版本，
+                # 避免该条目的缓存被永久冻结
+                sess.usage_v = config.USAGE_VERSION
+                self.cache_dirty = True
+                return False
+            with sess.usage_lock:
+                # 新值 = 重算值 + (当前值 - 基线) - 跨边界消息的计入量：
+                # 那条消息的前半在重算范围里、后半已被轮询线程当成新消息计过
+                carried, msgs = sess.usage_seen.merge_tail(result["tail"])
+                for i, name in enumerate(usage.CHANNELS):
+                    sess.tokens[name] = max(0, result["tokens"][name]
+                                            + sess.tokens[name] - base["tokens"][name]
+                                            - carried["tokens"][i])
+                    sess.subagent_tokens[name] = max(0, result["subagent_tokens"][name]
+                                                     + sess.subagent_tokens[name]
+                                                     - base["subagent_tokens"][name]
+                                                     - carried["subagent_tokens"][i])
+                sess.assistant_msgs = max(0, result["assistant_msgs"]
+                                          + sess.assistant_msgs - base["assistant_msgs"] - msgs)
+            sess.usage_v = config.USAGE_VERSION
+            self.usage_recounted += 1
+            self.cache_dirty = True
+            return True
 
     def _merge_task_dirs(self):
         """~/.claude/tasks/<sid>/*.json 若存在，以它为准校正任务列表。
