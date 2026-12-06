@@ -1,5 +1,6 @@
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -121,6 +122,55 @@ class UsageSeenTests(unittest.TestCase):
         self.assertEqual([mid for mid, _ in seen.items.items()], ["e", "f"], "释放后恢复淘汰")
 
 
+class UsageBucketTests(unittest.TestCase):
+    def setUp(self):
+        # 日期按 UTC 折算，断言不依赖运行机器的时区
+        local = patch.object(usage.time, "localtime", time.gmtime)
+        local.start()
+        self.addCleanup(local.stop)
+
+    def test_bucket_key_is_local_day_and_model(self):
+        self.assertEqual(usage.bucket_key(1_700_000_001, "gpt-6.2-sol"), "2023-11-14|gpt-6.2-sol")
+        self.assertEqual(usage.bucket_key(None, "m"), "?|m")
+        self.assertEqual(usage.bucket_key(1_700_000_001, None), "2023-11-14|?")
+        self.assertEqual(usage.bucket_key(1_700_000_001, ""), "2023-11-14|?")
+
+    def test_seen_keeps_bucket_key_per_message(self):
+        seen = usage.UsageSeen()
+        self.assertEqual(seen.record("a", (10, 2, 30, 4), False, "2023-11-14|m"), (10, 2, 30, 4))
+        self.assertEqual(seen.record("a", (12, 2, 30, 4), False), (2, 0, 0, 0))
+        self.assertEqual(seen.to_list(), [["a", 12, 2, 30, 4, 0, "2023-11-14|m"]])
+        # 旧格式（6 个元素）照常恢复：没有键
+        old = usage.UsageSeen.from_list([["b", 5, 0, 0, 0, 0]])
+        self.assertEqual((old.to_list(), old.items["b"][5]), ([["b", 5, 0, 0, 0, 0]], None))
+        # 键不是字符串的条目丢掉键、留下记录
+        new = usage.UsageSeen.from_list([["c", 1, 1, 1, 1, 1, "2023-11-15|k"], ["d", 1, 1, 1, 1, 1, 7]])
+        self.assertEqual(new.to_list(), [["c", 1, 1, 1, 1, 1, "2023-11-15|k"], ["d", 1, 1, 1, 1, 1]])
+
+    def test_carried_buckets_follow_the_scan_side_key(self):
+        seen = usage.UsageSeen(limit=8)
+        # m9 跨缓存边界：区域里那一半较小；s1 是跨边界的 sidechain 行，没有消息数可扣
+        seen.record("m9", (8, 2, 0, 0), False, "2023-11-14|a")
+        seen.record("m10", (7, 2, 0, 0), False, "2023-11-15|a")
+        seen.record("s1", (5, 1, 0, 0), True, "2023-11-14|b")
+        tail = [["m9", 5, 1, 0, 0, 0], ["s1", 5, 1, 0, 0, 1]]
+        self.assertEqual(usage.carried_buckets(seen, tail),
+                         {"2023-11-14|a": [5, 1, 0, 0, 1], "2023-11-14|b": [5, 1, 0, 0, 0]})
+        seen.merge_tail(tail)
+        self.assertEqual(seen.items["m9"][5], "2023-11-14|a", "并入后仍留着键：后续补的差值进同一个桶")
+        self.assertEqual(usage.carried_buckets(seen, tail),
+                         {"2023-11-14|a": [5, 1, 0, 0, 1], "2023-11-14|b": [5, 1, 0, 0, 0]})
+
+    def test_bucket_list_roundtrip_drops_malformed(self):
+        self.assertEqual(usage.buckets_to_list({"b|x": [1, 2, 3, 4, 5], "a|y": [0, 0, 0, 0, 0]}),
+                         [["a|y", 0, 0, 0, 0, 0], ["b|x", 1, 2, 3, 4, 5]])
+        self.assertEqual(usage.buckets_from_list([
+                ["k", 1, 2, 3, 4, 5], "bad", ["k2", 1, 2, 3, 4], ["k3", -1, 0, 0, 0, 0],
+                ["", 1, 2, 3, 4, 5], [7, 1, 2, 3, 4, 5], ["k4", 1, 2, 3, 4, True]]),
+            {"k": [1, 2, 3, 4, 5]})
+        self.assertEqual(usage.buckets_from_list(None), {})
+
+
 class AgentUsageTests(unittest.TestCase):
     def test_open_message_seals_when_next_message_starts(self):
         au = usage.AgentUsage()
@@ -176,8 +226,8 @@ class AgentUsageTests(unittest.TestCase):
         mapping = {"agent-b.jsonl": usage.AgentUsage(300, (1, 2, 3, 4)),
                    "agent-a.jsonl": usage.AgentUsage(50, (5, 0, 0, 0))}
         listed = usage.AgentUsage.to_list(mapping)
-        self.assertEqual(listed, [["agent-a.jsonl", 50, 5, 0, 0, 0],
-                                  ["agent-b.jsonl", 300, 1, 2, 3, 4]])
+        self.assertEqual(listed, [["agent-a.jsonl", 50, 5, 0, 0, 0, [], None],
+                                  ["agent-b.jsonl", 300, 1, 2, 3, 4, [], None]])
         restored = usage.AgentUsage.from_list(listed + [
             "bad", None, ["agent-c.jsonl", 1, 2], ["agent-c.jsonl", 1, 2, 3, 4, 5, 6],
             ["agent-c.jsonl", -1, 0, 0, 0, 0], ["agent-c.jsonl", 1, -1, 0, 0, 0],
@@ -203,6 +253,87 @@ class AgentUsageTests(unittest.TestCase):
         self.assertEqual((au.state(), au.pos), ([0, 0, 0, 0, 0], 0))
         self.assertEqual(au.total(), [12, 1, 5, 0])
 
+    def test_sealed_messages_fill_buckets_and_open_one_waits(self):
+        with patch.object(usage.time, "localtime", time.gmtime):
+            au = usage.AgentUsage()
+            au.feed(0, 100, "X", (10, 1, 5, 0), ("2023-11-14T22:13:21Z", "gpt"))
+            au.feed(100, 200, "X", (12, 1, 5, 0), ("2023-11-14T22:13:22Z", "gpt"))
+            au.feed(200, 300, "Y", (20, 2, 0, 0), ("2023-11-15T01:00:00Z", "glm"))
+            au.feed(300, 350, None, (3, 3, 3, 3), ("2023-11-15T01:00:05Z", "glm"))
+        self.assertEqual(au.buckets, {"2023-11-14|gpt": [12, 1, 5, 0, 1], "2023-11-15|glm": [23, 5, 3, 3, 2]},
+                         "X 在 Y 开始时封口；Y 在没有 id 的那一行到来时封口，没有 id 的行自己立即封口")
+        self.assertEqual(au.total(), [35, 6, 8, 3])
+        self.assertEqual(au.bucket_list(),
+                         [["2023-11-14|gpt", 12, 1, 5, 0, 1], ["2023-11-15|glm", 23, 5, 3, 3, 2]])
+
+    def test_open_message_is_persisted_for_reports(self):
+        with patch.object(usage.time, "localtime", time.gmtime):
+            au = usage.AgentUsage()
+            au.feed(0, 100, "X", (10, 1, 5, 0), ("2023-11-14T22:13:21Z", "gpt"))
+            au.feed(100, 200, "X", (12, 1, 5, 0), ("2023-11-14T22:13:22Z", "gpt"))
+            au.feed(200, 300, "Y", (20, 2, 0, 0), ("2023-11-15T01:00:00Z", "glm"))
+        self.assertEqual(au.pending_row(), ("2023-11-15|glm", [20, 2, 0, 0, 1]))
+        listed = usage.AgentUsage.to_list({"agent-a.jsonl": au})
+        self.assertEqual(listed, [["agent-a.jsonl", 200, 12, 1, 5, 0,
+                                   [["2023-11-14|gpt", 12, 1, 5, 0, 1]], ["2023-11-15|glm", 20, 2, 0, 0]]])
+        with patch.object(usage.time, "localtime", time.gmtime):
+            restored = usage.AgentUsage.from_list(listed)["agent-a.jsonl"]
+            self.assertEqual(restored.pending_row(), ("2023-11-15|glm", [20, 2, 0, 0, 1]),
+                             "重启后不必重读就能报出未封口的消息")
+            self.assertEqual(restored.total(), [32, 3, 5, 0])
+            # 重读到的第一行属于这条未封口消息：不会把恢复出来的那条封口再计一次
+            restored.feed(200, 300, "Y", (20, 2, 0, 0), ("2023-11-15T01:00:00Z", "glm"))
+            restored.feed(300, 400, "Y", (25, 2, 0, 0), ("2023-11-15T01:00:01Z", "glm"))
+        self.assertEqual((restored.total(), restored.buckets),
+                         ([37, 3, 5, 0], {"2023-11-14|gpt": [12, 1, 5, 0, 1]}),
+                         "同一 id 的续行取最大：未封口的是 25，已封口的 X 不变")
+        self.assertEqual(restored.pending_row(), ("2023-11-15|glm", [25, 2, 0, 0, 1]))
+
+    def test_buckets_survive_restart_without_double_count(self):
+        lines = [
+            (0, 100, "X", (12, 1, 5, 0), ("2023-11-14T22:13:21Z", "gpt")),
+            (100, 200, "X", (10, 1, 5, 0), ("2023-11-14T22:13:22Z", "gpt")),
+            (200, 300, "Y", (20, 2, 0, 0), ("2023-11-15T01:00:00Z", "glm")),
+            (300, 350, None, (3, 3, 3, 3), ("2023-11-15T01:00:05Z", "glm")),
+            (350, 500, "Z", (7, 8, 9, 10), ("2023-11-15T02:00:00Z", "glm")),
+        ]
+        with patch.object(usage.time, "localtime", time.gmtime):
+            whole = usage.AgentUsage()
+            for line in lines:
+                whole.feed(*line)
+            for cut in range(len(lines) + 1):
+                au = usage.AgentUsage()
+                for line in lines[:cut]:
+                    au.feed(*line)
+                state = au.state()
+                restarted = usage.AgentUsage(state[0], state[1:], au.buckets)
+                for line in lines:
+                    if line[0] >= state[0]:
+                        restarted.feed(*line)
+                self.assertEqual((restarted.buckets, restarted.state()),
+                                 (whole.buckets, whole.state()), f"在第 {cut} 行之后落盘")
+
+    def test_old_state_without_buckets_is_flagged_for_reread(self):
+        old = usage.AgentUsage.from_list([["agent-a.jsonl", 50, 5, 0, 0, 0]])
+        self.assertIs(old["agent-a.jsonl"].has_buckets, False, "旧格式（6 个元素）：需要整份重读")
+        listed = usage.AgentUsage.to_list({"agent-a.jsonl": usage.AgentUsage(
+            50, (5, 0, 0, 0), {"2023-11-14|gpt": [5, 0, 0, 0, 1]})})
+        self.assertEqual(listed, [["agent-a.jsonl", 50, 5, 0, 0, 0,
+                                   [["2023-11-14|gpt", 5, 0, 0, 0, 1]], None]])
+        new = usage.AgentUsage.from_list(listed + [["agent-b.jsonl", 1, 2, 3, 4, 5, "bad"]])
+        self.assertEqual(set(new), {"agent-a.jsonl"})
+        self.assertIs(new["agent-a.jsonl"].has_buckets, True)
+        self.assertEqual(new["agent-a.jsonl"].buckets, {"2023-11-14|gpt": [5, 0, 0, 0, 1]})
+
+    def test_copy_carries_buckets_independently(self):
+        with patch.object(usage.time, "localtime", time.gmtime):
+            au = usage.AgentUsage()
+            au.feed(0, 100, "X", (10, 1, 5, 0), ("2023-11-14T22:13:21Z", "gpt"))
+            dup = au.copy()
+            dup.feed(100, 200, "Y", (1, 1, 1, 1), ("2023-11-14T22:13:23Z", "gpt"))
+        self.assertEqual((au.buckets, au.open_key), ({}, "2023-11-14|gpt"), "原对象没动")
+        self.assertEqual(dup.buckets, {"2023-11-14|gpt": [10, 1, 5, 0, 1]})
+
 
 class ScanUsageLinesTests(unittest.TestCase):
     def setUp(self):
@@ -222,20 +353,20 @@ class ScanUsageLinesTests(unittest.TestCase):
         got = []
         ret = usage.scan_usage_lines(self.path, 0, lambda *a: got.append(a))
         self.assertEqual(ret, second_end, "半行留置：返回它的起点")
-        self.assertEqual(got, [(first_end, second_end, "m1", (10, 1, 0, 0))])
+        self.assertEqual(got, [(first_end, second_end, "m1", (10, 1, 0, 0), (None, "m"))])
         # limit 切在行中间：这一行不交，返回它的起点
         got.clear()
         self.assertEqual(
             usage.scan_usage_lines(self.path, 0, lambda *a: got.append(a), limit=half + 3),
             second_end)
-        self.assertEqual(got, [(first_end, second_end, "m1", (10, 1, 0, 0))])
+        self.assertEqual(got, [(first_end, second_end, "m1", (10, 1, 0, 0), (None, "m"))])
         # 补全半行后从返回值接着扫：只收到第三行，读到文件末尾
         with self.path.open("ab") as f:
             f.write(data[half:])
         got.clear()
         end = usage.scan_usage_lines(self.path, ret, lambda *a: got.append(a))
         self.assertEqual(end, len(data))
-        self.assertEqual(got, [(second_end, len(data), "m2", (20, 2, 0, 0))])
+        self.assertEqual(got, [(second_end, len(data), "m2", (20, 2, 0, 0), (None, "m"))])
         got.clear()
         self.assertEqual(usage.scan_usage_lines(self.path, end, lambda *a: got.append(a)),
                          len(data))
@@ -301,6 +432,29 @@ class RecountTests(unittest.TestCase):
         with patch.object(config, "USAGE_RECOUNT_CHUNK_BYTES", 64):
             usage.recount(self.path, self.path.stat().st_size, pause=pauses.append)
         self.assertGreater(len(pauses), 1)
+
+    def test_recount_returns_buckets_that_sum_to_totals(self):
+        dated = assistant("c", (1, 1, 0, 0))
+        dated["timestamp"] = "2023-11-14T22:13:21Z"
+        dated["message"]["model"] = "kimi"
+        self.write([
+            {"type": "user", "message": {"content": "hi"}},
+            assistant("a", (10, 1, 100, 0)), assistant("a", (10, 1, 100, 0)),
+            assistant("s1", (50, 5, 0, 0), sidechain=True),
+            assistant("b", (20, 2, 0, 5)), dated,
+        ])
+        with patch.object(usage.time, "localtime", time.gmtime):
+            result = usage.recount(self.path, self.path.stat().st_size)
+        self.assertEqual(result["buckets"], [
+            ["2023-11-14|kimi", 1, 1, 0, 0, 1],
+            ["?|m", 80, 8, 100, 5, 2],       # a（两行一条消息）、s1（sidechain，不计消息数）、b
+        ], "按键排序；没有时间戳与模型名的行各记 ?")
+        for i, name in enumerate(usage.CHANNELS):
+            self.assertEqual(sum(row[i + 1] for row in result["buckets"]),
+                             result["tokens"][name] + result["subagent_tokens"][name])
+        self.assertEqual([row[0] for row in result["tail"]], ["a", "s1", "b", "c"])
+        self.assertEqual(result["tail"][0], ["a", 10, 1, 100, 0, 0, "?|m"])
+        self.assertEqual(result["tail"][-1], ["c", 1, 1, 0, 0, 0, "2023-11-14|kimi"], "尾部的 id 带着桶键")
 
 
 if __name__ == "__main__":
