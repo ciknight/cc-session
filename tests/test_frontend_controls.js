@@ -4476,6 +4476,35 @@ test('增量刷新：本地最后一条在服务端找不到时退回只追加',
   assert.equal(b.run('convState.cursor'), 3);
 });
 
+test('增量刷新：本地窗口的前段被别的页面并入更早的条目时，重新取最近一页', async () => {
+  // 本地窗口开头的 o1、o2 是旧窗口里的独立工具结果。另一个页面「加载更早」后，它们被并成一个
+  // 更早的工具条目 p1，随后来了 1 条新消息：服务端在本地最后一条之前只有 3 条，本地却有 4 条，
+  // 对齐算出来的窗口起点是负的（会让「加载更早」取错位置）。窗口不长时重取的那一段覆盖整个窗口，
+  // 查得出来——本地已经对不上服务端，按截断处理，不留下已不存在的 o1
+  const local = ['o1', 'o2', 'm3', 'm4', 'm5'].map((text, i) => say('assistant', text, i + 1));
+  // 服务端当前的列表：p1（并入了 o1、o2），后面几条还是原来那些消息，再加 1 条新的
+  const server = [say('assistant', 'p1', 101), ...local.slice(2), say('assistant', 'n1', 103)];
+  const pageOfRange = (start, messages) => pageOf({size:30, total:5, end:5, start, messages});
+  let first = true;
+  const b = convBoot(url => {
+    if(url === '/sessions/a/messages?limit=100'){
+      // 首屏是旧的窗口；对不上之后重取最近一页拿到服务端当前的列表
+      const out = first ? pageOf({size:20, total:5, end:5, start:0, messages:local})
+                        : pageOfRange(0, server);
+      first = false;
+      return out;
+    }
+    if(url === '/sessions/a/messages?from=5&limit=500') return pageOfRange(5, [server[4]]);
+    if(url === '/sessions/a/messages?from=0&limit=500') return pageOfRange(0, server);
+  });
+  await b.run('renderConversation("a",true)');
+  assert.equal(b.run('convState.start'), 0);
+  await b.run('renderConversation("a",false)');
+  assert.deepEqual(convTexts(b), ['p1', 'm3', 'm4', 'm5', 'n1'], '已不存在的 o1 不留在页面上，新消息不丢');
+  assert.equal(b.run('convState.start'), 0);
+  assert.equal(b.run('convState.cursor'), 5);
+});
+
 test('增量刷新：tail 条数不足时回退', async () => {
   const server = {messages: [say('user', 'a', 1), say('assistant', 'b', 2), say('user', 'c', 3)]};
   const b = convBoot(url => {

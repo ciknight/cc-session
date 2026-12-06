@@ -3516,23 +3516,29 @@ async function renderConversation(id, force){
     updateHostedControls(d);
     updateSendSt(id);
     let requestEnd = turnEndHighWater.get(id) || 0;
+    // 放弃已加载的窗口、重新取最近一页：文件被截断/替换，或本地窗口已对不上服务端。
+    // 期间切走了会话或取失败时返回 false，什么都不动
+    const resetToRecent = async () => {
+      requestEnd = turnEndHighWater.get(id) || 0;
+      const freshRes = await fetchT(`/sessions/${encodeURIComponent(id)}/messages?limit=100`);
+      const fresh = await freshRes.json();
+      if(!freshRes.ok || fresh.error || !current()) return false;
+      convState = {id, msgs: (fresh.messages || []).slice(),
+                   total: fresh.total || 0, cursor: fresh.end || 0,
+                   start: fresh.start || 0, size: fresh.size || 0,
+                   hasMore: !!fresh.has_more, loadingEarlier: false, detail: null};
+      clearLiveStream();   // 窗口整个换掉了，旧预览可能属于已不在页面上的回合
+      renderConvList();
+      scrollConvBottom();
+      return true;
+    };
     const mRes = await fetchT(`/sessions/${encodeURIComponent(id)}/messages` +
       `?from=${convState.cursor}&limit=500`);
     const m = await mRes.json();
     if(!mRes.ok || m.error || !current()) return;
     if(convState.id !== id || m.size < convState.size || m.total < convState.total){
-      // 文件被截断/替换：重新取最近一页
-      requestEnd = turnEndHighWater.get(id) || 0;
-      const freshRes = await fetchT(`/sessions/${encodeURIComponent(id)}/messages?limit=100`);
-      const fresh = await freshRes.json();
-      if(!freshRes.ok || fresh.error || !current()) return;
-      convState = {id, msgs: (fresh.messages || []).slice(),
-                   total: fresh.total || 0, cursor: fresh.end || 0,
-                   start: fresh.start || 0, size: fresh.size || 0,
-                   hasMore: !!fresh.has_more, loadingEarlier: false, detail: null};
-      clearLiveStream();   // 文件被截断/替换，旧预览可能属于已不存在的回合
-      renderConvList();
-      scrollConvBottom();
+      // 文件被截断/替换：重新取最近一页（没取到就什么都不确认，下一轮再试）
+      if(!(await resetToRecent())) return;
     } else if(m.messages && m.messages.length){
       const convEl = document.getElementById("conv");
       // 贴底时新消息自动跟底；正在翻看历史时不打扰
@@ -3555,22 +3561,31 @@ async function renderConversation(id, force){
         const last = msgKey(convState.msgs[convState.msgs.length - 1]);
         for(k = msgs.length - 1; k >= 0 && msgKey(msgs[k]) !== last; k--){}
       }
-      if(k >= 0){
-        // 服务端的前插/吸收会挪动下标，不能按“本地最后 overlap 条”硬替换（前面插入会留下重复、
-        // 前面减少会丢掉窗口开头的消息）：按消息身份对齐，本地末尾 n 条对应服务端的那一段，
-        // 其后才是真正的新消息；窗口起点按对齐结果校正
-        const len = convState.msgs.length, n = Math.min(k + 1, len);
-        convState.msgs.splice(len - n, n, ...msgs.slice(k + 1 - n));
-        convState.start = from + k - (len - 1);
-        convState.total = tail.total; convState.cursor = tail.end; convState.size = tail.size;
+      if(k >= 0 && from + k < convState.msgs.length - 1){
+        // 本地窗口的前段被别的页面改写了（那边「加载更早」时，本页窗口开头的独立结果并进了更早的
+        // 工具条目，并掉的比前插的多）：本地比服务端多出这几条，对齐算出来的窗口起点是负的，
+        // 「加载更早」会取错位置。查得出来的前提是重取的那一段覆盖到窗口开头（窗口不长）；
+        // 更长的窗口前段不在重取范围内，维持原状，等下次整页刷新。这里本地已经对不上服务端，
+        // 按截断处理——不留下已不存在的消息
+        if(!(await resetToRecent())) return;
       }else{
-        convState.msgs.push(...m.messages);
-        convState.total = m.total; convState.cursor = m.end; convState.size = m.size;
+        if(k >= 0){
+          // 服务端的前插/吸收会挪动下标，不能按“本地最后 overlap 条”硬替换（前面插入会留下重复、
+          // 前面减少会丢掉窗口开头的消息）：按消息身份对齐，本地末尾 n 条对应服务端的那一段，
+          // 其后才是真正的新消息；窗口起点按对齐结果校正
+          const len = convState.msgs.length, n = Math.min(k + 1, len);
+          convState.msgs.splice(len - n, n, ...msgs.slice(k + 1 - n));
+          convState.start = from + k - (len - 1);
+          convState.total = tail.total; convState.cursor = tail.end; convState.size = tail.size;
+        }else{
+          convState.msgs.push(...m.messages);
+          convState.total = m.total; convState.cursor = m.end; convState.size = m.size;
+        }
+        reconcileLiveParts();   // 正式 part 已落盘：先移除被覆盖的预览再渲染，避免重复
+        clearLiveBubble();
+        renderConvList();
+        if(nearBottom) scrollConvBottom();
       }
-      reconcileLiveParts();   // 正式 part 已落盘：先移除被覆盖的预览再渲染，避免重复
-      clearLiveBubble();
-      renderConvList();
-      if(nearBottom) scrollConvBottom();
     } else {
       convState.total = m.total;
       convState.cursor = m.end != null ? m.end : convState.cursor;
