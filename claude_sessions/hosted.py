@@ -15,6 +15,7 @@ from session_preferences import (APPROVAL_MODES, EFFORT_LEVELS, default_model,
 from . import config, util
 from .util import clip, _arg_present, _arg_index, _merge_hook_settings
 from .interactions import Interaction
+from .tool_tasks import ToolTaskTracker
 from .transcript import _tool_input_data
 
 
@@ -163,6 +164,11 @@ class Hosted:
         self.stream_msg_id = ""
         self.last_part_emit = 0.0
         self.max_queued = 32
+        # 正在执行的命令的实时输出：跟读命令行写的任务输出文件，以 tool_output 事件发出。
+        # 构造时不起线程，第一次 task_started 登记时才起；会话 id 在 init 前后可能变，用函数取
+        self.tool_tasks = ToolTaskTracker(
+            self._emit_tool_output, lambda: self.session_id or self.hid,
+            tasks_root=config.TOOL_TASKS_ROOT)
 
     def alive(self):
         return self.proc is not None and self.status == "running" and not self.stopping
@@ -531,12 +537,15 @@ class Hosted:
                     })})
             elif typ == "system" and obj.get("subtype") == "turn_preempted":
                 self._on_turn_preempted(obj)
+            elif typ == "system" and obj.get("subtype") == "task_started":
+                self._on_task_started(obj)
+            elif typ == "system" and obj.get("subtype") in ("task_updated", "task_notification"):
+                self._on_task_update(obj)
             elif (config.DEBUG_TASK_FRAMES and typ == "system"
-                  and obj.get("subtype") in (
-                      "task_started", "task_progress", "task_updated",
-                      "task_notification")):
-                # 探针：确认 2.1.312 是否在 stdout 发后台任务帧。task_updated 的
-                # 终态（killed/stopped）不一定伴随 task_notification，验证后再接 UI 收尾。
+                  and obj.get("subtype") in ("task_progress", "background_tasks_changed")):
+                # 探针：确认命令行是否在 stdout 发这两种后台任务帧（命令执行期间没有逐条
+                # 输出的帧，输出靠跟读任务输出文件）。task_started / task_updated /
+                # task_notification 已经接入实时输出，不再打探针
                 patch = obj.get("patch") if isinstance(obj.get("patch"), dict) else {}
                 print(f"[probe] {self.hid} system/{obj.get('subtype')} "
                       f"task={obj.get('task_id') or obj.get('tool_use_id')} "
@@ -595,6 +604,7 @@ class Hosted:
                 self.mon._terminal_job_locked(job, "failed",
                     error=job["error"] or f"claude 进程已退出 (code {rc}) {tail}")
             self.ready.notify_all()
+        self.tool_tasks.stop()
         self.mon.queue_changed(self.session_id)
         print(f"[hosted] {self.hid} 退出 code={rc} 会话={self.session_id}"
               + (f" stderr: {tail}" if tail else ""), flush=True)
@@ -949,6 +959,8 @@ class Hosted:
             if notify:
                 self.turns += 1
         self.mon.queue_changed(job["session"])
+        # 回合结束：这一轮还没收到结束帧的命令不再跟读（进程退出那条路由 tool_tasks.stop 收）
+        self.tool_tasks.drop_job(job.get("id"))
         if not notify:
             return
         print(f"[hosted] {self.hid} 第 {self.turns} 轮 {status} job={job.get('id')}"
@@ -1170,6 +1182,72 @@ class Hosted:
             self.stream_text = ""
         self._emit_session_event("turn_delta", {
             "hosted": self.hid, "job": job.get("id"), "text": ""}, transient=True)
+
+    # ---------- 命令的实时输出 ----------
+
+    def _emit_tool_output(self, data):
+        self._emit_session_event("tool_output", {"hosted": self.hid, **data},
+                                 transient=True)
+
+    def _on_task_started(self, obj):
+        """命令行开始执行一条命令（system/task_started）：登记到跟读器。
+
+        这一帧比工具调用晚两三秒（执行前检查），工具的流式预览块此时已经完整：
+        工具名与精简后的参数从那里取。只跟 shell 命令（task_type 缺省或 local_bash）。
+        """
+        task_id = obj.get("task_id")
+        tool_use_id = obj.get("tool_use_id")
+        if not (isinstance(task_id, str) and task_id
+                and isinstance(tool_use_id, str) and tool_use_id):
+            return
+        task_type = obj.get("task_type")
+        if task_type is not None and task_type != "local_bash":
+            return
+        with self.ready:
+            job_id = self.current.get("id") if self.current else None
+            state = self.stream_blocks.get(tool_use_id)
+            name, input_data = "", {}
+            if state is not None and state.get("kind") == "tool":
+                name = state.get("name") or ""
+                parsed = None
+                if not state.get("truncated"):
+                    if state.get("partial_json"):
+                        try:
+                            parsed = json.loads(state["partial_json"])
+                        except (TypeError, ValueError):
+                            parsed = None
+                    else:
+                        # 旧版 CLI 可能只在 content_block_start 带完整 input
+                        parsed = state.get("initial_input")
+                if not isinstance(parsed, dict):
+                    parsed = state.get("initial_input")
+                input_data = _tool_input_data(parsed)
+        description = obj.get("description")
+        # 跟读器有自己的锁：出了 ready 再登记，不在持有 ready 时碰它
+        self.tool_tasks.start(task_id, tool_use_id, job_id, name=name,
+                              input_data=input_data,
+                              description=description if isinstance(description, str) else "",
+                              background=bool(obj.get("is_backgrounded")))
+
+    def _on_task_update(self, obj):
+        """命令结束的两条路：task_notification 任何状态都算；task_updated 只有非运行状态
+        才算（终态 killed/stopped 不一定伴随 task_notification）。"""
+        task_id = obj.get("task_id")
+        if not (isinstance(task_id, str) and task_id):
+            return
+        if obj.get("subtype") == "task_notification":
+            status = obj.get("status")
+            self.tool_tasks.finish(
+                task_id, status if isinstance(status, str) and status else "completed")
+            return
+        patch = obj.get("patch")
+        status = patch.get("status") if isinstance(patch, dict) else None
+        if isinstance(status, str):
+            self.tool_tasks.note_status(task_id, status)
+
+    def live_outputs(self):
+        """正在执行的命令的实时输出（详情接口与会话快照用）；每项带 hosted。"""
+        return [{"hosted": self.hid, **item} for item in self.tool_tasks.snapshot()]
 
     # ---------- 权限审批 ----------
     def _on_can_use_tool(self, obj):
@@ -1471,6 +1549,7 @@ class Hosted:
                 "fast_mode_state": self.fast_mode_state,
                 "fast_mode_reason": self.fast_mode_reason,
                 "last_conversation_reset": self.last_conversation_reset,
+                "live_tasks": self.tool_tasks.count(),
                 "needs_rehost": self.needs_rehost,
                 "turns": turns, "returncode": self.returncode,
                 "started_at": self.started_at, "stderr_tail": list(self.stderr_tail)}

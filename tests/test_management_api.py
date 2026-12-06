@@ -158,6 +158,23 @@ class ManagementAPITests(unittest.TestCase):
         h.last_rate_limit = {"status": "rejected", "resets_at": 1}
         self.assertIsNone(json.load(self.request("/sessions/sid-1"))["hosted_rate_limit"])
 
+    def test_detail_and_session_snapshot_carry_live_outputs(self):
+        # 中途打开页面、SSE 断开时靠轮询兜底：详情接口与会话级快照都带正在执行的命令的实时输出
+        from claude_sessions import hosted
+        live = [{"hosted": "h-1", "job": "job-1", "tool_use_id": "toolu_1", "task_id": "t-1",
+                 "name": "Bash", "input": {"command": "ls"}, "description": "", "background": False,
+                 "text": "a\n", "bytes": 2, "lines": 1, "done": False, "status": ""}]
+        fake = hosted.Hosted(self.mon, str(self.project))
+        fake.hid = "h-1"
+        fake.proc = object()
+        fake.status = "running"
+        fake.live_outputs = lambda: list(live)
+        self.mon.hosted_by_sid["sid-1"] = fake
+        self.assertEqual(json.load(self.request("/sessions/sid-1"))["live_outputs"], live)
+        self.assertEqual(self.snapshot_data("sid-1")["live_outputs"], live)
+        fake.status = "exited"
+        self.assertEqual(json.load(self.request("/sessions/sid-1"))["live_outputs"], [])
+
     def test_management_write_validation_and_queue_without_transcript(self):
         host = monitor.Hosted(self.mon, str(self.project), 'unscanned')
         host.status = 'running'

@@ -178,6 +178,104 @@ class HostedStreamTests(unittest.TestCase):
             self.host._finish_job(self.job, "completed", notify=False)
         self.assertEqual(self.host.stream_blocks, {})
 
+    # ---------- 命令的实时输出 ----------
+
+    def _task_tracker(self):
+        # 沿用 Hosted 自己的 tracker（emit 包装与 hosted 字段是真的），只把输出目录指到临时目录、
+        # 关掉线程与节流，由测试直接 poll()
+        tracker = self.host.tool_tasks
+        tracker.threaded = False
+        tracker.emit_interval = 0
+        tracker.root = self.root / "claude"
+        self.folder = tracker.root / "proj" / "sid" / "tasks"
+        self.folder.mkdir(parents=True, exist_ok=True)
+        return tracker
+
+    def _tool_output_events(self):
+        return [(data, transient) for kind, data, transient in self.events
+                if kind == "tool_output"]
+
+    def _output(self, data):
+        with open(self.folder / "task-1.output", "ab") as stream:
+            stream.write(data)
+
+    def _bash_block(self):
+        self._stream({"type": "message_start", "message": {"id": "msg-t"}})
+        self._stream({"type": "content_block_start", "index": 0,
+                      "content_block": {"type": "tool_use", "id": "toolu_b",
+                                        "name": "Bash", "input": {}}})
+        self._stream({"type": "content_block_delta", "index": 0,
+                      "delta": {"type": "input_json_delta",
+                                "partial_json": '{"command": "sleep 9", "description": "等一会儿"}'}})
+        self._stream({"type": "content_block_stop", "index": 0})
+
+    def test_task_started_tracks_the_tool_and_streams_its_output(self):
+        self._task_tracker()
+        self._bash_block()
+        self.host._on_task_started({
+            "subtype": "task_started", "task_id": "task-1", "tool_use_id": "toolu_b",
+            "description": "等一会儿", "is_backgrounded": False, "task_type": "local_bash"})
+        snapshot = self.host.live_outputs()
+        self.assertEqual((len(snapshot), snapshot[0]["name"], snapshot[0]["input"]["command"],
+                          snapshot[0]["job"], snapshot[0]["hosted"]),
+                         (1, "Bash", "sleep 9", "job-1", self.host.hid))
+        self._output(b"line 1\n")
+        self.host.tool_tasks.poll()
+        self._output(b"line 2\n")
+        self.host._on_task_update({"subtype": "task_notification", "task_id": "task-1",
+                                   "tool_use_id": "toolu_b", "status": "completed"})
+        self.assertEqual([(e["text"], e["done"], e["status"]) for e, _ in self._tool_output_events()],
+                         [("line 1\n", False, ""), ("line 1\nline 2\n", True, "completed")])
+        self.assertTrue(all(transient for _, transient in self._tool_output_events()))
+        self.assertEqual([(e["hosted"], e["tool_use_id"]) for e, _ in self._tool_output_events()],
+                         [(self.host.hid, "toolu_b")] * 2)
+        self.assertEqual(self.host.live_outputs(), [])
+
+    def test_task_updated_terminal_state_ends_the_task_without_notification(self):
+        self._task_tracker()
+        self._bash_block()
+        self.host._on_task_started({"subtype": "task_started", "task_id": "task-1",
+                                    "tool_use_id": "toolu_b", "task_type": "local_bash"})
+        self.host._on_task_update({"subtype": "task_updated", "task_id": "task-1",
+                                   "patch": {"status": "running"}})
+        self.assertEqual(len(self.host.live_outputs()), 1)
+        self.host._on_task_update({"subtype": "task_updated", "task_id": "task-1",
+                                   "patch": {"status": "killed"}})
+        self.assertEqual([(e["done"], e["status"]) for e, _ in self._tool_output_events()],
+                         [(True, "killed")])
+
+    def test_non_shell_tasks_and_bad_frames_are_ignored(self):
+        self._task_tracker()
+        self.host._on_task_started({"subtype": "task_started", "task_id": "agent-1",
+                                    "tool_use_id": "toolu_b", "task_type": "local_agent"})
+        self.host._on_task_started({"subtype": "task_started", "tool_use_id": "toolu_b",
+                                    "task_type": "local_bash"})
+        self.host._on_task_update({"subtype": "task_notification", "status": "completed"})
+        self.assertEqual(self.host.live_outputs(), [])
+        self.assertEqual(self.events, [])
+
+    def test_finishing_the_job_drops_its_running_tasks(self):
+        self._task_tracker()
+        self._bash_block()
+        self.host._on_task_started({"subtype": "task_started", "task_id": "task-1",
+                                    "tool_use_id": "toolu_b", "task_type": "local_bash"})
+        self.host._finish_job(self.job, "completed", notify=False)
+        self.assertEqual(self.host.live_outputs(), [])
+
+    def test_stop_ends_the_reader_thread(self):
+        tracker = hosted.ToolTaskTracker(lambda data: None, "sid",
+                                         tasks_root=self.root / "claude", interval=0.01)
+        tracker.start("t-1", "toolu_1", "job-1")
+        thread = tracker._thread
+        self.assertTrue(thread and thread.is_alive())
+        tracker.stop()
+        thread.join(timeout=2)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(tracker.count(), 0)           # 进程退出了，记录随之清掉
+        tracker.start("t-2", "toolu_2", "job-1")       # 停了之后不再登记，也不再起线程
+        self.assertIsNone(tracker._thread)
+        self.assertEqual(tracker.count(), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

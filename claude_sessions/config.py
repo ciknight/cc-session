@@ -80,6 +80,10 @@ WEBHOOK_QUEUE_LIMIT = 1000
 # 临时探针：打印托管进程 stdout 的后台任务帧，确认 CLI 是否发送 task_updated 等事件
 DEBUG_TASK_FRAMES = os.environ.get("CLAUDE_SESSIONS_DEBUG_TASK_FRAMES") == "1"
 
+# 托管命令的实时输出：命令行把输出写进 <TOOL_TASKS_ROOT>/<项目哈希>/<会话 id>/tasks/<task_id>.output。
+# None 表示命令行的默认位置 <CLAUDE_CODE_TMPDIR 或系统临时目录>/claude
+TOOL_TASKS_ROOT = None
+
 # 提示词模板：服务端全局共享，数量与单条长度设限，避免文件与浮层无限膨胀
 PROMPT_TEMPLATE_LIMIT = 100
 PROMPT_TEMPLATE_TITLE_CHARS = 80

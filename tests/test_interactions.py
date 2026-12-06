@@ -354,6 +354,45 @@ class InteractionTests(unittest.TestCase):
         self.assertEqual(retry["error_status"], 503)
         self.assertEqual(retry["attempt"], 1)
 
+    def test_live_tool_output_flows_for_a_hosted_turn(self):
+        tasks_root = self.root / "claude-tasks"
+        original = subprocess.Popen
+        fake = str(Path(__file__).with_name("fake_claude.py"))
+
+        def popen(cmd, **kwargs):
+            kwargs["env"] = dict(kwargs.get("env") or {}, FAKE_TASKS_ROOT=str(tasks_root))
+            return original([sys.executable, fake] + cmd[1:], **kwargs)
+        self.mon.first_scan_done = True
+        q = queue.Queue()
+        self.mon.subscribers.append(q)
+        with patch.object(config, "TOOL_TASKS_ROOT", tasks_root), \
+                patch.object(hosted.subprocess, "Popen", side_effect=popen):
+            code, resp = self.mon.host_session(str(self.root), None, "task-output",
+                                               model="opus", approval="full")
+        self.assertEqual(code, 202)
+        host = self.mon.hosted[resp["hosted_id"]]
+        self.hosts.append(host)
+        host.tool_tasks.interval = 0.05
+        self.assertTrue(self.wait_for(
+            lambda: self.mon.jobs[resp["job_id"]]["status"] == "done", timeout=10))
+        outputs = []
+        while True:
+            try:
+                item = q.get_nowait()
+            except queue.Empty:
+                break
+            if item["type"] == "tool_output":
+                outputs.append(item["data"])
+        self.assertGreaterEqual(len(outputs), 2)
+        self.assertEqual([item["text"] for item in outputs if item["done"]],
+                         ["line 1\nline 2\nline 3\n"])
+        texts = [item["text"] for item in outputs]
+        self.assertEqual(texts, sorted(texts, key=len))
+        self.assertEqual((outputs[0]["name"], outputs[0]["tool_use_id"], outputs[0]["job"]),
+                         ("Bash", "toolu_task", resp["job_id"]))
+        self.assertEqual(host.live_outputs(), [])
+        self.assertEqual(self.mon.jobs[resp["job_id"]]["result"], "task-output-done")
+
     def test_lifecycle_completed_before_result(self):
         host, job = self.start_host("lifecycle-first")
         self.assertTrue(self.wait_for(

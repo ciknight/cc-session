@@ -372,6 +372,8 @@ def make_handler(mon, refresh_interval):
                                          if h and h.alive() else None)
                 d["hosted_conversation_reset"] = (h.last_conversation_reset
                                                   if h and h.alive() else None)
+                # 正在执行的命令的实时输出：SSE 断了或中途打开页面时靠轮询兜底
+                d["live_outputs"] = h.live_outputs() if h and h.alive() else []
                 # 命令行最近上报的权限模式；未托管时没有进程可问
                 d["permission_mode"] = h.cli_permission_mode if h and h.alive() else None
                 return self._json(d)
@@ -913,6 +915,8 @@ def make_handler(mon, refresh_interval):
                                        and (h.current or h.processing)),
                         "text": getattr(h, "stream_text", "") if h else "",
                     },
+                    # 正在执行的命令的实时输出：tool_output 是瞬时事件，重连对账靠这份快照
+                    "live_outputs": h.live_outputs() if h and h.alive() else [],
                 }
             else:
                 with mon.lock:

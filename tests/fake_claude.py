@@ -1,8 +1,10 @@
 """测试专用 stream-json 进程，不连接模型服务。"""
 import json
+import os
 import sys
 import threading
 import time
+from pathlib import Path
 
 # 服务用 UTF-8 写 stdin（与真实命令行一致）；Windows 中文系统的默认代码页是 GBK，
 # 不重设的话中文消息会被读成乱码
@@ -235,6 +237,37 @@ for line in sys.stdin:
             emit({"type": "stream_event", "event": {
                 "type": "content_block_stop", "index": 1}})
             complete(uuid, "stream-parts-done")
+        elif text == "task-output":
+            # 复现真实命令行：先发工具调用的流式帧，再发 task_started；命令执行期间 stdout
+            # 没有任何输出帧，输出实时写进 <FAKE_TASKS_ROOT>/proj-hash/fake-session/tasks/
+            # task-1.output，结束时发 task_notification
+            emit({"type": "stream_event", "event": {
+                "type": "message_start", "message": {"id": "msg-task"}}})
+            emit({"type": "stream_event", "event": {
+                "type": "content_block_start", "index": 0,
+                "content_block": {"type": "tool_use", "id": "toolu_task",
+                                  "name": "Bash", "input": {}}}})
+            emit({"type": "stream_event", "event": {
+                "type": "content_block_delta", "index": 0,
+                "delta": {"type": "input_json_delta",
+                          "partial_json": '{"command": "for i in 1 2 3; do echo line $i; '
+                                          'sleep 0.3; done", "description": "每 0.3 秒打一行"}'}}})
+            emit({"type": "stream_event", "event": {"type": "content_block_stop", "index": 0}})
+            emit({"type": "system", "subtype": "task_started", "task_id": "task-1",
+                  "tool_use_id": "toolu_task", "description": "每 0.3 秒打一行",
+                  "is_backgrounded": False, "task_type": "local_bash"})
+            tasks_root = os.environ.get("FAKE_TASKS_ROOT")
+            if tasks_root:
+                folder = Path(tasks_root) / "proj-hash" / "fake-session" / "tasks"
+                folder.mkdir(parents=True, exist_ok=True)
+                for n in (1, 2, 3):
+                    with open(folder / "task-1.output", "ab") as stream:
+                        stream.write(f"line {n}\n".encode("utf-8"))
+                    time.sleep(0.3)
+            emit({"type": "system", "subtype": "task_notification", "task_id": "task-1",
+                  "tool_use_id": "toolu_task", "status": "completed",
+                  "output_file": "", "duration_ms": 900})
+            complete(uuid, "task-output-done")
         elif text in ("slow", "interrupt-me") or text.startswith(RESUME_PREFIX):
             pending_interrupt_uuid = uuid
             threading.Thread(target=slow_turn, args=(uuid, text), daemon=True).start()
