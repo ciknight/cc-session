@@ -3364,3 +3364,44 @@ test('预览页：meta 缺少 mime 时类型 chip 回落到「音视频」', asy
   await settle();
   assert.match(b.node('pv-chip').textContent, /^音视频 · /);
 });
+
+test('降噪标记：完成的工具卡可隐藏，未完成与交互类保持可见', () => {
+  const b = boot();
+  b.run('convState.detail={state:"idle",subagents:[]}');
+  const tool = p => b.run(`toolPartHtml(${JSON.stringify(p)})`);
+  assert.match(tool({type:"tool",tool_use_id:"t1",name:"Bash",input:"ls",result:{kind:"text",text:"ok"}}),
+    /<details class="tool-details[^>]*data-q="hide"/);
+  assert.doesNotMatch(tool({type:"tool",tool_use_id:"t2",name:"Bash",input:"ls"}), /data-q="hide"/, '待结果');
+  assert.doesNotMatch(tool({type:"tool",tool_use_id:"t3",name:"Bash",input:"ls",result:{is_error:true,text:"boom"}}),
+    /data-q="hide"/, '失败');
+  b.run('convState.detail={state:"working",subagents:[]}');
+  assert.doesNotMatch(tool({type:"tool",tool_use_id:"t4",name:"Read",input:{file_path:"a"}}), /data-q="hide"/, '运行中');
+  assert.doesNotMatch(tool({type:"tool",tool_use_id:"t5",name:"Agent",input:{description:"x"},result:{text:"report"}}),
+    /data-q="hide"/, 'Agent 卡');
+  const group = parts => b.run(`toolGroupHtml(${JSON.stringify(parts)})`);
+  const ok = {type:"tool",name:"Read",input:{},result:{kind:"text",text:"1"}};
+  const bad = {type:"tool",name:"Read",input:{},result:{is_error:true,text:"x"}};
+  assert.match(group([{...ok,tool_use_id:"a"},{...ok,tool_use_id:"b"}]), /<details class="tool-group"[^>]*data-q="hide"/);
+  assert.doesNotMatch(group([{...ok,tool_use_id:"a"},{...bad,tool_use_id:"b"}]), /<details class="tool-group"[^>]*data-q="hide"/);
+  assert.equal((tool({type:"tool_result",tool_use_id:"o1",content:"late result"}).match(/data-q="hide"/g) || []).length,
+    2, '成功的独立结果整体隐藏');
+  assert.doesNotMatch(tool({type:"tool_result",tool_use_id:"o2",is_error:true,content:"late failure"}), /data-q="hide"/);
+  assert.match(tool({type:"tool_note",text:"备注"}), /data-q="hide"/);
+  assert.match(html, /body\.quiet \[data-q="hide"\]\{display:none!important\}/);
+  assert.match(html, /body\.quiet \.msg\[data-qempty\]\{display:none\}/);
+  assert.equal((html.match(/body\.quiet [^{]*\{/g) || []).length, 2,
+    '降噪只有这两条选择器，流式预览等其余元素不受影响');
+});
+
+test('降噪标记：只剩已完成工具调用的消息块整块隐藏', () => {
+  const b = boot();
+  b.run('convState.detail={state:"idle",subagents:[]}');
+  const html = parts => b.run(`convGroupHtml({role:"assistant",ts:0,parts:${JSON.stringify(parts)}})`);
+  const done = {type:"tool",tool_use_id:"a",name:"Read",input:{},result:{kind:"text",text:"1"}};
+  assert.match(html([done]), /class="msg assistant" data-qempty="1"/);
+  assert.doesNotMatch(html([{type:"text",text:"结论"},done]), /data-qempty/);
+  assert.doesNotMatch(html([{type:"tool",tool_use_id:"a",name:"Bash",input:{}}]), /data-qempty/, '运行中的工具');
+  assert.doesNotMatch(html([{type:"tool",tool_use_id:"a",name:"Agent",input:{},result:{text:"report"}}]), /data-qempty/);
+  assert.doesNotMatch(html([{type:"error",text:"boom"}]), /data-qempty/);
+  assert.doesNotMatch(html([{type:"command",command:"/clear"}]), /data-qempty/, '命令气泡');
+});

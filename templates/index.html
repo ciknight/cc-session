@@ -341,6 +341,10 @@ main.convview .composer{flex:none;margin:10px 18px 12px}
 /* 沉浸模式：仅移动端会话视图生效（body.zen 由 applyZen 按视图同步），按钮也只在窄屏显示 */
 #zenbtn{display:none}
 #zenbtn.on{border-color:var(--acc);color:var(--acc)}
+/* 降噪模式：可隐藏元素在渲染时打好 data-q / data-qempty 标记（见 quietKeeps），
+   与开关状态无关；切换只改 body 上的 quiet 类，不重新渲染、不重新解析 Markdown */
+body.quiet [data-q="hide"]{display:none!important}
+body.quiet .msg[data-qempty]{display:none}
 /* 移动端：抽屉式侧栏 */
 #menu{display:none}
 #mask{display:none}
@@ -2432,10 +2436,32 @@ function agentCardHtml(p){
     resultText + (link ? `<div class="agent-actions">${link}</div>` : "") +
     `</div></details>`;
 }
+/* ---------- 降噪标记 ---------- */
+// 可隐藏元素在渲染时打好标记，与降噪开关的状态无关：切换只改 body 上的 quiet 类，
+// 不改变渲染签名，不触发重新渲染，也不重新解析 Markdown。
+const Q_HIDE = ' data-q="hide"';
+// 降噪后这组 part 是否还有可见内容；全部可隐藏时整个消息块标记 data-qempty。
+// 运行中/失败/未完成/待结果的工具卡、Agent/问答/审批类工具、错误、文本、图片、
+// 思考、压缩、命令气泡都算始终可见；未知类型按可见处理
+function quietKeeps(parts){
+  for(const p of parts || []){
+    if(!p) continue;
+    if(p.type === "tool"){
+      if(TOOL_NO_GROUP.has(p.name) || toolStatus(p) !== "done") return true;
+    }else if(p.type === "tool_result"){
+      if(p.is_error || p.kind === "error") return true;
+    }else if(p.type !== "tool_note") return true;
+  }
+  return false;
+}
 function toolPartHtml(p){
-  if(p.type === "tool_result")
-    return `<div class="tool">🔧 工具结果${p.is_error ? " (错误)" : ""}</div>` + toolResultHtml(p);
-  if(p.type === "tool_note") return `<div class="sysbody">${esc(p.text)}</div>`;
+  if(p.type === "tool_result"){
+    // 独立展示的结果（对应工具调用在已加载窗口之外）：成功的整体可隐藏，失败的保留
+    const q = (p.is_error || p.kind === "error") ? "" : Q_HIDE;
+    return `<div class="tool"${q}>🔧 工具结果${p.is_error ? " (错误)" : ""}</div>` +
+      (q ? `<div${q}>` + toolResultHtml(p) + "</div>" : toolResultHtml(p));
+  }
+  if(p.type === "tool_note") return `<div class="sysbody"${Q_HIDE}>${esc(p.text)}</div>`;
   if(p.type === "error") return `<div class="terror">✗ ${esc(p.text)}</div>`;
   if(p.name === "Agent" || p.name === "Task") return agentCardHtml(p);
   const view = toolView(p);
@@ -2451,7 +2477,9 @@ function toolPartHtml(p){
   const args = inputData && Object.keys(inputData).length
     ? JSON.stringify(inputData, null, 2) : "";
   const category = view.cat && view.cat !== "default" ? " tool-cat-" + view.cat : "";
-  return `<details class="tool-details${category}"${key ? detailsAttrs(key, running) : ""}>` +
+  // “完成”的普通工具卡可隐藏；交互类工具（TOOL_NO_GROUP）即使完成也保留
+  const q = toolStatus(p) === "done" && !TOOL_NO_GROUP.has(p.name) ? Q_HIDE : "";
+  return `<details class="tool-details${category}"${q}${key ? detailsAttrs(key, running) : ""}>` +
     `<summary><span class="tool-kind">${esc(view.label)}</span>` +
     (view.value ? `<code class="tool-value">${esc(view.value)}</code>` : "") +
     toolStatusHtml(p) + diffStatsHtml(result && result.stats) + `</summary>` +
@@ -2477,7 +2505,9 @@ function toolGroupHtml(run){
   const errors = run.filter(p => toolStatus(p) === "error").length;
   const key = "toolgroup:" + (run[0].tool_use_id || hashText(view.label + "|" + previews.join("|")))
     + (running ? ":running" : "");
-  return `<details class="tool-group"${detailsAttrs(key, running > 0)}>` +
+  // 组内全部“完成”才整组可隐藏；含失败、运行中、待结果的组保留
+  const q = run.every(p => toolStatus(p) === "done") ? Q_HIDE : "";
+  return `<details class="tool-group"${q}${detailsAttrs(key, running > 0)}>` +
     `<summary><span class="tool-kind">${esc(view.label)}</span>` +
     `<span class="tool-count">×${run.length}</span>` +
     (previews.length ? `<span class="tool-value">${esc(previews.join(", ") + (extra ? `, +${extra} 个` : ""))}</span>` : "") +
@@ -2591,7 +2621,9 @@ function convGroupHtml(g){
   const when = g.ts ? new Date(g.ts*1000).toLocaleString() : "";
   const copy = (g.role === "user" || g.role === "assistant") && groupCopyText(g)
     ? '<button class="copybtn" data-copy title="复制消息">复制</button>' : "";
-  return `<div class="msg ${g.role}"><div class="mhead">${who} · ${when}${copy}</div>${body}</div>`;
+  // 降噪后块内没有任何可见内容时整块隐藏（连同消息头）
+  const q = quietKeeps(g.parts) ? "" : ' data-qempty="1"';
+  return `<div class="msg ${g.role}"${q}><div class="mhead">${who} · ${when}${copy}</div>${body}</div>`;
 }
 function convHtml(messages){
   return convGroups(messages).map(convGroupHtml).join("");
