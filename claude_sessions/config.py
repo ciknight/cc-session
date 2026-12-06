@@ -29,6 +29,11 @@ SCAN_MAX_BYTES_PER_TICK = 4 * 1024 * 1024
 # 超大 base64 行不应让每个缓存周期都把几十 MB 编码落盘
 SCAN_CACHE_BUF_LIMIT = 8 * 1024 * 1024
 
+# token 用量按 message.id 去重：同一 assistant 消息的多个 content block 行各带一份相同 usage
+USAGE_VERSION = 2                             # 用量字段版本；旧缓存条目没有它，恢复后需后台重算
+USAGE_SEEN_LIMIT = 32                         # 每个会话记住最近多少个 message.id（实测重现间隔最大 10 行）
+USAGE_RECOUNT_CHUNK_BYTES = 8 * 1024 * 1024   # 旧缓存重算每读多少字节让出一次 GIL
+
 # 外部 CLI 存活探测：读 ~/.claude/sessions/<pid>.json（sessionId/pid），
 # 校验进程仍存活。用于长工具执行时不被 --stale 误判，以及进程退出后的收尾。
 LIVENESS_SCAN_SECONDS = 5
