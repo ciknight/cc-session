@@ -344,7 +344,10 @@ main.convview .composer{flex:none;margin:10px 18px 12px}
 .utable{width:100%;border-collapse:collapse;font-size:13px}
 .utable th,.utable td{padding:6px 12px 6px 0;text-align:right;white-space:nowrap;font-weight:400;
   font-variant-numeric:tabular-nums;border-bottom:1px solid var(--bd)}
-.utable th:first-child,.utable thead th{text-align:left}
+/* 名称列靠左；条形列也靠左（条形从同一条左边基线起画，右端长短可比）；其余是数字列，
+   表头与数据一律靠右，二者才对得齐 */
+.utable th:first-child{text-align:left}
+.utable thead th:nth-child(2),.utable td.ucell-bar{text-align:left}
 .utable thead th{color:var(--mut);font-size:12px;border-bottom:none}
 .ucell-bar{width:36%;min-width:120px}
 .ubar{display:inline-block;max-width:100%;padding:8px 0;cursor:default;outline:none}
@@ -361,7 +364,15 @@ main.convview .composer{flex:none;margin:10px 18px 12px}
   color:var(--bg);font-size:12px;line-height:1.5;white-space:pre;pointer-events:none;
   box-shadow:0 4px 14px rgba(0,0,0,.18)}
 #viztip[hidden]{display:none}
-@media(max-width:768px){.u-opt{display:none}.ucell-bar{width:28%}}
+/* 手机（≤768px）：隐藏"输出""缓存写"两列，并收紧列距、条形列与计量条——按天表不用
+   横向滑动就能看到命中率（这是页面上最该一眼看到的数）；名称很长的行（项目）仍在
+   表格内部横向滚动 */
+@media(max-width:768px){
+  .u-opt{display:none}
+  .utable th,.utable td{padding-right:8px}
+  .ucell-bar{width:auto;min-width:72px}
+  .umeter{width:36px;margin-right:4px}
+}
 /* 提示词模板浮层：同 #queuepop/#syspop 挂 body 顶层，锚定发送框的「模板」按钮 */
 #tplpop{position:fixed;z-index:200;width:min(92vw,460px);max-height:min(70vh,520px);
   overflow-y:auto;background:var(--bg);border:1px solid var(--bd);border-radius:8px;
@@ -4424,9 +4435,9 @@ function usageHtml(data){
     `<h3>按模型</h3>${usageTableHtml(data.models, "模型", r => r.model || "?")}` +
     `<h3>按项目</h3>${usageTableHtml(data.projects, "项目", r => projName(r.project))}</section>`;
 }
-let usageTipAnchor = null, usageTipByFocus = false;   // 提示框当前锚定的条形，以及是否由键盘聚焦触发
+let usageTipAnchor = null;   // 提示框当前锚定的条形（悬停、聚焦或点按的）
 function hideUsageTip(){
-  usageTipAnchor = null; usageTipByFocus = false;
+  usageTipAnchor = null;
   const tip = document.getElementById("viztip");
   if(tip) tip.hidden = true;
 }
@@ -4442,21 +4453,22 @@ function placeUsageTip(tip, el){
   tip.style.left = Math.round(left) + "px";
   tip.style.top = Math.round(top) + "px";
 }
-function showUsageTip(el, byFocus){
+function showUsageTip(el){
   const tip = document.getElementById("viztip");
   if(!tip || !el || !el.dataset || !el.dataset.tip) return;
-  usageTipAnchor = el; usageTipByFocus = !!byFocus;
+  usageTipAnchor = el;
   tip.textContent = el.dataset.tip;     // 纯文本写入，不解析 HTML
   tip.hidden = false;
   placeUsageTip(tip, el);
 }
-// 滚动或视口变化后条形位置变了：悬停/点按的提示直接收起（指针多半已不在条形上）；
-// 键盘聚焦的提示跟着条形重新定位——Tab 到视野外的条形时浏览器会滚动，聚焦的提示不能因此消失
+// 滚动或视口变化后条形位置变了：提示框跟着条形重新定位，悬停与键盘聚焦一视同仁。
+// 悬停的提示若一滚就收起，指针不动就不会再有悬停事件，提示再也不出现；Tab 到视野外的
+// 条形时浏览器也会先滚动，聚焦的提示同样不能因此消失。指针确实已离开条形时，浏览器在
+// 滚动结束后会补发 pointerout 把它收起
 function reflowUsageTip(){
   const tip = document.getElementById("viztip");
   if(!tip || tip.hidden) return;
-  if(usageTipByFocus && usageTipAnchor && usageTipAnchor.isConnected !== false)
-    placeUsageTip(tip, usageTipAnchor);
+  if(usageTipAnchor && usageTipAnchor.isConnected !== false) placeUsageTip(tip, usageTipAnchor);
   else hideUsageTip();
 }
 // 条形提示框：悬停、键盘聚焦与触屏点按看到同一份内容。
@@ -4474,7 +4486,7 @@ function bindUsageTips(){
   });
   // 触屏没有悬停（点按后 pointerout 立刻触发）：点条形显示，点别处收起
   panel.addEventListener("click", e => { const el = barFrom(e.target); if(el) showUsageTip(el); else hideUsageTip(); });
-  panel.addEventListener("focusin", e => { const el = barFrom(e.target); if(el) showUsageTip(el, true); });
+  panel.addEventListener("focusin", e => { const el = barFrom(e.target); if(el) showUsageTip(el); });
   panel.addEventListener("focusout", e => { if(barFrom(e.target)) hideUsageTip(); });
 }
 // 条形随页面滚动或视口变化后位置变了

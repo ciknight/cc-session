@@ -3795,6 +3795,12 @@ test('用量面板：样式遵循图表规范', () => {
   assert.match(html, /--viz1:#338ced;--viz2:#e76624;--viz3:#00a888/, '深色背景另选一组');
   assert.match(html, /\.ubar-in\{[^}]*height:8px[^}]*gap:2px|\.ubar-in\{[^}]*gap:2px[^}]*height:8px/);
   assert.match(html, /\.utable (th|td),\.utable (th|td)\{[^}]*tabular-nums/);
+  assert.match(html, /\.utable thead th:nth-child\(2\),\.utable td\.ucell-bar\{text-align:left\}/, '条形从左边基线起画');
+  // 手机上隐藏次要列的同时收紧列距、条形列与计量条：按天表不用横向滑动就能看到命中率
+  const narrow = html.match(/@media\(max-width:768px\)\{\s*\.u-opt\{display:none\}([^}]*)\}([^}]*)\}([^}]*)\}/);
+  assert.ok(narrow && /padding-right:8px/.test(narrow[1]) && /width:auto;min-width:72px/.test(narrow[2])
+    && /width:36px/.test(narrow[3]), '窄屏规则：列距 8px、条形列最小 72px、计量条 36px');
+  assert.doesNotMatch(html, /\.utable th:first-child,\.utable thead th\{text-align:left\}/, '数字表头与数据一样靠右');
   assert.match(html, /<div id="viztip" role="tooltip" hidden><\/div>/);
   assert.match(html, /body\.insession #notifybtn,body\.insession #sysbtn,body\.insession #usagebtn\{display:none!important\}/);
 });
@@ -3827,10 +3833,12 @@ test('用量面板：条形悬停与聚焦显示同一份提示，监听只挂�
   assert.equal(tip.hidden, false, 'Tab 到视野外的条形时浏览器会滚动，聚焦的提示不能因此消失');
   panel.dispatchEvent({type:'focusout', target:bar});
   assert.equal(tip.hidden, true);
+  panel.dispatchEvent({type:'pointerout', target:bar, relatedTarget:{}, });
   panel.dispatchEvent({type:'pointerover', target:bar});
   onScroll();
-  assert.equal(tip.hidden, true, '悬停提示在滚动后收起（指针多半已不在条形上）');
-  panel.dispatchEvent({type:'pointerover', target:bar});
+  assert.equal(tip.hidden, false, '悬停提示在滚动后跟着条形重新定位：指针不动就不会再有悬停事件，不能收起');
+  panel.dispatchEvent({type:'pointerout', target:bar, relatedTarget:{}, });
+  assert.equal(tip.hidden, true, '滚动结束后浏览器补发 pointerout，指针已离开条形才收起');
   panel.dispatchEvent({type:'click', target:elsewhere});
   assert.equal(tip.hidden, true, '点别处收起（触屏点按后没有悬停）');
   panel.dispatchEvent({type:'click', target:bar});
