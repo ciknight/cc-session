@@ -28,7 +28,8 @@ uv run monitor.py --webhook http://localhost:3000/hook
 根 `monitor.py` 是入口与兼容 facade（re-export 公共符号，`import monitor` 的旧用法与
 `uv run monitor.py` 均不变）；实现按职责拆在 `claude_sessions/` 包：
 
-- `core.py` — `Monitor`：会话注册表、轮询扫描、远程消息/队列、审批协调、事件分发（协调中枢）
+- `core.py` — `Monitor`：会话注册表、轮询扫描、远程消息/队列、审批协调、事件分发（协调中枢）、
+  用量汇总（`usage_report`）与已清理转录的用量历史
 - `hosted.py` — `Hosted`：常驻 claude 进程（stream-json 双向）
 - `session.py` — `Session`：单个转录的累计状态与列表/详情投影
 - `transcript.py` — 转录行解析（`parse_msg_line` 等对话消息提取）
@@ -61,8 +62,8 @@ uv run monitor.py --webhook http://localhost:3000/hook
    写入并保留旧条目，避免大 base64 行反复编码落盘。单行解析异常只记录并跳过，
    不能让整批从同一位置反复回放。每 `config.LIVENESS_SCAN_SECONDS` 秒读取
    `CLAUDE_DIR/sessions/<pid>.json`，用 PID 存活校验外部 CLI 是否仍在运行（见「状态机」）。
-2. **行解析**（`handle_line`）：逐行 JSON 解析，更新 `Session` 的 cwd/git 分支/模型/token 用量/
-   工具统计/任务清单/状态等。事件经 `emit` 分发给 SSE 订阅者和可选 webhook
+2. **行解析**（`handle_line`）：逐行 JSON 解析，更新 `Session` 的 cwd/git 分支/模型/token 用量
+   （含按"本地日期|模型"累计的用量桶）/工具统计/任务清单/状态等。事件经 `emit` 分发给 SSE 订阅者和可选 webhook
    （webhook 走单 worker 有界队列，容量 1000，满时丢弃新事件并限频记日志）；
    **首次扫描只回放不推送**（`first_scan_done` 标志）。
    Agent/Task 工具调用的子代理条目带 tid/state（running/done/error），tool_result 回传时翻转
@@ -236,6 +237,19 @@ uv run monitor.py --webhook http://localhost:3000/hook
   为真、不淘汰），完成前 `save_scan_cache` 沿用旧条目；读失败且文件还在时重试
   `USAGE_RECOUNT_ATTEMPTS` 次，仍失败或文件已不在才标记版本以免条目被永久冻结；
   测试用 `usage_recount_inline` 同步执行。
+- **用量桶与用量面板**：每条可计的 assistant 行按"本地日期|模型"进一个计数桶
+  `[input, output, cache_read, cache_creation, messages]`——主转录在 `Session.usage_buckets`，
+  子代理转录在 `AgentUsage.buckets`（未封口的那条消息另存 `[桶键, 四通道]`，报表与历史都算上它，
+  否则每份转录的最后一条永远进不了面板）。与 `tokens` 同一套去重和重启恢复：各桶四通道之和
+  恒等于 `tokens + subagent_tokens`（子代理转录另加未封口的那条），补的差值归第一次登记的桶。
+  `USAGE_VERSION = 3`：版本更早的缓存条目走后台重算补出桶——重算结果多一份 `buckets`，
+  跨缓存边界的消息按 `usage.carried_buckets` 从轮询线程那一侧的桶里扣掉；旧条目恢复时清空
+  `usage_seen`（它记的是区域末尾的消息，留着会被当成跨边界的）。子代理转录只有 6 个数的旧状态
+  整份重读一次补桶。`GET /usage/stats[?days=N]` 把所有桶加上历史文件汇总成按天、按模型、
+  按项目三张表（`/usage` 是看板页面，接口放在子路径上），`pending` 是还没补齐的会话数。
+  首轮扫描结束后，转录已被清理的缓存条目把桶并进 `claude-sessions/usage-history.json`
+  （按路径去重、原子写入、失败留待下次启动、按在线会话相同的项目归并规则），项目目录整个
+  不在的不算清理（盘没挂上时文件还会回来）。
 - **claude 进程启动**：Windows 上默认把 `claude` 解析到原生 `claude.exe`
   （shim 同目录 → PATH → `~/.local/bin/claude.exe`），显式 `--claude-bin` 保持原样并告警；
   `.cmd/.bat` 只能经 cmd.exe 执行、参数会被二次解析且超时只杀到 cmd.exe。子进程统一用
@@ -364,7 +378,8 @@ uv run monitor.py --webhook http://localhost:3000/hook
   `/p/<项目路径>/s/<会话ID>` 是对话，`/p/<项目路径>/new` 是新建；项目路径保留目录层级
   （反斜杠归一为 `/`，冒号保留，仅转义空格等特殊字符），旧的整体编码链接仍可解析。
   `/pending` 为全局待处理会话列表（header「待审批 N」徽章入口），只导航到原审批详情、不复制表单；
-  `/hosted` 为托管会话列表（header「托管 N」徽章入口，点击卡片进对话）。
+  `/hosted` 为托管会话列表（header「托管 N」徽章入口，点击卡片进对话）；
+  `/usage` 为用量面板（header「用量」按钮入口），数据来自 `GET /usage/stats`。
   `GET /pending`、`GET /hosted`、
   `GET /p/...` 与 `/` 一样回退渲染同一 SPA 模板。导航统一走 `navigate`（`pushState`），
   首页自动选中项目时用 `replaceState` 避免多余历史记录；`popstate` 重新解析地址并恢复视图。
@@ -471,3 +486,14 @@ Agent 等给出摘要、类别色、状态与 diff 统计），运行中的卡�
 归档范围与原搜索/状态条件取交集后稳定按置顶分组，组内保留原顺序；详情标题软更新，不重建输入区。
 待处理页和队列摘要均不能因查看、取消或整理操作提前清除新回复提示。
 header 右侧「系统」按钮弹出 `#syspop` 浮层（模式同 `#queuepop`）：CPU/内存利用率条形图、展开期间 3 秒自动刷新，底部重启/关机/睡眠经 `window.confirm` 二次确认后 POST；定时睡眠行按 `sleep_timer_remaining` 切换（未设定：预设下拉（30/60/120/180 分钟）+ 设定按钮，已设定：剩余时间 + 取消），轮询重写 innerHTML 时保留用户选中的预设值。另有「干活时推迟睡眠」开关（`#keepawake`）、短回合通知阈值（`#notifymindur`）与残留进程区块（`orphansHtml`，逐个/全部结束均 confirm 后 POST）。
+header「用量」按钮打开 `/usage`（`view.usage`，与待审批、托管列表同类）：按天、模型、项目三张表汇总
+四个通道与缓存命中率（命中率 = 缓存读 ÷（输入 + 缓存读 + 缓存写）），时间范围 7/14/30 天或全部
+（服务端按 `?days=N` 过滤，三张表同步；选择存 localStorage `usage_range`），每 10 秒重新取数、
+离开即停；重新取数时保留现有内容、降低不透明度。每行一根 8px 的细分段条（缓存读 / 缓存写 /
+未命中输入，长度是本行提示词总量相对本表最大值，为 0 的段不画），数字在旁边的单元格里；
+命中率是计量条加百分比，不按好坏着色。颜色固定（浅色 `#257de0` / `#f47230` / `#00b894`，
+深色 `#338ced` / `#e76624` / `#00a888`，已过色盲与对比度校验），文字不上系列色。条形可悬停、
+可 Tab 聚焦（触屏点按），提示框用 `textContent` 写入、数值在前，滚动时跟着条形重新定位；
+数字表头与数据靠右、条形从左边基线起画；窄屏隐藏「输出」「缓存写」两列并收紧列距，按天表
+不用滑动就能看到命中率（长项目名在表格内部横向滚动）。接口还没补齐时标「统计中」，取不到时
+显示原因。
