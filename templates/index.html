@@ -1714,8 +1714,12 @@ function renderToasts(enterKey){
       `<span class="toast-body"><b>${esc(t.title)}</b><span>${esc(t.body)}</span></span></div>`).join("");
     box.hidden = !toasts.length;
     // 可用高度不够（键盘弹出的小屏）：从最旧的起整条移除，不遮会话头、也不露出半条；
-    // 至少保留最新的一条
-    if(toasts.length <= 1 || !(box.scrollHeight > box.clientHeight + 1)) break;
+    // 至少保留最新的一条。按布局位置（offsetTop / offsetHeight）量：scrollHeight 会把
+    // 入场过渡那 6px 位移算进滚动高度，刚入场的条会被误判成叠不下
+    const kids = box.children || [];
+    const last = kids[kids.length - 1];
+    const need = last ? last.offsetTop + last.offsetHeight - kids[0].offsetTop : 0;
+    if(toasts.length <= 1 || !(need > (box.clientHeight || 0) + 1)) break;
     toasts.shift();
   }
   watchToastTargets();

@@ -3536,18 +3536,28 @@ test('提示条：渲染到 body 顶层、最多 3 条、到期消失、点击�
 
 test('提示条：可用高度不够时从最旧的起整条移除，不遮会话头', () => {
   const b = boot();
-  b.context.localStorage = {getItem:k => k === 'notify' ? '1' : null};
+  b.context.localStorage = {getItem:k => k === 'notify' ? '1' : null, setItem(){}};
   const box = b.node('toasts');
-  box.clientHeight = 100;   // 放不下两条（每条 60px）
-  Object.defineProperty(box, 'scrollHeight',
-    {get:() => 60 * (box.innerHTML.match(/class="toast /g) || []).length});
-  b.run('sessions=[{id:"a",title:"甲",project:"/p"},{id:"b",title:"乙",project:"/p"},{id:"c",title:"丙",project:"/p"}]; ' +
+  const count = () => (box.innerHTML.match(/class="toast /g) || []).length;
+  // 每条 60px、间距 8px，贴着容器底部排列。scrollHeight 故意多出 6px：真实浏览器里
+  // 入场过渡的位移会被算进滚动高度，不能拿它判断叠不叠得下
+  Object.defineProperty(box, 'children', {get: () => Array.from({length: count()}, (_, i) =>
+    ({offsetTop: box.clientHeight - 68 * (count() - i), offsetHeight: 60}))});
+  Object.defineProperty(box, 'scrollHeight', {get: () => count() * 68 - 8 + 6});
+  b.run('sessions=[{id:"a",title:"甲",project:"/p"},{id:"b",title:"乙",project:"/p"},{id:"c",title:"丙",project:"/p"},' +
+    '{id:"d",title:"丁",project:"/p"},{id:"e",title:"戊",project:"/p"},{id:"f",title:"己",project:"/p"}]; ' +
     'view={project:null,session:null,new:false}');
   b.context.document.hidden = false;
-  for(const sid of ['a','b','c'])
-    b.run(`maybeNotify(${JSON.stringify({type:'turn_finished', session:sid, data:{id:'t'+sid, last:'完成', duration:120}})})`);
+  const push = sid => b.run(`maybeNotify(${JSON.stringify({type:'turn_finished', session:sid, data:{id:'t'+sid, last:'完成', duration:120}})})`);
+  box.clientHeight = 132;   // 刚好放得下两条（60 + 8 + 60）
+  ['a', 'b', 'c'].forEach(push);
+  assert.equal(b.run('toasts.length'), 2, '放得下两条：入场位移不算数');
+  assert.equal(b.run('toasts[0].sid'), 'b', '最旧的被移除');
+  b.run('toasts.length = 0');
+  box.clientHeight = 100;   // 放不下两条
+  ['d', 'e', 'f'].forEach(push);
   assert.equal(b.run('toasts.length'), 1, '只放得下一条');
-  assert.equal(b.run('toasts[0].sid'), 'c', '留下最新的');
+  assert.equal(b.run('toasts[0].sid'), 'f', '留下最新的');
   // 顶部的会话头始终留出来，但至少容得下一条：宽屏按默认间距，窄屏再扣掉键盘高度
   assert.match(html, /#toasts\{[^}]*max-height:max\(76px, calc\(100% - var\(--toast-bottom,16px\) - var\(--toast-reserve,120px\)\)\)/);
   assert.match(html, /#toasts\{[^}]*max-height:max\(76px, calc\(100% - var\(--keyboard-height,0px\) - var\(--toast-bottom,16px\)/);
