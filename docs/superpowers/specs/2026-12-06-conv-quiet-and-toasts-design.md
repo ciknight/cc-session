@@ -29,16 +29,16 @@ Markdown。
 
 | 元素 | 标记 | 条件 |
 |---|---|---|
-| 工具卡 `<details class="tool-details">` | `data-q="hide"` | 状态为"完成" |
-| 同名工具组 `<details class="tool-group">` | `data-q="hide"` | 组内全部"完成" |
-| 独立展示的成功工具结果、工具备注 | `data-q="hide"` | 没有错误 |
+| 工具卡 `<details class="tool-details">` | `data-qhide="1"` | 状态为"完成" |
+| 同名工具组 `<details class="tool-group">` | `data-qhide="1"` | 组内全部"完成" |
+| 独立展示的成功工具结果、工具备注 | `data-qhide="1"` | 没有错误 |
 | 消息块 `<div class="msg">` | `data-qempty` | 降噪后块内没有任何可见内容 |
 
 "运行中、失败、未完成（stale）、待结果"的工具卡与工具组不带标记。Agent/Task 卡、
 问答与审批卡、错误、文本、图片、思考、压缩标记、命令气泡都算"始终可见"，它们所在的
 消息块不会被隐藏。
 
-样式只有两条：`body.quiet [data-q="hide"]{display:none!important}` 与
+样式只有两条：`body.quiet [data-qhide="1"]{display:none!important}` 与
 `body.quiet .msg[data-qempty]{display:none}`。
 
 流式预览（`#livebubble`、`#liveparts`）不在消息块里，不受影响。降噪与沉浸模式互相独立，
@@ -86,7 +86,7 @@ Markdown。
 
 降噪：
 
-- "完成"的工具卡带 `data-q="hide"`；运行中、失败、stale、待结果的不带。
+- "完成"的工具卡带 `data-qhide="1"`；运行中、失败、stale、待结果的不带。
 - 同名工具组全部完成才带标记，含失败或运行中时不带。
 - 只含已完成工具调用的消息块带 `data-qempty`；含文本、Agent 卡、错误或运行中工具的块不带。
 - 会话头渲染 `#quietbtn`；点击后 body 带 `quiet`、偏好落盘；离开会话视图后 `quiet`

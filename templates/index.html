@@ -364,9 +364,9 @@ main.convview .composer{flex:none;margin:10px 18px 12px}
 #zenbtn.on{border-color:var(--acc);color:var(--acc)}
 /* 降噪按钮宽屏窄屏都显示（文字沿用 .back-label，窄屏由会话头规则只留图标） */
 #quietbtn.on{border-color:var(--acc);color:var(--acc)}
-/* 降噪模式：可隐藏元素在渲染时打好 data-q / data-qempty 标记（见 quietKeeps），
+/* 降噪模式：可隐藏元素在渲染时打好 data-qhide / data-qempty 标记（见 quietKeeps），
    与开关状态无关；切换只改 body 上的 quiet 类，不重新渲染、不重新解析 Markdown */
-body.quiet [data-q="hide"]{display:none!important}
+body.quiet [data-qhide="1"]{display:none!important}
 body.quiet .msg[data-qempty]{display:none}
 /* 移动端：抽屉式侧栏 */
 #menu{display:none}
@@ -2556,7 +2556,7 @@ function agentCardHtml(p){
 /* ---------- 降噪标记 ---------- */
 // 可隐藏元素在渲染时打好标记，与降噪开关的状态无关：切换只改 body 上的 quiet 类，
 // 不改变渲染签名，不触发重新渲染，也不重新解析 Markdown。
-const Q_HIDE = ' data-q="hide"';
+const Q_HIDE = ' data-qhide="1"';
 // 降噪后这组 part 是否还有可见内容；全部可隐藏时整个消息块标记 data-qempty。
 // 运行中/失败/未完成/待结果的工具卡、Agent/问答/审批类工具、错误、文本、图片、
 // 思考、压缩、命令气泡都算始终可见；未知类型按可见处理

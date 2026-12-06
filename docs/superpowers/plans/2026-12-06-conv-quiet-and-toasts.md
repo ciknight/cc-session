@@ -40,10 +40,10 @@
 
 **Interfaces:**
 - Produces（Task 2 依赖这些约定）：
-  - 可隐藏的元素带属性 `data-q="hide"`
+  - 可隐藏的元素带属性 `data-qhide="1"`
   - 降噪后没有任何可见内容的消息块带属性 `data-qempty="1"`
   - `quietKeeps(parts) -> bool`：这组 part 在降噪后是否还有可见内容
-  - body 类 `quiet`，样式两条：`body.quiet [data-q="hide"]{display:none!important}`、
+  - body 类 `quiet`，样式两条：`body.quiet [data-qhide="1"]{display:none!important}`、
     `body.quiet .msg[data-qempty]{display:none}`
 
 - [x] **Step 1: 写失败的测试**
@@ -56,24 +56,24 @@ test('降噪标记：完成的工具卡可隐藏，未完成与交互类保持�
   b.run('convState.detail={state:"idle",subagents:[]}');
   const tool = p => b.run(`toolPartHtml(${JSON.stringify(p)})`);
   assert.match(tool({type:"tool",tool_use_id:"t1",name:"Bash",input:"ls",result:{kind:"text",text:"ok"}}),
-    /<details class="tool-details[^>]*data-q="hide"/);
-  assert.doesNotMatch(tool({type:"tool",tool_use_id:"t2",name:"Bash",input:"ls"}), /data-q="hide"/, '待结果');
+    /<details class="tool-details[^>]*data-qhide="1"/);
+  assert.doesNotMatch(tool({type:"tool",tool_use_id:"t2",name:"Bash",input:"ls"}), /data-qhide="1"/, '待结果');
   assert.doesNotMatch(tool({type:"tool",tool_use_id:"t3",name:"Bash",input:"ls",result:{is_error:true,text:"boom"}}),
-    /data-q="hide"/, '失败');
+    /data-qhide="1"/, '失败');
   b.run('convState.detail={state:"working",subagents:[]}');
-  assert.doesNotMatch(tool({type:"tool",tool_use_id:"t4",name:"Read",input:{file_path:"a"}}), /data-q="hide"/, '运行中');
+  assert.doesNotMatch(tool({type:"tool",tool_use_id:"t4",name:"Read",input:{file_path:"a"}}), /data-qhide="1"/, '运行中');
   assert.doesNotMatch(tool({type:"tool",tool_use_id:"t5",name:"Agent",input:{description:"x"},result:{text:"report"}}),
-    /data-q="hide"/, 'Agent 卡');
+    /data-qhide="1"/, 'Agent 卡');
   const group = parts => b.run(`toolGroupHtml(${JSON.stringify(parts)})`);
   const ok = {type:"tool",name:"Read",input:{},result:{kind:"text",text:"1"}};
   const bad = {type:"tool",name:"Read",input:{},result:{is_error:true,text:"x"}};
-  assert.match(group([{...ok,tool_use_id:"a"},{...ok,tool_use_id:"b"}]), /<details class="tool-group"[^>]*data-q="hide"/);
-  assert.doesNotMatch(group([{...ok,tool_use_id:"a"},{...bad,tool_use_id:"b"}]), /<details class="tool-group"[^>]*data-q="hide"/);
-  assert.equal((tool({type:"tool_result",tool_use_id:"o1",content:"late result"}).match(/data-q="hide"/g) || []).length,
+  assert.match(group([{...ok,tool_use_id:"a"},{...ok,tool_use_id:"b"}]), /<details class="tool-group"[^>]*data-qhide="1"/);
+  assert.doesNotMatch(group([{...ok,tool_use_id:"a"},{...bad,tool_use_id:"b"}]), /<details class="tool-group"[^>]*data-qhide="1"/);
+  assert.equal((tool({type:"tool_result",tool_use_id:"o1",content:"late result"}).match(/data-qhide="1"/g) || []).length,
     2, '成功的独立结果整体隐藏');
-  assert.doesNotMatch(tool({type:"tool_result",tool_use_id:"o2",is_error:true,content:"late failure"}), /data-q="hide"/);
-  assert.match(tool({type:"tool_note",text:"备注"}), /data-q="hide"/);
-  assert.match(html, /body\.quiet \[data-q="hide"\]\{display:none!important\}/);
+  assert.doesNotMatch(tool({type:"tool_result",tool_use_id:"o2",is_error:true,content:"late failure"}), /data-qhide="1"/);
+  assert.match(tool({type:"tool_note",text:"备注"}), /data-qhide="1"/);
+  assert.match(html, /body\.quiet \[data-qhide="1"\]\{display:none!important\}/);
   assert.match(html, /body\.quiet \.msg\[data-qempty\]\{display:none\}/);
   assert.equal((html.match(/body\.quiet [^{]*\{/g) || []).length, 2,
     '降噪只有这两条选择器，流式预览等其余元素不受影响');
@@ -103,7 +103,7 @@ Expected: 两个新用例 FAIL（工具卡上没有 `data-q`，消息块上没�
 - `quietKeeps(parts)`：`tool` 类 part 在属于 `TOOL_NO_GROUP` 或 `toolStatus(p) !== "done"` 时可见；
   `tool_result` 只在 `is_error` 时可见；`tool_note` 不可见；其余类型（文本、图片、思考、压缩、
   命令、错误等）都可见。全部不可见才返回 `false`。
-- `toolPartHtml`：工具卡在 `toolStatus(p) === "done"` 时带 `data-q="hide"`；独立展示的成功
+- `toolPartHtml`：工具卡在 `toolStatus(p) === "done"` 时带 `data-qhide="1"`；独立展示的成功
   `tool_result` 给标签行和结果各带一个（结果包一层 `<div>`）；`tool_note` 的 `<div class="sysbody">`
   带标记。失败的独立结果不带。
 - `toolGroupHtml`：组内全部 `toolStatus(p) === "done"` 时 `<details class="tool-group">` 带标记。
@@ -496,7 +496,7 @@ Expected: 全部 pass
 ```markdown
 另有**降噪模式**：会话头 ≋ 按钮切换 `body.quiet`（偏好存 localStorage `quiet`，仅会话视图生效，
 与沉浸模式互相独立）。可隐藏元素在渲染时打好标记——"完成"的工具卡、全部完成的同名工具组、
-成功的独立工具结果与备注带 `data-q="hide"`，降噪后没有可见内容的消息块带 `data-qempty`——
+成功的独立工具结果与备注带 `data-qhide="1"`，降噪后没有可见内容的消息块带 `data-qempty`——
 切换只改 body 类，不重新渲染、不重新解析 Markdown；运行中、失败、未完成、待结果的工具卡，
 以及 Agent 卡、提问与审批卡、错误、文本、图片、思考、压缩标记、命令气泡始终可见。
 ```
@@ -558,3 +558,12 @@ git commit -m "feat: 页面可见时的站内提示条"
   隐藏时的浏览器通知（只有单元测试）、读屏对提示条的播报。
 - 子代理用量的显示路径用注入的非零值核对（当前数据里 `subagent_tokens` 恒为 0，原因见第 1 批
   计划的实施说明）。
+
+### 审查后补充（2026-12-06，`/review-session-plan`）
+
+7. 可隐藏标记的属性名由 `data-q="hide"` 改为 `data-qhide="1"`（上面的代码块、设计文档与
+   `CLAUDE.md` 已同步）：问答卡早已用 `data-q` 存问题文本（`.choice-q`），问题恰好是 `hide` 时会被
+   降噪样式误隐藏，两个含义共用一个属性名也容易误读。
+- 改名后用系统 Chrome 连用户正在运行的旧后端（8765，不带 `subagent_tokens`）复核：宽屏与窄屏各
+  一轮，列表加载、提示条位置、降噪后可隐藏元素全部不可见都正常，无页面错误——合并前看板连旧后端
+  也不会出问题。
