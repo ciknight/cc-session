@@ -1,5 +1,6 @@
 import io
 import json
+import os
 import queue
 import subprocess
 import sys
@@ -68,6 +69,16 @@ class InteractionTests(unittest.TestCase):
         host = self.mon.hosted[resp["hosted_id"]]
         self.hosts.append(host)
         return host, resp["job_id"]
+
+    def start_queued_host(self, text):
+        """排队模式的假命令行：前一条没有终态，后一条不发 queued / started。"""
+        with patch.dict(os.environ, {"FAKE_QUEUE": "1"}):
+            return self.start_host(text)
+
+    def written(self, host, job_id):
+        """这条托管消息是否已经交给命令行（写进它的 stdin）。"""
+        with host.ready:
+            return bool(self.mon.jobs[job_id].get("_written"))
 
     def wait_for(self, cond, timeout=5):
         end = time.time() + timeout
@@ -601,6 +612,62 @@ class InteractionTests(unittest.TestCase):
         sess.last_turn_end_ts = info["started_at"] + 1      # 中断之后又正常跑完过回合
         self.assertIsNone(again.interrupted_info(sess))
         self.assertIsNone(again.turn_ledger.get("fake-session"))
+
+    def test_queued_message_is_registered_only_when_it_starts(self):
+        # 排队的下一条消息在开始执行时才登记：登记表里只能是正在执行的那一轮。
+        # 排队中的消息要是被登记成"正在执行"，服务被杀后横幅报的、续跑的就是没跑过的那条
+        self.mon.permission_timeout = 30       # A 要等到 B 排进命令行队列之后再批准
+        host, first = self.start_queued_host("permission first")
+        self.assertTrue(self.wait_for(lambda: self.mon.pending_interactions("fake-session")))
+        # 与进程当前模型相同才会立即写进命令行（不同模型要等当前回合结束再切）
+        _, resp = host.send("permission second", "opus")
+        second = resp["job_id"]
+        self.assertTrue(self.wait_for(lambda: self.written(host, second)))
+        # B 已经交给命令行，但要等 A 有终态才开始：没有第二张审批卡，登记的仍是 A
+        self.assertFalse(self.wait_for(
+            lambda: len(self.mon.pending_interactions("fake-session")) > 1, timeout=0.3))
+        self.assertEqual(self.mon.turn_ledger.get("fake-session")["prompt"], "permission first")
+        self.assertEqual(host.info()["current_job"], first)
+        self.assertEqual(self.mon.jobs[second]["status"], "queued")
+        # 批准 A：终态销掉 A 的登记，命令行这时才开始 B——B 的审批卡出现时登记的已经是 B
+        card = self.mon.pending_interactions("fake-session")[0]
+        code, _ = self.mon.respond_interaction(card["id"], {"behavior": "allow"})
+        self.assertEqual(code, 200)
+        self.assertTrue(self.wait_for(lambda: self.mon.jobs[first]["status"] == "done"))
+        self.assertTrue(self.wait_for(lambda: self.mon.pending_interactions("fake-session")))
+        rec = self.mon.turn_ledger.get("fake-session")
+        self.assertEqual(rec["prompt"], "permission second")
+        self.assertGreaterEqual(rec["started_at"], self.mon.jobs[first]["finished_at"],
+                                "B 登记的时刻不早于 A 的终态")
+        self.assertEqual(host.info()["current_job"], second)
+        # 批准 B：两条都结束，登记表清空
+        card = self.mon.pending_interactions("fake-session")[0]
+        code, _ = self.mon.respond_interaction(card["id"], {"behavior": "allow"})
+        self.assertEqual(code, 200)
+        self.assertTrue(self.wait_for(lambda: self.mon.jobs[second]["status"] == "done"))
+        self.assertTrue(self.wait_for(lambda: self.mon.turn_ledger.get("fake-session") is None))
+        self.assertEqual((self.mon.jobs[first]["result"], self.mon.jobs[second]["result"]),
+                         ("decision:allow", "decision:allow"))
+
+    def test_turn_cut_while_a_message_is_queued_keeps_the_running_turn(self):
+        # B 还在排队时托管进程被停掉（服务被硬杀后留下的就是这个状态）：登记表里留的
+        # 仍是 A 那一轮——重启后报"被打断"、续跑的都是 A，排队中的 B 没执行过，不能顶替它
+        self.mon.permission_timeout = 30
+        host, first = self.start_queued_host("permission first")
+        self.assertTrue(self.wait_for(lambda: self.mon.pending_interactions("fake-session")))
+        _, resp = host.send("permission second", "opus")     # 同模型：立即写进命令行
+        second = resp["job_id"]
+        self.assertTrue(self.wait_for(lambda: self.written(host, second)))
+        host.stop(kill=True)
+        self.assertTrue(self.wait_for(lambda: host.proc.poll() is not None))
+        self.assertTrue(self.wait_for(
+            lambda: self.mon.jobs[first]["status"] in ("failed", "cancelled")))
+        self.assertEqual(self.mon.jobs[second]["status"], "failed")
+        self.assertEqual(self.mon.turn_ledger.get("fake-session")["prompt"], "permission first")
+        again = monitor.Monitor(600, permission_timeout=30)      # 重启后从盘上读登记表
+        sess = monitor.Session("fake-session", self.root / "fake.jsonl")
+        info = again.interrupted_info(sess)
+        self.assertEqual((info["prompt"], info["approval"]), ("permission first", "ask"))
 
     def test_turn_finished_by_a_leftover_cli_is_not_interrupted(self):
         # 被硬杀后残留的命令行会把正在跑的这一轮做完：托管（SDK）模式不写 turn_duration，
