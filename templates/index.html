@@ -1624,7 +1624,9 @@ function handleSseMessage(msg){
       scheduleConvRefresh(msg.session);
     }
     // 在跑命令的实时输出随快照重发：断线重连后没有 stream_part 也能显示
-    if(msg.session && view.session === msg.session) applyLiveOutputs(msg.data.live_outputs || []);
+    // 快照在连接时生成、随即到达：按提前两秒算它的新鲜度，宁可不删也不误删
+    if(msg.session && view.session === msg.session)
+      applyLiveOutputs(msg.data.live_outputs || [], Date.now() - 2000);
     return;
   }
   if(msg.type === "turn_delta"){
@@ -1935,7 +1937,7 @@ function detailRenderKey(d){
                                        !!(s && s.async), s && s.agent_id || ""]),
   ]);
 }
-function applySessionDetail(d){
+function applySessionDetail(d, fetchedAt = 0){
   if(!d) return false;
   d = mergeMetadata(d);
   const previousKey = convState.detailKey;
@@ -1962,7 +1964,7 @@ function applySessionDetail(d){
   renderApiError(visibleApiError(d));
   renderBgStrip();
   updateModelSt(d.id || convState.id || "");
-  applyLiveOutputs(d.live_outputs || []);   // 在跑命令的实时输出：打开页面与轮询兜底
+  applyLiveOutputs(d.live_outputs || [], fetchedAt);   // 在跑命令的实时输出：打开页面与轮询兜底
   return detailChanged;
 }
 const API_ERROR_HEAD = {
@@ -2269,7 +2271,8 @@ function applyToolOutput(d){
   if(!out){
     out = {tool_use_id: d.tool_use_id, task_id: "", job: d.job || "", name: d.name || "",
            input: d.input && typeof d.input === "object" ? d.input : {},
-           text: "", bytes: 0, lines: 0, done: false, status: ""};
+           text: "", bytes: 0, lines: 0, done: false, status: "",
+           updatedAt: 0, misses: 0};
     liveOutputs.set(d.tool_use_id, out);
   }
   if(out.task_id !== task){
@@ -2293,10 +2296,9 @@ function applyToolOutput(d){
     out.done = true;
     out.status = d.status || "";
   }
-  let block = null;
-  for(const item of liveParts.values()){
-    if(item.kind === "tool" && item.tool_use_id === d.tool_use_id){ block = item; break; }
-  }
+  out.updatedAt = Date.now();
+  out.misses = 0;
+  let block = liveToolBlock(d.tool_use_id);
   if(!block){
     block = {id: "out:" + d.tool_use_id, kind: "tool", name: out.name, tool_use_id: d.tool_use_id,
              text: "", input: out.input, input_ok: true, truncated: false,
@@ -2309,10 +2311,28 @@ function applyToolOutput(d){
   block.output = out;
   if(changed || !block.el) renderLivePartsSoon();
 }
-// 会话快照与详情接口的 live_outputs：只增不删，没出现在列表里的本地条目等结束事件或转录对账
-function applyLiveOutputs(list){
+function liveToolBlock(toolUseId){
+  for(const item of liveParts.values()){
+    if(item.kind === "tool" && item.tool_use_id === toolUseId) return item;
+  }
+  return null;
+}
+// 会话快照与详情接口的 live_outputs。只增不删——只有一种例外：SSE 断线期间错过了结束事件时，
+// 没人把条目标成结束，输出卡会一直显示“运行中”。所以 freshAt（列表至少有这么新：详情请求发出的
+// 时刻，或快照到达的时刻）比本地条目的最后一帧新、而列表里已经没有它时记一次缺席，连续两次
+// 就标成已结束。不知道列表多新（freshAt 为 0）时只增不删。
+function applyLiveOutputs(list, freshAt = 0){
   if(!Array.isArray(list)) return;
   for(const item of list) applyToolOutput(item || {});
+  if(!(freshAt > 0)) return;
+  for(const out of liveOutputs.values()){
+    if(out.done || out.updatedAt > freshAt) continue;
+    if(list.some(item => item && item.task_id === out.task_id)){ out.misses = 0; continue; }
+    if(++out.misses < 2) continue;
+    out.done = true; out.status = ""; out.misses = 0;
+    const block = liveToolBlock(out.tool_use_id);
+    if(block && block.el) renderLivePartsSoon();
+  }
 }
 // 转录落盘后移除被正式 part 覆盖的预览，避免同一内容显示两次
 function reconcileLiveParts(){
@@ -3363,6 +3383,7 @@ async function renderConversation(id, force){
       // 直链进入时 main 还是空白：详情就绪前先给出反馈，避免"什么都不显示"
       if(isNew && !main.innerHTML) main.innerHTML = '<div class="empty">加载中…</div>';
       // 详情与消息同时发起、分开等待（均带超时）：消息失败不能拖垮整个会话页，下一轮刷新自动重试
+      const dSentAt = Date.now();   // 详情请求发出的时刻：实时输出列表的新鲜度下限
       const dReq = fetchT("/sessions/" + encodeURIComponent(id));
       const mReq = fetchT(`/sessions/${encodeURIComponent(id)}/messages?limit=100`);
       mReq.catch(() => {});   // 详情侧提前返回时消息请求不得变成未处理拒绝
@@ -3454,7 +3475,7 @@ async function renderConversation(id, force){
       const box = document.getElementById("msgbox");
       if(!isNew && (box?.dataset.draftKey !== id
          || Number(box.dataset.draftVersion) !== messageDrafts.get(id)?.version)) bindMessageDraft(id);
-      const detailChanged = applySessionDetail(d);
+      const detailChanged = applySessionDetail(d, dSentAt);
       loadQueue(id);
       renderInteractions(d.interactions || []);
       renderInterrupted(d);
@@ -3475,11 +3496,12 @@ async function renderConversation(id, force){
     }
 
     // 同面板刷新：只更新数据区域，不重建输入区
+    const dSentAt = Date.now();
     const dRes = await fetchT("/sessions/" + encodeURIComponent(id));
     const d = await dRes.json();
     if(!current()) return;
     if(!dRes.ok || d.error) return;
-    const detailChanged = applySessionDetail(d);
+    const detailChanged = applySessionDetail(d, dSentAt);
     loadQueue(id);
     renderInteractions(d.interactions || []);
     renderInterrupted(d);
@@ -3507,10 +3529,26 @@ async function renderConversation(id, force){
       const convEl = document.getElementById("conv");
       // 贴底时新消息自动跟底；正在翻看历史时不打扰
       const nearBottom = !convEl || convEl.scrollHeight - convEl.scrollTop - convEl.clientHeight < 80;
-      convState.msgs.push(...m.messages);
-      convState.total = m.total;
-      convState.cursor = m.end;
-      convState.size = m.size;
+      // 工具结果是在工具调用落盘之后才合并进同一条消息的（长命令尤其明显）：只取新增的话，
+      // 已经加载的那条工具消息永远补不上结果，回合一结束卡片就停在“待结果”。所以有新消息
+      // 到达时，把它前面的一小段也重取一遍，用服务端的当前版本替换本地的；重取失败就退回只追加
+      const overlap = Math.min(convState.msgs.length, 20);
+      const tailRes = await fetchT(`/sessions/${encodeURIComponent(id)}/messages` +
+        `?from=${Math.max(0, convState.cursor - overlap)}&limit=500`);
+      const tail = await tailRes.json();
+      if(!current()) return;
+      if(tailRes.ok && !tail.error && Array.isArray(tail.messages)
+         && tail.messages.length >= overlap && tail.total >= m.total){
+        convState.msgs.splice(Math.max(0, convState.msgs.length - overlap), overlap, ...tail.messages);
+        convState.total = tail.total;
+        convState.cursor = tail.end;
+        convState.size = tail.size;
+      }else{
+        convState.msgs.push(...m.messages);
+        convState.total = m.total;
+        convState.cursor = m.end;
+        convState.size = m.size;
+      }
       reconcileLiveParts();   // 正式 part 已落盘：先移除被覆盖的预览再渲染，避免重复
       clearLiveBubble();
       renderConvList();

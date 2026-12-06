@@ -1374,7 +1374,9 @@ test('未读：旧消息响应不能确认请求后推进的完成水位，成�
   assert.ok(b.run('refreshes.includes("a")'),'旧响应必须安排下一次刷新');
   assert.match(b.node('projs').innerHTML,/1 新回复/);
   const next=b.run('renderConversation("a",false)'); await flush();
-  finish(response({size:2,total:2,end:2,messages:[{role:'assistant',parts:[]}]})); await next;
+  finish(response({size:2,total:2,end:2,messages:[{role:'assistant',parts:[]}]})); await flush();
+  // 有新消息到达时会再重取末尾一小段（给已加载的工具消息补结果）：同样用新数据回答
+  finish(response({size:2,total:2,end:2,start:0,messages:[{role:'assistant',parts:[]}]})); await next;
   assert.equal(b.run('unreadSessions.has("a")'),false);
   assert.doesNotMatch(b.node('projs').innerHTML,/1 新回复/);
   b.run('applySessions([{id:"a",project:"/p",last_turn_end_at:1}]); applySessions([{id:"a",project:"/p",last_turn_end_at:2}])');
@@ -4095,4 +4097,85 @@ test('实时输出：事件与快照只进当前会话，命令还在跑时对�
   b.run(`applyToolOutput({job:"j1",tool_use_id:"toolu_2",task_id:"t-2",text:${JSON.stringify(tail)},bytes:100,lines:5,done:false})`);
   assert.equal(b.run('liveParts.get("out:toolu_2").output.text'), slid);
   assert.equal(b.run('liveParts.get("out:toolu_2").output.lines'), 6);
+});
+
+test('实时输出：错过结束事件时，连续两份更新的列表里没有它就标为已结束', () => {
+  const b = boot();
+  b.context.setTimeout = () => 0;
+  b.context.clearTimeout = () => {};
+  b.run(`applyToolOutput({job:"j1",tool_use_id:"toolu_1",task_id:"t-1",name:"Bash",text:"a\\n",lines:1,done:false})`);
+  const t = b.run('liveOutputs.get("toolu_1").updatedAt');
+  b.run(`applyLiveOutputs([], ${t - 1000})`);          // 列表比本地条目旧：不算缺席
+  assert.equal(b.run('liveOutputs.get("toolu_1").misses'), 0);
+  b.run(`applyLiveOutputs([], ${t + 5000})`);          // 第一份更新的空列表
+  assert.equal(b.run('liveOutputs.get("toolu_1").done'), false);
+  b.run(`applyLiveOutputs([])`);                       // 不知道多新的列表只增不删
+  assert.equal(b.run('liveOutputs.get("toolu_1").misses'), 1);
+  b.run(`applyLiveOutputs([], ${t + 6000})`);          // 第二份
+  assert.equal(b.run('liveOutputs.get("toolu_1").done'), true);
+  b.run(`var sum={innerHTML:""}, body={className:"",textContent:"",scrollHeight:0,clientHeight:0,scrollTop:0};
+    Object.assign(liveParts.get("out:toolu_1"), {summaryEl:sum, bodyEl:body}); updateLivePartNode(liveParts.get("out:toolu_1"))`);
+  assert.match(b.run('sum.innerHTML'), /已结束/);
+  // 列表里还有它：缺席计数清零
+  b.run(`applyToolOutput({job:"j1",tool_use_id:"toolu_2",task_id:"t-2",text:"b\\n",done:false})`);
+  const t2 = b.run('liveOutputs.get("toolu_2").updatedAt');
+  b.run(`applyLiveOutputs([], ${t2 + 5000})`);
+  b.run(`applyLiveOutputs([{job:"j1",tool_use_id:"toolu_2",task_id:"t-2",text:"b\\n",done:false}], ${t2 + 6000})`);
+  assert.equal(b.run('liveOutputs.get("toolu_2").misses'), 0);
+  assert.equal(b.run('liveOutputs.get("toolu_2").done'), false);
+  b.run(`applyLiveOutputs([]); applyLiveOutputs([]); applyLiveOutputs([])`);
+  assert.equal(b.run('liveOutputs.get("toolu_2").done'), false);
+});
+
+test('增量刷新：有新消息时连同前面一小段一起重取，已加载的工具消息补上结果', async () => {
+  for(const tailFails of [false, true]){
+    // 服务端的当前消息表：工具结果是在工具调用落盘之后才合并进同一条消息的
+    const server = {messages: [
+      {role:'user', ts:1, parts:[{type:'text', text:'跑个长命令'}]},
+      {role:'assistant', ts:2, parts:[{type:'tool', name:'Bash', tool_use_id:'t1', input_data:{command:'sleep 9'}}]},
+    ]};
+    let tailRequests = 0;
+    // 深拷贝：服务端的消息与页面里的不共用引用，页面只能靠自己重取拿到结果
+    const page = data => response(JSON.parse(JSON.stringify(data)));
+    const b = boot(async url => {
+      if(url === '/sessions/a/messages?limit=100')
+        return page({size:20, total:2, end:2, start:0, messages:server.messages});
+      if(url === '/sessions/a/messages?from=2&limit=500'){
+        // 命令跑完：结果合并进那条工具消息，随后模型给出最终回复
+        server.messages[1].parts[0].result = {kind:'text', text:'ok'};
+        server.messages.push({role:'assistant', ts:3, parts:[{type:'text', text:'DONE'}]});
+        return page({size:30, total:3, end:3, start:2, messages:[server.messages[2]]});
+      }
+      if(url === '/sessions/a/messages?from=0&limit=500'){
+        tailRequests += 1;
+        return tailFails ? {ok:false, status:500, json:async () => ({error:'boom'})}
+          : page({size:30, total:3, end:3, start:0, messages:server.messages});
+      }
+      return frontendFetch(url);
+    });
+    b.run('renderMain=()=>{}; view={project:"/p",session:"a"}');
+    await b.run('renderConversation("a",true)');
+    assert.equal(b.run('convState.msgs[1].parts[0].result || null'), null, '首次加载时命令还在跑');
+    await b.run('renderConversation("a",false)');
+    assert.equal(b.run('convState.msgs.length'), 3);
+    assert.equal(b.run('convState.cursor'), 3);
+    assert.equal(b.run('convState.msgs[2].parts[0].text'), 'DONE');
+    assert.equal(tailRequests, 1);
+    if(tailFails){
+      // 重取失败：退回原来的只追加，不丢新消息
+      assert.equal(b.run('convState.msgs[1].parts[0].result || null'), null);
+      assert.match(b.node('conv').innerHTML, /待结果/);
+    }else{
+      assert.equal(b.run('convState.msgs[1].parts[0].result.text'), 'ok');
+      assert.match(b.node('conv').innerHTML, /完成/);
+      assert.doesNotMatch(b.node('conv').innerHTML, /待结果/);
+    }
+  }
+  // 没有新消息时不发重取请求：日常轮询的流量不变
+  const quiet = boot(async url => url === '/sessions/a/messages?from=2&limit=500'
+    ? response({size:20, total:2, end:2, start:2, messages:[]}) : frontendFetch(url));
+  quiet.run('renderMain=()=>{}; view={project:"/p",session:"a"}');
+  await quiet.run('renderConversation("a",true)');
+  await quiet.run('renderConversation("a",false)');
+  assert.equal(quiet.run('convState.msgs.length'), 0);
 });
