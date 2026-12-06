@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import monitor
-from claude_sessions import config, util
+from claude_sessions import config, usage, util
 
 
 class SessionStateTests(unittest.TestCase):
@@ -460,6 +460,43 @@ class SessionStateTests(unittest.TestCase):
                   isSidechain=True)
         self.assertEqual(self.sess.tokens["input"], 50)
         self.assertEqual(self.sess.subagent_tokens["input"], 0)
+
+    def test_summary_adds_agent_transcripts_to_subagent_tokens(self):
+        self.line("assistant", [{"type": "text", "text": "sub"}],
+                  usage={"input_tokens": 50, "output_tokens": 5}, mid="s1", model="m",
+                  isSidechain=True)
+        first, second = usage.AgentUsage(), usage.AgentUsage()
+        first.feed(0, 100, "a1", (0, 10, 0, 0))
+        second.feed(0, 100, "b1", (0, 7, 0, 0))
+        self.sess.agent_usage = {"agent-a.jsonl": first, "agent-b.jsonl": second}
+        self.assertEqual(self.sess.subagent_tokens["output"], 5, "内联行自己不受影响")
+        for view in (self.sess.summary(300), self.sess.detail(300)):
+            self.assertEqual(view["subagent_tokens"]["output"], 22)
+            self.assertEqual(view["subagent_tokens"]["input"], 50)
+        self.assertEqual(self.sess.summary(300)["tokens"]["output"], 0, "主对话 tokens 不受影响")
+
+    def test_agent_usage_survives_cache_roundtrip(self):
+        first = usage.AgentUsage()
+        first.feed(0, 100, "a1", (10, 2, 3, 4))
+        first.feed(100, 220, "a2", (5, 6, 7, 8))
+        second = usage.AgentUsage()
+        second.feed(0, 50, None, (1, 1, 1, 1))
+        self.sess.agent_usage = {"agent-a.jsonl": first, "agent-b.jsonl": second}
+        saved = json.loads(json.dumps(self.sess.cache_state()))
+        self.assertEqual(saved["agent_usage"],
+                         [["agent-a.jsonl", 100, 10, 2, 3, 4], ["agent-b.jsonl", 50, 1, 1, 1, 1]])
+        restored = monitor.Session("sid-1", self.sess.path)
+        restored.restore_cache(dict(saved, agent_usage=saved["agent_usage"] + ["bad", ["x", 1, 2]]))
+        self.assertEqual(set(restored.agent_usage), {"agent-a.jsonl", "agent-b.jsonl"})
+        self.assertEqual(restored.agent_usage["agent-a.jsonl"].state(), [100, 10, 2, 3, 4])
+        self.assertEqual(restored.agent_usage["agent-b.jsonl"].state(), [50, 1, 1, 1, 1])
+        # 落盘只含已封口的 tokens：未封口的 a2 不在其中，由扫描从 offset 重读回来
+        self.assertEqual(restored.summary(300)["subagent_tokens"],
+                         {"input": 11, "output": 3, "cache_read": 4, "cache_creation": 5})
+        bare = monitor.Session("sid-1", self.sess.path)
+        bare.restore_cache({"user_msgs": 1})
+        self.assertEqual((bare.agent_usage, bare.agent_pending, bare.agent_checked_at),
+                         ({}, set(), 0.0))
 
     def test_lines_without_message_id_each_count(self):
         u = {"input_tokens": 3, "output_tokens": 1}

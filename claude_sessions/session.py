@@ -36,6 +36,12 @@ class Session:
         self.usage_v = config.USAGE_VERSION
         # 轮询线程与重算线程都会写用量字段；锁序只能是 mon.lock -> usage_lock
         self.usage_lock = threading.Lock()
+        # 独立子代理转录（projects/<proj>/<sid>/subagents/agent-*.jsonl）的用量：
+        # 文件名 -> AgentUsage，由父会话的扫描增量跟读；agent_pending 是已登记后台
+        # 首读、尚未完成的文件名；agent_checked_at 是上次看子代理目录的时间
+        self.agent_usage = {}
+        self.agent_pending = set()
+        self.agent_checked_at = 0.0
         self.user_msgs = 0
         self.assistant_msgs = 0
         self.first_ts = None
@@ -72,6 +78,7 @@ class Session:
             usage_state = {"tokens": dict(self.tokens),
                            "subagent_tokens": dict(self.subagent_tokens),
                            "usage_seen": self.usage_seen.to_list(),
+                           "agent_usage": usage.AgentUsage.to_list(self.agent_usage),
                            "usage_v": self.usage_v,
                            "assistant_msgs": self.assistant_msgs}
         return {
@@ -157,6 +164,7 @@ class Session:
                 k: subagent_tokens.get(k, 0) if isinstance(subagent_tokens.get(k, 0), int) else 0
                 for k in usage.CHANNELS}
         self.usage_seen = usage.UsageSeen.from_list(data.get("usage_seen"))
+        self.agent_usage = usage.AgentUsage.from_list(data.get("agent_usage"))
         # 只有缓存里明确是当前版本才算新口径；旧条目（没有 usage_v）标记为 1，
         # tokens/assistant_msgs 仍是按行累计的旧值，由后台重算校正
         self.usage_v = config.USAGE_VERSION if data.get("usage_v") == config.USAGE_VERSION else 1
@@ -194,6 +202,14 @@ class Session:
         elif self.active_agents:
             state = "working"
         done = sum(1 for t in self.tasks.values() if t["status"] == "completed")
+        with self.usage_lock:
+            # 子代理用量 = 主转录里的内联 sidechain 行 + 全部独立子代理转录；
+            # 增量解析与后台首读都在这把锁内写入，不会读到封口一半的状态
+            subagent_tokens = dict(self.subagent_tokens)
+            for agent in self.agent_usage.values():
+                total = agent.total()
+                for i, name in enumerate(usage.CHANNELS):
+                    subagent_tokens[name] += total[i]
         return {
             "id": self.id,
             "cwd": self.cwd or self.path.parent.name,
@@ -229,7 +245,7 @@ class Session:
             "user_msgs": self.user_msgs,
             "assistant_msgs": self.assistant_msgs,
             "tokens": dict(self.tokens),
-            "subagent_tokens": dict(self.subagent_tokens),
+            "subagent_tokens": subagent_tokens,
         }
 
     def detail(self, stale_after, project=None):
