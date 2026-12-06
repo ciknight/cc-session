@@ -409,18 +409,6 @@ def make_handler(mon, refresh_interval):
             except (ValueError, json.JSONDecodeError):
                 return None
 
-        def _drain_body(self, max_bytes=1_000_000):
-            """读掉并丢弃请求体：不解析，只避免回应后关闭连接时 socket 里残留没读的数据。"""
-            try:
-                n = int(self.headers.get("Content-Length", 0))
-            except ValueError:
-                n = 0
-            if n > 0:
-                try:
-                    self.rfile.read(min(n, max_bytes))
-                except OSError:
-                    pass
-
         def _safe_write_origin(self):
             site = self.headers.get("Sec-Fetch-Site", "").lower()
             if site == "cross-site":
@@ -510,19 +498,18 @@ def make_handler(mon, refresh_interval):
                 return self._handle_hook(u.path[len("/hook/"):])
             if not self._safe_write_origin():
                 return
+            if not self._safe_json_write():
+                return
             parts = u.path.strip("/").split("/")
             if (len(parts) == 3 and parts[0] == "sessions"
                     and parts[2] in ("resume", "dismiss-interrupted")):
-                # 续跑与忽略没有参数、不要求 JSON 请求体：同源校验通过即可，
-                # 带了请求体就读掉丢弃（续跑会拉起进程，所以仍先过同源校验）
-                self._drain_body()
+                # 续跑会拉起进程：与其他执行类写接口一样要过同源与 JSON 内容类型两道校验
+                self._read_body()
                 if parts[2] == "resume":
                     code, resp = mon.resume_interrupted(parts[1])
                 else:
                     code, resp = mon.dismiss_interrupted(parts[1])
                 return self._json(resp, code)
-            if not self._safe_json_write():
-                return
             if u.path == "/prompt-templates":
                 body = self._read_body()
                 if not isinstance(body, dict):

@@ -354,6 +354,34 @@ class SessionStateTests(unittest.TestCase):
         self.assertFalse(self.sess.saw_turn_duration)
         self.assertEqual(self.sess.summary(self.mon.stale_after)["state"], "idle")
 
+    def test_end_turn_fallback_records_when_the_turn_finished(self):
+        # 托管（SDK）模式的命令行不写 turn_duration：回合什么时候正常收尾只有这个信号
+        self.line("user", [{"type": "text", "text": "hi"}], timestamp=self.timestamp(self.now))
+        self.assertIsNone(self.sess.last_end_turn_ts)
+        self.line("assistant", [{"type": "text", "text": "done"}], stop_reason="end_turn",
+                  timestamp=self.timestamp(self.now + 5))
+        self.assertEqual(self.sess.last_end_turn_ts, self.now + 5)
+        # 回合里有工具还没回传：不算收尾
+        self.line("assistant", [{"type": "tool_use", "id": "a1", "name": "Bash", "input": {}}],
+                  stop_reason="end_turn", timestamp=self.timestamp(self.now + 9))
+        self.assertEqual(self.sess.last_end_turn_ts, self.now + 5)
+        # 见过 turn_duration 的会话之后改走托管（不再写 turn_duration）：收尾时间照样记录
+        self.line("system", [], subtype="turn_duration", timestamp=self.timestamp(self.now + 12))
+        self.line("user", [{"type": "text", "text": "again"}], timestamp=self.timestamp(self.now + 20))
+        self.line("assistant", [{"type": "text", "text": "ok"}], stop_reason="end_turn",
+                  timestamp=self.timestamp(self.now + 25))
+        self.assertEqual((self.sess.last_turn_end_ts, self.sess.last_end_turn_ts),
+                         (self.now + 12, self.now + 25))
+        # 状态照旧只认 turn_duration（既有设计）：这里只记录收尾时间，不改状态机
+        self.assertEqual(self.sess.summary(self.mon.stale_after)["state"], "working")
+        # 随扫描缓存保存与恢复；旧缓存没有这个键时保持为空
+        restored = monitor.Session("sid-1", self.sess.path)
+        restored.restore_cache(self.sess.cache_state())
+        self.assertEqual(restored.last_end_turn_ts, self.now + 25)
+        legacy = monitor.Session("sid-1", self.sess.path)
+        legacy.restore_cache({})
+        self.assertIsNone(legacy.last_end_turn_ts)
+
     def test_tool_result_and_meta_do_not_advance_last_input(self):
         self.line("user", [{"type": "text", "text": "real input"}], timestamp=self.timestamp(self.now))
         self.assertEqual(self.sess.last_input_ts, self.now)

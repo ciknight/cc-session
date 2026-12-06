@@ -56,6 +56,9 @@ class Session:
         self.last_event_ts = 0
         self.last_input_ts = None      # 只由真实用户输入推进
         self.last_turn_end_ts = None   # system/turn_duration
+        # 助手正常收尾（stop_reason=end_turn 且没有待回传的工具）的时间。托管（SDK）
+        # 模式的命令行不写 turn_duration，回合什么时候跑完只有这个信号；随缓存落盘
+        self.last_end_turn_ts = None
         self.saw_turn_duration = False
         self.pending_tools = set()     # 主链上尚未回传结果/未结束的 tool_use id
         self.context_tokens = 0        # 最新一条 assistant usage 的上下文大小
@@ -102,6 +105,7 @@ class Session:
             "last_user": self.last_user, "last_assistant": self.last_assistant,
             "last_event_ts": self.last_event_ts, "last_input_ts": self.last_input_ts,
             "last_turn_end_ts": self.last_turn_end_ts,
+            "last_end_turn_ts": self.last_end_turn_ts,
             "saw_turn_duration": self.saw_turn_duration,
             "pending_tools": sorted(self.pending_tools),
             "context_tokens": self.context_tokens,
@@ -123,7 +127,7 @@ class Session:
             if isinstance(value, str) or value is None:
                 setattr(self, key, value)
         for key in ("first_ts", "last_event_ts", "last_input_ts",
-                    "last_turn_end_ts", "compacted_at"):
+                    "last_turn_end_ts", "last_end_turn_ts", "compacted_at"):
             if key not in data:
                 continue
             value = data[key]

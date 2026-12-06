@@ -52,6 +52,8 @@ USAGE_RECOUNT_RETRY_SECONDS = 1.0
 LIVENESS_SCAN_SECONDS = 5
 # 曾确认存活的进程消失后，working 会话在多少秒无转录事件后判定为 stale
 LIVENESS_EXIT_GRACE = 30
+# 回合登记清理的宽限：刚登记的记录这期间不清理（新会话的转录可能还没被扫到）
+TURN_LEDGER_GRACE_SECONDS = 120
 
 # 网页图片消息：base64 在 JSON 中传输，单张/总量同时设限，避免请求与进程内存膨胀
 IMAGE_MEDIA_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp"}

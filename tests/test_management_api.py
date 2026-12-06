@@ -860,6 +860,7 @@ class ManagementAPITests(unittest.TestCase):
 
     def test_interrupted_is_projected_and_endpoints_route(self):
         self.assertIsNone(json.load(self.request("/sessions"))[0].get("interrupted"))
+        json_headers = {"Content-Type": "application/json"}
         self.mon.turn_ledger.begin("sid-1", {
             "cwd": str(self.project), "started_at": 1.0, "prompt": "半截活", "approval": "full",
             "effort": None, "model": None, "hosted_id": "h-dead"})
@@ -870,11 +871,28 @@ class ManagementAPITests(unittest.TestCase):
         # 会话级与全局 SSE 快照都带 interrupted：断线重连后横幅靠它对账
         self.assertEqual(self.snapshot("sid-1")[0]["interrupted"]["prompt"], "半截活")
         self.assertEqual(self.snapshot()[0]["interrupted"]["prompt"], "半截活")
-        self.assertEqual(json.load(self.request("/sessions/sid-1/dismiss-interrupted", data={})), {"ok": True})
+        self.assertEqual(json.load(self.request("/sessions/sid-1/dismiss-interrupted", data={},
+                                           headers=json_headers)), {"ok": True})
         self.assertIsNone(self.mon.turn_ledger.get("sid-1"))
         with self.assertRaises(HTTPError) as error:
-            self.request("/sessions/sid-1/resume", data={})
+            self.request("/sessions/sid-1/resume", data={}, headers=json_headers)
         self.assertEqual(error.exception.code, 409)
+        # 与其他执行类写接口一样要求 JSON 内容类型：表单发不出的类型，跨站页面伪造不了
+        with patch.object(self.mon, "resume_interrupted") as resume:
+            with self.assertRaises(HTTPError) as error:
+                self.request("/sessions/sid-1/resume", {})
+            self.assertEqual(error.exception.code, 415)
+            resume.assert_not_called()
+
+    def test_turn_records_nobody_owns_are_pruned(self):
+        rec = {"cwd": str(self.project), "prompt": "半截活", "approval": "full",
+               "effort": None, "model": None, "hosted_id": "h-dead"}
+        self.mon.turn_ledger.begin("sid-1", dict(rec, started_at=1.0))       # 会话还在
+        self.mon.turn_ledger.begin("sid-gone", dict(rec, started_at=1.0))    # 转录已清理
+        self.mon.turn_ledger.begin("sid-new", dict(rec, started_at=time.time()))   # 刚登记，可能还没被扫到
+        with patch("builtins.print"):
+            self.mon._prune_turn_ledger()
+        self.assertEqual(sorted(self.mon.turn_ledger.all()), ["sid-1", "sid-new"])
 
     def test_resume_rejects_cross_origin_before_rehosting(self):
         self.mon.turn_ledger.begin("sid-1", {
@@ -892,7 +910,8 @@ class ManagementAPITests(unittest.TestCase):
                 dismiss.assert_not_called()
         # 忽略不查会话、只看登记表：没有记录（包括不认识的会话）一律 409
         with self.assertRaises(HTTPError) as error:
-            self.request("/sessions/missing/dismiss-interrupted", data={})
+            self.request("/sessions/missing/dismiss-interrupted", data={},
+                         headers={"Content-Type": "application/json"})
         self.assertEqual(error.exception.code, 409)
 
     def test_interrupt_non_hosted_returns_409(self):

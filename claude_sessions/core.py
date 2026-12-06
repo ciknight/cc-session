@@ -737,15 +737,24 @@ class Monitor:
     def interrupted_info(self, sess):
         """这个会话有没有"没跑完的托管回合"；已经不算数的记录顺手销掉。
 
-        算被打断要同时满足：登记表里有它的记录、没有活着的托管进程、中断之后
-        没有再正常跑完过回合（last_turn_end_ts >= started_at 说明用户已在别处
-        让它继续过）。
+        算被打断要同时满足：登记表里有它的记录、没有活着的托管进程、没有别的
+        命令行进程开着这个会话、中断之后没有再正常收尾过回合
+        （last_turn_end_ts >= started_at 说明用户已在别处让它继续过）。
+        列表与快照每次轮询都会调用：进程还活着时记录必须原样留着——那就是
+        正在执行的这一轮，销掉它，服务随后被杀时就认不出来了。
         """
         rec = self.turn_ledger.get(sess.id)
         if not rec:
             return None
         hosted = self.hosted_by_sid.get(sess.id)
-        if (hosted and hosted.alive()) or (sess.last_turn_end_ts or 0) >= rec["started_at"]:
+        if (hosted and hosted.alive()) or sess.cli_live:
+            # 托管进程还在跑这一轮，或用户已在终端里开着这个会话接着干：
+            # 都不算被打断，等它结束后再判断
+            return None
+        # 中断之后回合正常收尾过：turn_duration，或助手的 end_turn（托管/SDK 模式的
+        # 命令行不写前者）。被硬杀后残留的命令行会把正在跑的这一轮做完
+        finished_at = max(sess.last_turn_end_ts or 0, sess.last_end_turn_ts or 0)
+        if (finished_at or 0) >= rec["started_at"]:
             self.turn_ledger.discard(sess.id)
             return None
         return {"started_at": rec["started_at"], "prompt": rec["prompt"], "approval": rec["approval"],
@@ -799,6 +808,28 @@ class Monitor:
         if self.turn_ledger.discard(sid):
             return 200, {"ok": True}
         return 409, {"error": "该会话没有被中断的托管回合"}
+
+    def _prune_turn_ledger(self):
+        """清掉认不出归属的回合记录（转录已被清理、进程刚起就没了）：没人能再续跑它，
+        留着只会在每次启动时都报一次。登记表很小，每轮扫描都看一眼。
+
+        两种情况先留着：进程还活着的托管会话（新会话的转录可能还没写出来）、
+        登记不到 config.TURN_LEDGER_GRACE_SECONDS 秒的（转录可能还没被扫到）。
+        """
+        now = util.now_ts()
+        stale = []
+        with self.lock:
+            for sid, rec in self.turn_ledger.all().items():
+                if self.by_sid(sid) or now - rec["started_at"] < config.TURN_LEDGER_GRACE_SECONDS:
+                    continue
+                hosted = self.hosted_by_sid.get(sid)
+                if hosted and hosted.alive():
+                    continue
+                stale.append(sid)
+            for sid in stale:
+                self.turn_ledger.discard(sid)
+        if stale:
+            print(f"[hosted] 清掉 {len(stale)} 条认不出归属的回合记录（转录已不在）", flush=True)
 
     # ---------- 权限审批 ----------
     def hook_command(self):
@@ -1220,9 +1251,12 @@ class Monitor:
             if sidechain:
                 # 子代理（sidechain）在跑：即使它本回合 end_turn，主对话仍在等它的结果
                 self._set_working(sess)
-            elif not sess.saw_turn_duration and msg.get("stop_reason") == "end_turn" \
-                    and not sess.pending_tools:
-                self._set_idle(sess)
+            elif msg.get("stop_reason") == "end_turn" and not sess.pending_tools:
+                # 助手正常收尾。没见过 turn_duration 的会话（托管/SDK 模式的命令行不写它）
+                # 以这条消息为准判定回合结束
+                sess.last_end_turn_ts = ts_epoch or util.now_ts()
+                if not sess.saw_turn_duration:
+                    self._set_idle(sess)
 
     def _count_usage(self, sess, obj, sidechain, ts_epoch=None):
         """按 message.id 去重后累计用量与 assistant 消息数（子代理行单独记）。
@@ -1580,6 +1614,7 @@ class Monitor:
                 parent_id, sid = None, path.stem
             self._scan_path(path, sid, parent_id, is_subagent)
         self._archive_cleaned_transcripts()
+        self._prune_turn_ledger()
         if self._merge_task_dirs():
             self.cache_dirty = True
         self._refresh_liveness()

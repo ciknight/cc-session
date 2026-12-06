@@ -113,6 +113,7 @@ class Hosted:
         self.process_effort = None    # 常驻进程当前档位（spawn 或在线切换后）
         self.commands = []            # system/init 广播的指令目录（去 / 前缀、排序）
         self.approval = approval or (mon.approvals.get(resume_id) if resume_id else "full")
+        self._approval_arg = approval      # 调用方显式给的档位（init 后记成会话偏好）
         self.owned_cli_mode = None       # 服务自己设过的命令行权限模式（启动参数或在线切换）
         self.cli_permission_mode = None  # 命令行最近上报的权限模式（system/init、system/status）
         self._status_grace_until = 0.0   # 该时刻之前到达的状态帧视为迟到的旧状态，不回写档位
@@ -663,6 +664,13 @@ class Hosted:
         if self.effort is not None:
             try:
                 self.mon.efforts.bind(sid, self.effort)
+            except ValueError:
+                pass
+        if self._approval_arg not in (None, "full"):
+            # 新建对话框里选的非默认审批档记成会话偏好：否则详情的下拉显示默认值，
+            # 进程退出后重新托管还会悄悄回到全部允许
+            try:
+                self.mon.approvals.bind(sid, self.approval)
             except ValueError:
                 pass
 

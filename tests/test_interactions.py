@@ -514,6 +514,41 @@ class InteractionTests(unittest.TestCase):
         self.assertEqual(rec["prompt"], "queued")
         self.assertGreater(rec["started_at"], util.now_ts() - 60)
 
+    def test_new_session_keeps_the_approval_chosen_at_creation(self):
+        host, job = self.start_host("first", approval="plan")
+        # init 帧里先记命令行模式、再绑定偏好：等偏好落定，不看瞬时值
+        self.assertTrue(self.wait_for(
+            lambda: self.mon.approvals.get("fake-session") == "plan"))
+        self.assertTrue(self.wait_for(lambda: self.mon.jobs[job]["status"] == "done"))
+        host.stop(kill=True)
+        self.assertTrue(self.wait_for(lambda: host.proc.poll() is not None))
+        host, job = self.start_host("first", approval="full")       # 默认档不留记录
+        self.assertTrue(self.wait_for(lambda: self.mon.jobs[job]["status"] == "done"))
+        self.assertEqual(self.mon.approvals.get("fake-session"), "plan")
+
+    def test_polling_while_the_turn_runs_keeps_its_record(self):
+        # 列表与快照每次轮询都会问"有没有没跑完的回合"：正在执行的这一轮不能被当成
+        # 失效记录销掉，否则只要开着网页，服务被杀后就认不出被打断的回合
+        host, job = self.start_host("slow")
+        self.assertTrue(self.wait_for(lambda: self.mon.turn_ledger.get("fake-session")))
+        self.sess.cli_live = True          # 命令行自己登记的存活（托管进程也会登记）
+        for _ in range(5):
+            self.assertIsNone(self.mon.interrupted_info(self.sess))
+            self.assertIsNone(self.sess.summary(600).get("interrupted"))
+        self.assertIsNotNone(self.mon.turn_ledger.get("fake-session"))
+        host.stop(kill=True)
+        self.assertTrue(self.wait_for(lambda: host.proc.poll() is not None))
+        self.sess.cli_live = False         # 进程已退出，存活表随后会刷新
+        self.assertEqual(self.mon.interrupted_info(self.sess)["prompt"], "slow")
+
+    def test_session_open_in_another_cli_is_not_reported_interrupted(self):
+        self.mon.turn_ledger.begin("fake-session", dict(self._record(), started_at=util.now_ts() - 60))
+        self.sess.cli_live = True          # 用户已在终端里开着这个会话
+        self.assertIsNone(self.mon.interrupted_info(self.sess))
+        self.assertIsNotNone(self.mon.turn_ledger.get("fake-session"), "终端还开着：记录留着")
+        self.sess.cli_live = False
+        self.assertEqual(self.mon.interrupted_info(self.sess)["prompt"], "old work")
+
     def test_turn_cut_by_exit_stays_registered_and_is_reported_interrupted(self):
         host, job = self.start_host("interrupt-me")
         self.assertTrue(self.wait_for(lambda: self.mon.turn_ledger.get("fake-session")))
@@ -527,6 +562,23 @@ class InteractionTests(unittest.TestCase):
         sess.last_turn_end_ts = info["started_at"] + 1      # 中断之后又正常跑完过回合
         self.assertIsNone(again.interrupted_info(sess))
         self.assertIsNone(again.turn_ledger.get("fake-session"))
+
+    def test_turn_finished_by_a_leftover_cli_is_not_interrupted(self):
+        # 被硬杀后残留的命令行会把正在跑的这一轮做完：托管（SDK）模式不写 turn_duration，
+        # 只有一条正常收尾的助手消息——认不出它，横幅就会谎报"没跑完"
+        again = monitor.Monitor(600, permission_timeout=0.3)
+        again.turn_ledger.begin("fake-session", dict(self._record(), started_at=util.now_ts() - 60))
+        sess = monitor.Session("fake-session", self.root / "fake.jsonl")
+        sess.last_end_turn_ts = util.now_ts() - 30
+        self.assertIsNone(again.interrupted_info(sess))
+        self.assertIsNone(again.turn_ledger.get("fake-session"))
+        # 收尾早于这一轮开始（是上一轮的）：不算
+        again.turn_ledger.begin("fake-session", dict(self._record(), started_at=util.now_ts() - 10))
+        self.assertEqual(again.interrupted_info(sess)["prompt"], "old work")
+        # 两种收尾时间取较新的那个：turn_duration 停在很早以前，之后是托管的 end_turn
+        sess.last_turn_end_ts = util.now_ts() - 3000
+        sess.last_end_turn_ts = util.now_ts()
+        self.assertIsNone(again.interrupted_info(sess))
 
     def test_resume_rehosts_with_saved_settings_and_sends_prompt(self):
         self.mon.preferences.set("fake-session", "opus")
