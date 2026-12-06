@@ -1662,8 +1662,14 @@ class Monitor:
             # 服务关闭：不改动会话，缓存仍是旧条目，下次启动重来
             return False
         with self.lock:
-            # 截断重置会把会话换成新对象：旧任务的结果丢弃；已是新版本也不重复应用
-            if self.sessions.get(key) is not sess or sess.usage_v == config.USAGE_VERSION:
+            # 截断重置会把会话换成新对象：旧任务的结果丢弃
+            if self.sessions.get(key) is not sess:
+                return False
+            if sess.usage_v == config.USAGE_VERSION:
+                # 同一个对象已是新版本（重复应用）：登记时置的 hold 没有用处了，放开
+                with sess.usage_lock:
+                    sess.usage_seen.hold = False
+                    sess.usage_seen.trim()
                 return False
             if result is None:
                 # 读取失败（文件已删除/无权限/重试耗尽）：放弃校正但推进版本，

@@ -281,6 +281,9 @@ class SubagentDiscoveryTests(unittest.TestCase):
                         "attributionAgent": "Explore",
                         "message": {"content": "sub task"}}) + "\n", encoding="utf-8")
         self.mon = monitor.Monitor(600)
+        # 父会话会把 subagents/ 下的转录当子代理用量来源首读：让它同步执行。
+        # 否则后台线程可能正读着 agent-abc.jsonl，清理临时目录时在 Windows 上报文件被占用
+        self.mon.usage_recount_inline = True
 
     def test_subagent_is_lazy_loaded_and_hidden_by_default(self):
         self.mon.scan_once()
