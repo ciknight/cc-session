@@ -384,6 +384,30 @@ class ScanCacheTests(unittest.TestCase):
         mon.scan_once()
         self.assertEqual((sess.tokens["input"], sess.assistant_msgs), (30, 3))
 
+    def test_straddling_sidechain_line_does_not_reduce_message_count(self):
+        # 旧格式的主转录里夹着内联 sidechain 行：它本就不计 assistant_msgs，
+        # 被缓存边界劈开时只扣用量，不能把消息数也扣掉
+        def side(text, epoch):
+            line = self.legacy_line("s1", text, epoch)
+            line["isSidechain"] = True
+            return line
+        self.write([self.user_line("hello"), self.legacy_line("m1", "a", 1_700_000_001),
+                    side("x", 1_700_000_002)])
+        self.write_legacy_cache()
+        self.append(side("y", 1_700_000_003))
+        self.append(self.legacy_line("m3", "e", 1_700_000_004))
+        mon = monitor.Monitor(600)
+        with patch.object(monitor.Monitor, "_start_usage_recount_thread", lambda self: None):
+            mon.scan_once()
+        sess = mon.by_sid("sid-1")
+        self.assertEqual((sess.tokens["input"], sess.subagent_tokens["input"],
+                          sess.assistant_msgs), (100, 10, 10), "重算前")
+        job = mon.usage_recount_queue.get_nowait()
+        self.assertTrue(mon._apply_usage_recount(job, usage.recount(self.transcript, job[2])))
+        # 主链：区域内的 m1 加重启后的 m3；子代理 s1 被边界劈开，只算一次
+        self.assertEqual((sess.tokens["input"], sess.subagent_tokens["input"]), (20, 10))
+        self.assertEqual(sess.assistant_msgs, 2, "主链消息 m1 与 m3 各一条")
+
     def test_legacy_entry_stays_frozen_until_recount_applies(self):
         self.legacy_setup()
         mon = monitor.Monitor(600)

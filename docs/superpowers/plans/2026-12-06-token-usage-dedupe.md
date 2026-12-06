@@ -155,8 +155,13 @@ class UsageSeenTests(unittest.TestCase):
         seen.record("m10", (7, 2, 0, 0), False)
         carried, msgs = seen.merge_tail([["m8", 1, 1, 0, 0, 0], ["m9", 5, 1, 0, 0, 1]])
         self.assertEqual(carried, {"tokens": (0, 0, 0, 0), "subagent_tokens": (5, 1, 0, 0)})
-        self.assertEqual(msgs, 1)
+        self.assertEqual(msgs, 0, "sidechain 行本就不计 assistant_msgs，跨边界时也没有消息数可扣")
         self.assertEqual([mid for mid, _ in seen.items.items()], ["m8", "m9", "m10"])
+        # 跨边界的是主链消息：它的消息数被轮询线程计过一次，要报给调用方扣掉
+        main = usage.UsageSeen(limit=8)
+        main.record("m10", (7, 2, 0, 0), False)
+        self.assertEqual(main.merge_tail([["m10", 7, 2, 0, 0, 0]]),
+                         ({"tokens": (7, 2, 0, 0), "subagent_tokens": (0, 0, 0, 0)}, 1))
         # 重启后那一半的数值更大：只扣掉两半里较小的部分，这条消息最终按较大值计
         bigger = usage.UsageSeen(limit=8)
         bigger.record("m9", (8, 2, 0, 0), False)
@@ -262,7 +267,8 @@ Expected: ERROR，`ModuleNotFoundError: No module named 'claude_sessions.usage'`
                 for i in range(4):
                     carried[bucket][i] += min(rec[i], merged[mid][i])
                     merged[mid][i] = max(merged[mid][i], rec[i])
-                msgs += 1
+                if not rec[4]:
+                    msgs += 1   # sidechain 行本就不计 assistant_msgs，只有主链消息有消息数可扣
             else:
                 merged[mid] = list(rec)
         merged = OrderedDict(list(merged.items())[-self.limit:])
@@ -622,6 +628,30 @@ git commit -m "fix: token 与消息数按 message.id 去重，子代理用量单
         self.assertEqual((sess.usage_v, mon.usage_recounted),
                          (config.USAGE_VERSION, 0))
         self.assertTrue(mon.usage_recount_queue.empty(), "截断分支不登记重算")
+
+    def test_straddling_sidechain_line_does_not_reduce_message_count(self):
+        # 旧格式的主转录里夹着内联 sidechain 行：它本就不计 assistant_msgs，
+        # 被缓存边界劈开时只扣用量，不能把消息数也扣掉
+        def side(text, epoch):
+            line = self.legacy_line("s1", text, epoch)
+            line["isSidechain"] = True
+            return line
+        self.write([self.user_line("hello"), self.legacy_line("m1", "a", 1_700_000_001),
+                    side("x", 1_700_000_002)])
+        self.write_legacy_cache()
+        self.append(side("y", 1_700_000_003))
+        self.append(self.legacy_line("m3", "e", 1_700_000_004))
+        mon = monitor.Monitor(600)
+        with patch.object(monitor.Monitor, "_start_usage_recount_thread", lambda self: None):
+            mon.scan_once()
+        sess = mon.by_sid("sid-1")
+        self.assertEqual((sess.tokens["input"], sess.subagent_tokens["input"],
+                          sess.assistant_msgs), (100, 10, 10), "重算前")
+        job = mon.usage_recount_queue.get_nowait()
+        self.assertTrue(mon._apply_usage_recount(job, usage.recount(self.transcript, job[2])))
+        # 主链：区域内的 m1 加重启后的 m3；子代理 s1 被边界劈开，只算一次
+        self.assertEqual((sess.tokens["input"], sess.subagent_tokens["input"]), (20, 10))
+        self.assertEqual(sess.assistant_msgs, 2, "主链消息 m1 与 m3 各一条")
 ```
 
 - [x] **Step 2: 运行测试，确认失败**
@@ -878,3 +908,15 @@ git commit -m "feat: 看板显示子代理用量，输出口径统一为主对�
 独立转录（`<parent>/subagents/agent-*.jsonl`，本机 2340 个、4.67 GB）。所以 `subagent_tokens`
 在这批数据上恒为 0，看板的"子代理 输入 …"不会出现；把独立子代理转录的用量并入父会话需要另外
 设计（留待第 3 批"用量与缓存命中率面板"决定）。
+
+### 审查后补充（2026-12-06，`/review-session-plan`）
+
+9. `merge_tail` 报出的 `msgs` 原先把跨边界的 sidechain 行也算进去，而 sidechain 行本就不计
+   `assistant_msgs`，会让含内联 sidechain 行的旧格式主转录消息数少 1。改为只数主链消息，新增用例
+   `test_straddling_sidechain_line_does_not_reduce_message_count`（本机数据没有内联 sidechain 行，
+   实际未触发）。
+10. 重算失败的日志带上异常类名。
+- 并发探针：5 组试验里后台重算在第 6–12 次追加时应用，同时轮询线程持续追加（消息劈成两次写入、
+  夹内联 sidechain 行、旧缓存偏移切在行中间），最终累计值与整份文件的独立重算全部一致。
+- 另用探针确认：重算线程空闲约 10 秒退出、再次登记能重启、出错任务不影响出队、关闭后退出。
+- 后端单测增至 395 个。

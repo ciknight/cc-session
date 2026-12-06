@@ -1606,7 +1606,7 @@ class Monitor:
             try:
                 self._run_usage_recount(job)
             except Exception as e:
-                print(f"[usage] 重算失败 ({job[1]}): {e}", flush=True)
+                print(f"[usage] 重算失败 ({job[1]}): {e.__class__.__name__}: {e}", flush=True)
             finally:
                 self.usage_recount_queue.task_done()
         if self.usage_recounted:

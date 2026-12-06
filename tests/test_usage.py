@@ -89,8 +89,13 @@ class UsageSeenTests(unittest.TestCase):
         seen.record("m10", (7, 2, 0, 0), False)
         carried, msgs = seen.merge_tail([["m8", 1, 1, 0, 0, 0], ["m9", 5, 1, 0, 0, 1]])
         self.assertEqual(carried, {"tokens": (0, 0, 0, 0), "subagent_tokens": (5, 1, 0, 0)})
-        self.assertEqual(msgs, 1)
+        self.assertEqual(msgs, 0, "sidechain 行本就不计 assistant_msgs，跨边界时也没有消息数可扣")
         self.assertEqual([mid for mid, _ in seen.items.items()], ["m8", "m9", "m10"])
+        # 跨边界的是主链消息：它的消息数被轮询线程计过一次，要报给调用方扣掉
+        main = usage.UsageSeen(limit=8)
+        main.record("m10", (7, 2, 0, 0), False)
+        self.assertEqual(main.merge_tail([["m10", 7, 2, 0, 0, 0]]),
+                         ({"tokens": (7, 2, 0, 0), "subagent_tokens": (0, 0, 0, 0)}, 1))
         # 重启后那一半的数值更大：只扣掉两半里较小的部分，这条消息最终按较大值计
         bigger = usage.UsageSeen(limit=8)
         bigger.record("m9", (8, 2, 0, 0), False)

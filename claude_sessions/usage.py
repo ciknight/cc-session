@@ -123,7 +123,7 @@ class UsageSeen:
 
         carried 是"跨缓存边界的消息"已被轮询线程计入、要从重算之后的增量里扣掉的
         数值（按主链/子代理分开，只扣两半里较小的部分，这条消息按较大值计一次）；
-        msgs 是这类消息的条数。
+        msgs 是其中主链消息的条数（sidechain 行不计 assistant_msgs，没有消息数可扣）。
         """
         merged = OrderedDict()
         for item in tail:
@@ -137,7 +137,8 @@ class UsageSeen:
                     # 只扣掉两半里较小的部分：这条消息最终按较大的数值计一次
                     carried[bucket][i] += min(rec[i], merged[mid][i])
                     merged[mid][i] = max(merged[mid][i], rec[i])
-                msgs += 1
+                if not rec[4]:
+                    msgs += 1   # sidechain 行本就不计 assistant_msgs，只有主链消息有消息数可扣
             else:
                 merged[mid] = list(rec)
         limit = self.limit
