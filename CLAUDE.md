@@ -141,8 +141,9 @@ uv run monitor.py --webhook http://localhost:3000/hook
    `hosted_rate_limit`（`util.active_rate_limit` 过滤已过 `resets_at` 的记录）；
    `conversation_reset`（如 `/clear`）先记录并广播，随后按下一帧真实 `session_id`
    迁移 `Hosted.session_id`、`hosted_by_sid`、交互和 job，并发 `hosted_session_switched`。
-   `system/task_started|progress|updated|notification` 探针仅在
-   `CLAUDE_SESSIONS_DEBUG_TASK_FRAMES=1` 时打印。
+   `system/task_progress|background_tasks_changed` 探针仅在
+   `CLAUDE_SESSIONS_DEBUG_TASK_FRAMES=1` 时打印（`task_started` / `task_updated` /
+   `task_notification` 已接入实时输出，不再打探针）。
    接口无鉴权，不要暴露到不可信网络。
 
 ### 关键设计决策
@@ -256,7 +257,10 @@ uv run monitor.py --webhook http://localhost:3000/hook
   按项目三张表（`/usage` 是看板页面，接口放在子路径上），`pending` 是还没补齐的会话数。
   首轮扫描结束后，转录已被清理的缓存条目把桶并进 `claude-sessions/usage-history.json`
   （按路径去重、原子写入、失败留待下次启动、按在线会话相同的项目归并规则），项目目录整个
-  不在的不算清理（盘没挂上时文件还会回来）。
+  不在的不算清理（盘没挂上时文件还会回来）。历史文件另记 `projects`（并入过的会话的项目根）：
+  归并映射用「在线会话 ∪ 本批全部条目 ∪ 历史里记下的项目根」整批只算一次，祖先与子目录里的会话
+  一起被清理、或祖先先被清理时仍落在同一行；在线表不变（祖先先被清理时，还在线的子目录会话
+  暂时单独成行）。
 - **claude 进程启动**：Windows 上默认把 `claude` 解析到原生 `claude.exe`
   （shim 同目录 → PATH → `~/.local/bin/claude.exe`），显式 `--claude-bin` 保持原样并告警；
   `.cmd/.bat` 只能经 cmd.exe 执行、参数会被二次解析且超时只杀到 cmd.exe。子进程统一用
@@ -299,6 +303,10 @@ uv run monitor.py --webhook http://localhost:3000/hook
   这一轮了。`POST /sessions/<id>/resume` 先销记录再 `host_session(force=True)`（模型/审批档/思考档
   按会话保存的来；审批档没保存过就沿用那一轮实际用的并绑定成偏好），发 `core.RESUME_PROMPT`
   （先核对状态再从中断处继续，已完成的步骤不重做）；没续上（目录已删、启动失败）把记录放回去。
+  接口返回 202 之后，续跑消息真正写进命令行之前进程就退出（参数非法、握手被拒、`--claude-bin`
+  指错），或这条消息在那之前收尾（写失败、被取消、被接管），记录由
+  `Hosted._restore_resume_source_locked` 放回（`resume_source`）；写进去之后记录归新回合的登记，
+  不再放回。
   不自动续跑。转录已不在、没人能再续跑的记录在扫描里清掉（`_prune_turn_ledger`，登记不到
   `config.TURN_LEDGER_GRACE_SECONDS` 秒或进程还活着的先留着）。
 - **思考档位（effort）**：仅托管会话；`POST /sessions/<id>/effort` 在线切换
@@ -390,7 +398,8 @@ uv run monitor.py --webhook http://localhost:3000/hook
   末尾 8192 字符，文本变化时以 transient `tool_output` 发**累计末尾**（每任务最多每秒 2 次；字段
   `{hosted, job, tool_use_id, task_id, name, input, description, background, text, bytes, lines, done,
   status}`）；结束帧补读一次再发 `done`，回合结束丢弃该回合还没结束的任务，进程退出停线程。
-  解码先按 UTF-8 严格解，到出错位置只解出过 ASCII 就改用 gb18030；去掉 ANSI 转义序列。
+  解码先按 UTF-8 严格解，到出错位置只解出过 ASCII 就改用 gb18030；去掉 ANSI 转义序列。落后超过
+  1 MiB 时跳到文件末尾只读最后一段，跳读时换掉解码器并清空转义缓冲（旧状态属于被跳过的那一段）。
   找不到输出文件（10 秒内）就安静放弃。详情接口与会话级 SSE 快照带 `live_outputs`（登记中的
   任务，每项同事件），中途打开页面、SSE 断开时靠它兜底；`Hosted.info()` 的 `live_tasks` 是数量。
   终端里跑的会话没有 stdout 可听，不覆盖；子代理内部的命令不在主进程的输出流里。
@@ -407,7 +416,11 @@ uv run monitor.py --webhook http://localhost:3000/hook
   服务端前插旧块时用响应里的 `shift` 调整，避免增量漏消息。同面板刷新**有新消息到达时**会连同
   它前面的 20 条一起重取、用服务端的当前版本替换本地：工具结果是事后合并进同一条消息的（长命令
   尤其明显），只追加新消息的话已加载的那条工具消息永远补不上结果，回合一结束卡片就停在
-  “待结果”；没有新消息时不发这个请求，日常轮询的流量不变。
+  “待结果”；重取按消息身份对齐（`msgKey`：角色、时间戳、首个片段的 `tool_use_id` 或类型加文本
+  前缀），别的页面「加载更早」挪动了服务端下标时不插重复、不丢窗口开头的消息，`start` 随之校正；
+  重取请求被拒（超时、断网）或对不上时退回只追加；算出的窗口起点为负（本地窗口前段已被并入更早
+  的条目）时按截断处理，重取最近一页（`resetToRecent`，与截断分支共用）；没有新消息时不发这个
+  请求，日常轮询的流量不变。
 正在执行的命令有一张实时输出卡（`applyToolOutput`，挂在同 `tool_use_id` 的流式预览块上，没有就
 自建）：累计末尾只前进不回退，输出块限高内部滚动、贴底时跟底；`tool_use` 行在命令执行期间
 就已落盘，所以**命令结束后**才与转录对账。详情与快照的 `live_outputs` 只增不删，唯一的例外是
@@ -519,7 +532,9 @@ working 或失败后 180 秒内把错误顶在头部，更早的历史失败留�
 托管会话运行/排队期间保持可用。被打断的会话（详情的 `interrupted`）在卡片上标「被中断」，会话头
 审批卡之上有横幅（`renderInterrupted`：时间与当时的提示词摘要，「重新托管并续跑」「忽略」；请求
 进行中两个按钮禁用，失败原因写进横幅）。状态行 `#sendst` 的瞬时提示（`flashSendSt`）显示期间，
-每秒的例行刷新（`updateSendSt`）不覆盖它，发送状态与图片错误优先。会话页和新建会话页共用
+每秒的例行刷新（`updateSendSt`）不覆盖它，发送状态与图片错误优先；中断、审批/思考档位/fast 保存、
+退出托管的失败原因也走瞬时提示（8 秒），提示记下所属面板，输入区被重画、状态行换了节点时由例行
+刷新把文字补回。会话页和新建会话页共用
 同一个 `composerHtml` 输入对话框；输入框下有斜杠指令提示面板（`wireCommandHints`，目录来自
 detail 轮询的 `commands`，仅托管会话有），`<details>` 的展开状态按稳定 key 记录在 `detailsOpen`，
 自动刷新/整页刷新后恢复（`sessionStorage`）。子代理折叠区与会话卡片显示运行中数量
@@ -550,7 +565,10 @@ header 右侧「系统」按钮弹出 `#syspop` 浮层（模式同 `#queuepop`�
 header「用量」按钮打开 `/usage`（`view.usage`，与待审批、托管列表同类）：按天、模型、项目三张表汇总
 四个通道与缓存命中率（命中率 = 缓存读 ÷（输入 + 缓存读 + 缓存写）），时间范围 7/14/30 天或全部
 （服务端按 `?days=N` 过滤，三张表同步；选择存 localStorage `usage_range`），每 10 秒重新取数、
-离开即停；重新取数时保留现有内容、降低不透明度。每行一根 8px 的细分段条（缓存读 / 缓存写 /
+离开即停；重新取数时保留现有内容、降低不透明度。数据签名（`JSON.stringify(usageData)`）没变就
+不重画；变了只换数据区 `#usagebody` 与状态位，标题与范围下拉留在原处，提示框重新锚定到同一位置的
+条形（原来有键盘焦点的把焦点移过去）；空壳之后（首次进入、取数失败）一律整块画。
+每行一根 8px 的细分段条（缓存读 / 缓存写 /
 未命中输入，长度是本行提示词总量相对本表最大值，为 0 的段不画），数字在旁边的单元格里；
 命中率是计量条加百分比，不按好坏着色。颜色固定（浅色 `#257de0` / `#f47230` / `#00b894`，
 深色 `#338ced` / `#e76624` / `#00a888`，已过色盲与对比度校验），文字不上系列色。条形可悬停、
