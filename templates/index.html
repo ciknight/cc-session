@@ -3102,7 +3102,7 @@ function renderInterrupted(d){
 }
 // 两个按钮共用的请求收尾。成功时本地先清横幅（服务端已销掉记录，下一轮详情带回 null），
 // 列表由 SSE 与轮询跟上；失败时记录还在、横幅保留，原因写进状态行并画进横幅——
-// 状态行的瞬时提示会被每秒 ticker 的任务状态覆盖，只写那里读不到
+// 状态行的瞬时提示只停留 10 秒，横幅上的原因留到用户处理为止
 async function interruptedPost(id, path, okText, failText){
   const resume = document.getElementById("resumebtn"), dismiss = document.getElementById("dismissintbtn");
   interruptedBusy.add(id);
@@ -4090,11 +4090,14 @@ function updateSendSt(id){
     const next = images.pending ? "图片读取中…"
       : (images.error || jobText || (id === convState.id ? activityText(convState.detail) : ""));
     // 每秒 ticker 会调用；文案没变就不写 DOM，避免无谓重排
-    // 瞬时提示（审批/续跑结果…）还在显示、而例行状态只是任务活动时不去覆盖它，
-    // 否则提示不到一秒就被冲掉；发送状态与图片错误照常优先
-    const flashing = sendStFlash && sendStFlash.until > Date.now()
-      && st.textContent === sendStFlash.text && !images.pending && !images.error && !jobText;
-    if(!flashing && st.textContent !== next) st.textContent = next;
+    // 瞬时提示（审批/续跑结果、失败原因…）属于本面板且未到期、而例行状态只是任务活动时不覆盖它，
+    // 否则提示不到一秒就被冲掉；输入区被重画、状态行换成新节点时把提示文字补回去（此前重画一次
+    // 提示就丢了）。发送状态与图片错误照常优先
+    const flash = sendStFlash;
+    const flashing = flash && flash.id === id && flash.until > Date.now()
+      && !images.pending && !images.error && !jobText;
+    if(flashing){ if(st.textContent !== flash.text) st.textContent = flash.text; }
+    else if(st.textContent !== next) st.textContent = next;
   }
   const btn = document.getElementById("sendbtn");
   const j = sendJobs[id];
@@ -4106,11 +4109,12 @@ function updateSendSt(id){
 }
 let sendStFlashTimer = null, sendStFlash = null;
 function flashSendSt(id, text, ms = 4000){
-  // 配置类瞬时提示（审批/思考档位已保存、续跑结果）也走浮动胶囊，几秒后回落任务状态，
+  // 配置类瞬时提示（审批/思考档位已保存、续跑结果）与各类失败原因也走浮动胶囊，几秒后回落任务状态，
   // 避免提示一直悬在对话底部；只清理自己写入的文本，不覆盖后续发送状态。
+  // id 是提示所属的面板：例行刷新只给本面板的提示让路，并在节点被重画后把它补回来
   const st = document.getElementById("sendst");
   if(!st) return;
-  const flash = {text, until: Date.now() + ms};
+  const flash = {id, text, until: Date.now() + ms};
   sendStFlash = flash;
   st.textContent = text;
   clearTimeout(sendStFlashTimer);
@@ -4303,12 +4307,12 @@ function bindSendBox(id, d){
       const r = await fetchT("/hosted/" + encodeURIComponent(d.hosted_id), {method: "DELETE"}, 20000);
       if(!r.ok){
         const j = await r.json().catch(() => ({}));
-        document.getElementById("sendst").textContent = "退出托管失败: " + (j.error || r.status);
+        flashSendSt(id, "退出托管失败: " + (j.error || r.status), 8000);
       }
       curPanel = null;   // 强制整体重渲染，更新托管标识
       load();   // 状态变为未托管
     }catch(e){
-      document.getElementById("sendst").textContent = "退出托管错误: " + e;
+      flashSendSt(id, "退出托管错误: " + e, 8000);
       un.disabled = false;
     }
   };
@@ -4319,9 +4323,9 @@ function bindSendBox(id, d){
       const r = await fetchT("/sessions/" + encodeURIComponent(id) + "/interrupt",
         {method: "POST", headers: {"Content-Type": "application/json"}, body: "{}"});
       const j = await r.json();
-      if(!r.ok) document.getElementById("sendst").textContent = "中断失败: " + (j.error || r.status);
+      if(!r.ok) flashSendSt(id, "中断失败: " + (j.error || r.status), 8000);
     }catch(e){
-      document.getElementById("sendst").textContent = "中断错误: " + e;
+      flashSendSt(id, "中断错误: " + e, 8000);
     }finally{
       intBtn.disabled = false;
       load();
@@ -4336,9 +4340,9 @@ function bindSendBox(id, d){
       });
       const j = await r.json();
       if(r.ok) flashSendSt(id, "审批模式已更新");
-      else document.getElementById("sendst").textContent = "失败: " + (j.error || r.status);
+      else flashSendSt(id, "失败: " + (j.error || r.status), 8000);
     }catch(e){
-      document.getElementById("sendst").textContent = "审批模式保存失败: " + e;
+      flashSendSt(id, "审批模式保存失败: " + e, 8000);
     }
   };
   const effortSel = document.getElementById("effortsel");
@@ -4352,9 +4356,9 @@ function bindSendBox(id, d){
       if(r.ok)
         flashSendSt(id, j.warning ? ("思考档位已保存（" + j.warning + "）") : "思考档位已更新");
       else
-        document.getElementById("sendst").textContent = "思考档位失败: " + (j.error || r.status);
+        flashSendSt(id, "思考档位失败: " + (j.error || r.status), 8000);
     }catch(e){
-      document.getElementById("sendst").textContent = "思考档位保存失败: " + e;
+      flashSendSt(id, "思考档位保存失败: " + e, 8000);
     }
   };
   const fastCb = document.getElementById("fastcb");
@@ -4371,11 +4375,11 @@ function bindSendBox(id, d){
                            : "已发送 /fast off");
       }else{
         fastCb.checked = !on;   // 切换失败回滚开关
-        document.getElementById("sendst").textContent = "fast 切换失败: " + (j.error || r.status);
+        flashSendSt(id, "fast 切换失败: " + (j.error || r.status), 8000);
       }
     }catch(e){
       fastCb.checked = !on;
-      document.getElementById("sendst").textContent = "fast 切换失败: " + e;
+      flashSendSt(id, "fast 切换失败: " + e, 8000);
     }
   };
   btn.onclick = async () => {

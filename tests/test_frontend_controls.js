@@ -2322,6 +2322,7 @@ test('effort 下拉即切并软同步服务端值', async () => {
     if(url==='/sessions/sid/effort') return response({effort:'high'});
     return response({effort:'high', approval:'auto', commands:[]});
   });
+  b.context.setTimeout=()=>0; b.context.clearTimeout=()=>{};   // 瞬时提示的回落定时器不真的排
   b.run('bindSendBox("sid", {})');
   const sel=b.node('effortsel');
   sel.value='high';
@@ -2355,6 +2356,7 @@ test('fast 开关 POST /fast，失败回滚勾选；detail 软同步', async () 
     if(url==='/sessions/sid/fast') return response({job_id:'j1'});
     return response({});
   });
+  b.context.setTimeout=()=>0; b.context.clearTimeout=()=>{};   // 瞬时提示的回落定时器不真的排
   b.run('bindSendBox("sid", {hosted:true})');
   const cb=b.node('fastcb');
   assert.ok(cb, '会话页应有 fast 开关');
@@ -2370,6 +2372,7 @@ test('fast 开关 POST /fast，失败回滚勾选；detail 软同步', async () 
     if(url==='/sessions/sid/fast') return {ok:false,status:409,json:async()=>({error:'fast 仅托管会话支持'})};
     return response({});
   });
+  b2.context.setTimeout=()=>0; b2.context.clearTimeout=()=>{};
   b2.run('bindSendBox("sid", {hosted:true})');
   const cb2=b2.node('fastcb');
   cb2.checked=true;
@@ -4068,7 +4071,7 @@ test('续跑：请求进行中按钮禁用且跨重画保留，失败时横幅�
   assert.match(b.node('sendst').textContent, /续跑失败: 启动失败/, '失败原因写进状态行');
   const failed = b.node('interruptedbox').innerHTML;
   assert.match(failed, /跑到一半的活/, '续跑失败时横幅保留');
-  assert.match(failed, /class="terror">续跑失败: 启动失败</, '状态行提示会被任务状态覆盖，原因同时写进横幅');
+  assert.match(failed, /class="terror">续跑失败: 启动失败</, '原因同时写进横幅：状态行的瞬时提示只停留 10 秒');
   assert.doesNotMatch(failed, / disabled/, '失败后按钮恢复可点');
   b.node('dismissintbtn').click();
   await flush();
@@ -4100,6 +4103,83 @@ test('状态行：瞬时提示显示期间例行刷新不覆盖；发送状态�
   await new Promise(resolve => setTimeout(resolve, 40));
   real.run('updateSendSt("sid")');
   assert.equal(real.node('sendst').textContent, '', '到期后回落任务状态');
+});
+
+// bindSendBox 里十处失败提示的桩：控件、请求地址、非 2xx 时的文案前缀、请求抛错时的文案前缀
+const sendFailures = [
+  ['unhostbtn', '/hosted/h1', '退出托管失败: ', '退出托管错误: '],
+  ['intbtn', '/sessions/a/interrupt', '中断失败: ', '中断错误: '],
+  ['approvalsel', '/sessions/a/approval', '失败: ', '审批模式保存失败: '],
+  ['effortsel', '/sessions/a/effort', '思考档位失败: ', '思考档位保存失败: '],
+  ['fastcb', '/sessions/a/fast', 'fast 切换失败: ', 'fast 切换失败: '],
+];
+// 触发一个控件的失败路径（http：非 2xx；throw：请求本身抛错），返回停在“失败提示刚写下”的页面
+async function failingComposer(control, url, mode){
+  const b = boot(async address => {
+    if(address === url){
+      if(mode === 'throw') throw Error('offline');
+      return {ok:false, status:500, json:async () => ({error:'会话正忙'})};
+    }
+    return frontendFetch(address);
+  });
+  b.context.setTimeout = () => 0;      // 提示回落的定时器与请求超时都不真的排
+  b.context.clearTimeout = () => {};
+  // 失败处理会调 load() 重新渲染：桩里 renderMain 只把面板标记恢复成当前会话
+  b.run('renderMain=()=>{curPanel={type:"conv",key:"a"}}; view={project:"/p",session:"a"};' +
+    'curPanel={type:"conv",key:"a"}; convState.id="a";');
+  // 回合进行中：例行刷新写的是任务活动文案，不是空串
+  b.run('convState.detail={id:"a",state:"working",activity:{kind:"tool",tool:"Bash",label:"执行 Bash",since:1}}');
+  b.run('bindSendBox("a", {hosted:true, hosted_id:"h1"})');
+  const el = b.node(control);
+  if(control === 'unhostbtn' || control === 'intbtn') el.click();
+  else if(control === 'fastcb'){ el.checked = true; el.dispatchEvent({type:'change'}); }
+  else { el.value = control === 'approvalsel' ? 'ask' : 'high'; el.dispatchEvent({type:'change'}); }
+  await flush();
+  return b;
+}
+
+test('状态行：中断失败的原因不被每秒刷新冲掉', async () => {
+  for(const [control, url, failText, errText] of sendFailures) for(const mode of ['http', 'throw']){
+    const b = await failingComposer(control, url, mode);
+    const text = b.node('sendst').textContent;
+    if(mode === 'http') assert.equal(text, failText + '会话正忙');
+    else assert.ok(text.startsWith(errText) && text.includes('offline'), `${control} 请求抛错：${text}`);
+    for(let i = 0; i < 3; i++){ b.run('updateSendSt("a")'); await flush(); }
+    assert.equal(b.node('sendst').textContent, text, `${control} ${mode}：每秒刷新不冲掉失败原因`);
+    assert.equal(b.run('sendStFlash.id'), 'a', '失败提示登记为该面板的瞬时提示');
+    assert.ok(b.run('sendStFlash.until - Date.now()') > 7000, '失败原因停留约 8 秒');
+  }
+});
+
+test('状态行：失败提示到期后回落任务状态', async () => {
+  const b = await failingComposer('intbtn', '/sessions/a/interrupt', 'http');
+  assert.equal(b.node('sendst').textContent, '中断失败: 会话正忙');
+  b.run('sendStFlash.until = Date.now() - 1');   // 8 秒过去
+  b.run('updateSendSt("a")');
+  assert.match(b.node('sendst').textContent, /^执行 Bash/, '到期后回落为任务状态');
+});
+
+test('状态行：面板重画后瞬时提示补回', async () => {
+  const b = await failingComposer('unhostbtn', '/hosted/h1', 'http');
+  assert.equal(b.node('sendst').textContent, '退出托管失败: 会话正忙');
+  // 输入区整体重画（退出托管后置空面板重新渲染）：状态行是一个全新的空节点
+  const fresh = b.node('sendst-fresh');
+  const getElementById = b.context.document.getElementById;
+  b.context.document.getElementById = id => id === 'sendst' ? fresh : getElementById(id);
+  b.run('updateSendSt("a")');
+  assert.equal(fresh.textContent, '退出托管失败: 会话正忙', '例行刷新把还在显示的提示补回新节点');
+  // 发送状态与图片错误照常优先
+  b.run('sendJobs.a={status:"sending",text:"hi"}; updateSendSt("a")');
+  assert.equal(fresh.textContent, '发送中…');
+  b.run('delete sendJobs.a; imageDraft("a").error="图片读取失败"; updateSendSt("a")');
+  assert.equal(fresh.textContent, '图片读取失败');
+  b.run('imageDraft("a").error=""; updateSendSt("a")');
+  assert.equal(fresh.textContent, '退出托管失败: 会话正忙', '更高优先级的状态撤走后提示仍在，补回来');
+  // 提示属于别的面板：不补回
+  b.run('sendStFlash.id="other"');
+  fresh.textContent = '';
+  b.run('updateSendSt("a")');
+  assert.match(fresh.textContent, /^执行 Bash/, '别的面板的提示不往本面板补');
 });
 
 test('实时输出：附着到流式预览卡，累计末尾只前进，结束后保留到对账', () => {
