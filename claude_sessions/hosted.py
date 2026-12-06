@@ -105,10 +105,15 @@ class Hosted:
     """
 
     def __init__(self, mon, cwd, resume_id=None, selected_model=None, approval=None,
-                 effort=None):
+                 effort=None, resume_source=None):
         self.mon, self.cwd, self.resume_id = mon, cwd, resume_id
         self.hid = "h-" + secrets.token_hex(4)
         self.session_id = resume_id
+        # 续跑被打断的回合时销掉的那条记录（{"sid": 会话 id, "rec": 记录}）。续跑消息
+        # 真正写进命令行之前它都算"没交接出去"：这之前进程退出，或这条消息收尾
+        # （写失败、被取消、被接管），就把记录原样放回去（_restore_resume_source_locked）
+        self.resume_source = resume_source
+        self.resume_job_id = None       # 首条消息（续跑提示）的 job id
         self.selected_model = selected_model
         self.effort = effort if effort in EFFORT_LEVELS else None
         self.process_effort = None    # 常驻进程当前档位（spawn 或在线切换后）
@@ -235,7 +240,10 @@ class Hosted:
         self.stderr_thread = threading.Thread(target=self._read_err, daemon=True)
         self.stderr_thread.start()
         threading.Thread(target=self._send_loop, daemon=True).start()
-        return self.send(first_text, self.selected_model)
+        code, resp = self.send(first_text, self.selected_model)
+        if self.resume_source is not None and isinstance(resp, dict):
+            self.resume_job_id = resp.get("job_id")
+        return code, resp
 
     def send(self, text, model=None):
         if self.needs_rehost:
@@ -345,6 +353,10 @@ class Hosted:
                         self.last_delta_emit = 0.0
                         self._reset_stream_parts_locked()
                         self._register_turn_locked(job)
+                        if self.resume_source is not None and self.resume_job_id is None:
+                            # 首条消息就是续跑提示（start() 随后记下的也是这个 id）：
+                            # 这里先记下，领取与写入之间不必依赖 start() 已经返回
+                            self.resume_job_id = job.get("id")
                     self.processing = True
                 self.mon.queue_changed(job["session"])
                 try:
@@ -367,6 +379,9 @@ class Hosted:
                     with self.ready:
                         job["_writing"] = False
                         job["_written"] = True
+                        if job.get("id") == self.resume_job_id:
+                            # 续跑消息已经交给命令行：从这一刻起记录归新回合的登记
+                            self.resume_source = None
                         # 写入与 cancel/interrupt 撞车：job 已被收尾时把命令从 CLI 队列撤回
                         raced = job.get("finished_at") is not None
                     if raced:
@@ -384,6 +399,8 @@ class Hosted:
                             self.current = None
                             self.processing = False
                             self._finish_turn(job)   # 这条消息没能送进命令行，它这一轮没有开始过
+                            # 是续跑消息的话，被打断的记录也还没交接出去：放回去
+                            self._restore_resume_source_locked(job)
                         self.control_failed = isinstance(e, (TimeoutError, BrokenPipeError, OSError)) or "控制" in str(e)
                         if self.control_failed:
                             self.stopping = True
@@ -435,6 +452,23 @@ class Hosted:
         sid = job.pop("_turn_sid", None)
         if sid:
             self.mon.turn_ledger.finish(sid)
+
+    def _restore_resume_source_locked(self, job=None):
+        """把被打断的记录放回登记表；调用者持有 ready。
+
+        续跑的记录在续跑消息真正写进命令行之前都算"没交接出去"：这之前进程退出
+        （不带 job 调用），或这条消息收尾——写失败、被取消、被接管（带 job 调用，
+        只在它就是续跑消息、且还没写进去时才放回）。写进去之后来源已清空，直接返回。
+        放回之后新的登记（例如接管的那一轮）照常覆盖它。
+        """
+        source = self.resume_source
+        if not source:
+            return
+        if job is not None and (job.get("id") != self.resume_job_id
+                                or job.get("_written")):
+            return
+        self.resume_source = None
+        self.mon.turn_ledger.begin(source["sid"], source["rec"])
 
     def _next_unsent_locked(self):
         """下一个还没领取的消息；调用者持有 ready。"""
@@ -603,6 +637,8 @@ class Hosted:
             for job in dead:
                 self.mon._terminal_job_locked(job, "failed",
                     error=job["error"] or f"claude 进程已退出 (code {rc}) {tail}")
+            # 续跑提示还没写进命令行进程就没了：被打断的记录放回去（写进去之后来源已清空）
+            self._restore_resume_source_locked()
             self.ready.notify_all()
         self.tool_tasks.stop()
         self.mon.queue_changed(self.session_id)
@@ -949,6 +985,10 @@ class Hosted:
                 self.processing = False
                 # 回合终态：销掉登记。进程退出那条路不走这里——回合就是在那里被切断的
                 self._finish_turn(job)
+            # 续跑消息在写进命令行之前就有了终态（写失败、被取消、被接管）：旧记录放回去，
+            # 不论它是否已被领取——握手完成前取消排队中的续跑消息时它还不是当前回合。
+            # 已经写进去的不放：那时销掉的是新回合自己的登记
+            self._restore_resume_source_locked(job)
             final_text = ""
             if self.stream_job is job:
                 final_text = self.stream_text
@@ -1461,6 +1501,8 @@ class Hosted:
                 self._settle_fast_intent_locked(queued_job)
                 self._remember_resolved_locked(queued_job)
                 self.mon._terminal_job_locked(queued_job, "cancelled", error="已中断")
+                # 还没写进命令行的续跑消息被取消：被打断的记录放回去（进程还活着，等不到退出那条路）
+                self._restore_resume_source_locked(queued_job)
             self.pending = deque(item for item in self.pending if item[1] is job) \
                 if job else deque()
             self.interrupt_target = job

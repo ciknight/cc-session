@@ -652,7 +652,7 @@ class Monitor:
             self.emit(sess, "queue_changed", {"session": sid})
 
     def host_session(self, cwd, resume_id, text, force=False, model=UNSET,
-                     approval=None, effort=UNSET, images=None):
+                     approval=None, effort=UNSET, images=None, resume_source=None):
         try:
             content = message_content(text, images)
         except ValueError as e:
@@ -667,11 +667,15 @@ class Monitor:
             return 400, {"error": f"cwd unavailable: {target}"}
         with self.cc_switch.operation(target):
             return self._host_session_locked(cwd, resume_id, content, force, model,
-                                             approval, effort)
+                                             approval, effort, resume_source=resume_source)
 
     def _host_session_locked(self, cwd, resume_id, text, force=False, model=UNSET,
-                             approval=None, effort=UNSET):
-        """启动并托管常驻进程；resume_id 为空则新建会话。"""
+                             approval=None, effort=UNSET, resume_source=None):
+        """启动并托管常驻进程；resume_id 为空则新建会话。
+
+        resume_source 是续跑时被销掉的那条记录（{"sid", "rec"}），原样交给 Hosted：
+        续跑消息真正写进命令行之前进程就没了的话，由它放回去。
+        """
         if approval is not None and approval not in APPROVAL_MODES:
             return 400, {"error": "approval 必须是 ask / auto / full / plan / acceptEdits"}
         try:
@@ -715,7 +719,7 @@ class Monitor:
                 return 500, {"error": str(e)}
         h = Hosted(self, cwd, resume_id, selected,
                    approval=approval or (self.approvals.get(resume_id) if resume_id else "full"),
-                   effort=selected_effort)
+                   effort=selected_effort, resume_source=resume_source)
         try:
             code, resp = h.start(text)
         except FileNotFoundError:
@@ -765,7 +769,8 @@ class Monitor:
 
         返回 (code, resp)：404 会话不存在；409 没有被打断的回合；429 限流；
         其余是 host_session 的结果。没续上（目录没了、启动失败…）时把记录放回去，
-        横幅还在。
+        横幅还在。接口返回 202 之后、续跑消息写进命令行之前进程就退出的情况由
+        Hosted 放回（resume_source）：start() 不等握手，这里看不到那种失败。
         """
         with self.lock:
             sess = self.by_sid(sid)
@@ -789,7 +794,8 @@ class Monitor:
                 approval = rec["approval"]
         try:
             code, resp = self.host_session(rec["cwd"], sid, RESUME_PROMPT, force=True,
-                                           approval=approval)
+                                           approval=approval,
+                                           resume_source={"sid": sid, "rec": rec})
         except Exception:
             self.turn_ledger.begin(sid, rec)   # 启动过程本身抛了错：同样把记录放回去
             raise
