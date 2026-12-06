@@ -654,7 +654,7 @@ class Monitor:
                              approval=None, effort=UNSET):
         """启动并托管常驻进程；resume_id 为空则新建会话。"""
         if approval is not None and approval not in APPROVAL_MODES:
-            return 400, {"error": "approval 必须是 ask / auto / full"}
+            return 400, {"error": "approval 必须是 ask / auto / full / plan / acceptEdits"}
         try:
             selected = validate_model(self.preferences.get(resume_id) if model is UNSET and resume_id
                                      else None if model is UNSET else model)
@@ -753,7 +753,7 @@ class Monitor:
     def set_approval(self, sid, mode):
         """先切换活动托管进程，成功后再持久化，避免失败时磁盘与内存不一致。"""
         if mode not in APPROVAL_MODES:
-            return 400, {"error": "approval 必须是 ask / auto / full"}
+            return 400, {"error": "approval 必须是 ask / auto / full / plan / acceptEdits"}
         with self.lock:
             h = self.hosted_by_sid.get(sid)
         if h and h.alive():

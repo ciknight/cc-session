@@ -9,7 +9,8 @@ from pathlib import Path
 
 UNSET = object()
 
-APPROVAL_MODES = ("ask", "auto", "full")
+# 托管审批五档：询问 / 自动 / 全部允许 / 只读规划 / 自动改文件
+APPROVAL_MODES = ("ask", "auto", "full", "plan", "acceptEdits")
 
 EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
 
@@ -406,7 +407,7 @@ class ApprovalPreferences(_MapPreferences):
     @staticmethod
     def _validate(mode):
         if mode not in APPROVAL_MODES:
-            raise ValueError("审批模式必须是 ask / auto / full")
+            raise ValueError("审批模式必须是 ask / auto / full / plan / acceptEdits")
         return mode
 
     def get(self, sid, default="full"):

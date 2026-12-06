@@ -365,6 +365,8 @@ def make_handler(mon, refresh_interval):
                                          if h and h.alive() else None)
                 d["hosted_conversation_reset"] = (h.last_conversation_reset
                                                   if h and h.alive() else None)
+                # 命令行最近上报的权限模式；未托管时没有进程可问
+                d["permission_mode"] = h.cli_permission_mode if h and h.alive() else None
                 return self._json(d)
             if u.path.startswith("/static/"):
                 return self._static(u.path[len("/static/"):])

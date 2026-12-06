@@ -5,15 +5,21 @@ import threading
 import time
 
 model = None
+cli_mode = "default"       # --permission-mode <x>：命令行当前实际生效的权限模式
 args = sys.argv[1:]
 for i, arg in enumerate(args):
     if arg == "--model" and i + 1 < len(args):
         model = args[i + 1]
     elif arg.startswith("--model="):
         model = arg.split("=", 1)[1]
+    elif arg == "--permission-mode" and i + 1 < len(args):
+        cli_mode = args[i + 1]
+    elif arg.startswith("--permission-mode="):
+        cli_mode = arg.split("=", 1)[1]
 
 _write_lock = threading.Lock()
 pending_permission_uuid = None
+pending_permission_text = None   # 等待审批的那条消息：计划被批准后命令行会退出规划模式
 pending_interrupt_uuid = None
 cancelled = set()
 fast_opt_in = False        # apply_flag_settings 注入的 fastMode opt-in
@@ -24,6 +30,11 @@ turn_busy = threading.Event()   # 有回合进行中：/fast 等它结束（模�
 def emit(obj):
     with _write_lock:
         print(json.dumps(obj), flush=True)
+
+
+def emit_status():
+    """命令行的 system/status 帧：带当前 permissionMode（status 为 null）。"""
+    emit({"type": "system", "subtype": "status", "status": None, "permissionMode": cli_mode})
 
 
 def complete(uuid, text):
@@ -54,6 +65,7 @@ for line in sys.stdin:
     if typ == "control_request":
         request = obj.get("request") or {}
         subtype = request.get("subtype")
+        reply = {}
         if subtype == "set_model":
             value = request.get("model")
             if value == "timeout":
@@ -68,6 +80,10 @@ for line in sys.stdin:
             settings = request.get("settings") or {}
             if settings.get("fastMode") is True:
                 fast_opt_in = True
+        elif subtype == "set_permission_mode":
+            # 真实 CLI 的响应是 {"mode": <生效的模式>}；之后还会发一帧 system/status
+            cli_mode = request.get("mode")
+            reply = {"mode": cli_mode}
         elif subtype == "interrupt":
             uuid = pending_interrupt_uuid
             if uuid:
@@ -75,15 +91,24 @@ for line in sys.stdin:
                 emit({"type": "command_lifecycle", "command_uuid": uuid,
                       "state": "cancelled"})
         emit({"type": "control_response", "response": {
-            "subtype": "success", "request_id": obj["request_id"], "response": {}}})
+            "subtype": "success", "request_id": obj["request_id"], "response": reply}})
+        if subtype == "set_permission_mode":
+            emit_status()
     elif typ == "control_response":
         response = obj.get("response") or {}
         if response.get("request_id") == "req-1":
             decision = (response.get("response") or {}).get("behavior")
             uuid, pending_permission_uuid = pending_permission_uuid, None
+            plan_approved = decision == "allow" and pending_permission_text == "plan"
+            pending_permission_text = None
+            if plan_approved:
+                # 复现真实命令行：计划被批准后退出规划模式，先上报回到常规模式再完成回合
+                cli_mode = "default"
+                emit_status()
             complete(uuid, "decision:" + str(decision))
     elif typ == "user":
         init = {"type": "system", "subtype": "init", "session_id": "fake-session",
+                "permissionMode": cli_mode,
                 "slash_commands": ["/compact", "model", "/review", "/model", "/fast"]}
         if fast_on:
             init["fast_mode_state"] = "on"
@@ -99,6 +124,10 @@ for line in sys.stdin:
         # 真实 CLI 会先发 queued，再发 started
         emit({"type": "command_lifecycle", "command_uuid": uuid, "state": "queued"})
         emit({"type": "command_lifecycle", "command_uuid": uuid, "state": "started"})
+        if text.startswith("status:"):
+            # 命令行自己换了权限模式：发一帧 system/status，随后照常完成这一轮
+            cli_mode = text.split(":", 1)[1]
+            emit_status()
         if text in ("/fast on", "/fast off"):
             # 复现真实行为：忙时命令先进 CLI 队列，等当前回合结束才执行；
             # 无 opt-in 时 /fast 被拒（result 仍带状态帧）；/fast off 顺带
@@ -125,6 +154,7 @@ for line in sys.stdin:
                   "state": "completed"})
         if text.startswith("permission"):
             pending_permission_uuid = uuid
+            pending_permission_text = text
             emit({"type": "control_request", "request_id": "req-1", "request": {
                 "subtype": "can_use_tool", "tool_name": "Edit", "tool_use_id": "tool-1",
                 "input": {"file_path": "/tmp/a", "old_string": "old", "new_string": "new"},
@@ -135,6 +165,7 @@ for line in sys.stdin:
         elif text == "ask":
             # AskUserQuestion 的 can_use_tool 兜底路径（PreToolUse hook 未生效时）
             pending_permission_uuid = uuid
+            pending_permission_text = text
             emit({"type": "control_request", "request_id": "req-1", "request": {
                 "subtype": "can_use_tool", "tool_name": "AskUserQuestion",
                 "tool_use_id": "ask-1",
@@ -144,6 +175,7 @@ for line in sys.stdin:
                 "decision_reason": "asks the user"}})
         elif text == "plan":
             pending_permission_uuid = uuid
+            pending_permission_text = text
             emit({"type": "control_request", "request_id": "req-1", "request": {
                 "subtype": "can_use_tool", "tool_name": "ExitPlanMode",
                 "tool_use_id": "plan-1",

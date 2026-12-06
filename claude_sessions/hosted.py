@@ -27,6 +27,15 @@ _STREAM_INPUT_LIMIT = 256 * 1024
 # 思考预览按累计全文发送；超过该长度后停止追加，正式内容仍以转录为准
 _STREAM_TEXT_LIMIT = 20_000
 
+# 审批档位 -> 命令行权限模式。询问与全部允许都是 default：区别只在服务是否自动放行
+CLI_PERMISSION_MODE = {"full": "default", "ask": "default", "auto": "auto", "plan": "plan",
+                       "acceptEdits": "acceptEdits"}
+# 命令行权限模式 -> 审批档位（system/status 回写用）；表外的模式（dontAsk 等）忽略
+APPROVAL_OF_CLI_MODE = {"default": "ask", "bypassPermissions": "full", "auto": "auto",
+                        "plan": "plan", "acceptEdits": "acceptEdits"}
+# 服务自己刚切换过档位后的宽限：这段时间里到达的状态帧可能是切换前的旧状态，不回写
+_STATUS_GRACE_SECONDS = 0.5
+
 
 def _terminate_process(proc, grace=5.0, lock=None):
     """先关 stdin 让 CLI 正常收尾，超时再 terminate/kill。
@@ -104,7 +113,9 @@ class Hosted:
         self.process_effort = None    # 常驻进程当前档位（spawn 或在线切换后）
         self.commands = []            # system/init 广播的指令目录（去 / 前缀、排序）
         self.approval = approval or (mon.approvals.get(resume_id) if resume_id else "full")
-        self.added_auto_permission = False   # 服务是否实际追加了 --permission-mode auto
+        self.owned_cli_mode = None       # 服务自己设过的命令行权限模式（启动参数或在线切换）
+        self.cli_permission_mode = None  # 命令行最近上报的权限模式（system/init、system/status）
+        self._status_grace_until = 0.0   # 该时刻之前到达的状态帧视为迟到的旧状态，不回写档位
         self.process_model = selected_model if selected_model is not None else default_model(mon.claude_args)
         self.proc = None
         self.stderr_thread = None
@@ -172,9 +183,13 @@ class Hosted:
             if not self.session_id:
                 self.session_id = str(uuid.uuid4())
             cmd += [f"--session-id={self.session_id}"]
-        if self.approval == "auto" and not _arg_present(self.mon.claude_args, "--permission-mode"):
-            cmd += ["--permission-mode", "auto"]
-            self.added_auto_permission = True
+        # 自动 / 只读规划 / 自动改文件要带命令行模式；询问与全部允许沿用用户设置的默认模式。
+        # 用户 --claude-args 里给了 --permission-mode 时不追加、也不算服务自己的
+        cli_mode = CLI_PERMISSION_MODE.get(self.approval)
+        if (cli_mode and cli_mode != "default"
+                and not _arg_present(self.mon.claude_args, "--permission-mode")):
+            cmd += ["--permission-mode", cli_mode]
+            self.owned_cli_mode = cli_mode
         spawn_args = list(self.mon.claude_args)
         if self.mon.http_port and self.mon.hook_token:
             hook_settings = {"hooks": {"PreToolUse": [{
@@ -460,8 +475,15 @@ class Hosted:
                     inter.skip_response = True
                     inter.resolve("deny", reason="请求已被 Claude 取消", state="cancelled")
             elif typ == "system" and obj.get("subtype") == "init":
+                mode = obj.get("permissionMode")
+                if isinstance(mode, str):
+                    # 启动时的初始模式只记录不回写档位：那是用户设置的默认模式，不是变化
+                    with self.ready:
+                        self.cli_permission_mode = mode
                 self._update_fast_mode(obj)
                 self._on_init(obj.get("session_id"), obj)
+            elif typ == "system" and obj.get("subtype") == "status":
+                self._on_permission_status(obj)
             elif typ == "system" and obj.get("subtype") == "api_retry":
                 retry = {"attempt": obj.get("attempt"),
                          "max_retries": obj.get("max_retries"),
@@ -1172,14 +1194,53 @@ class Hosted:
     def set_approval(self, mode):
         if mode not in APPROVAL_MODES:
             raise ValueError("invalid approval mode")
-        if mode == "auto":
-            self._control("set_permission_mode", mode="auto")
-            self.added_auto_permission = True
-        elif self.approval == "auto" and self.added_auto_permission:
-            # 只有服务把 CLI 切到过 auto 时才恢复 default；不要覆盖用户 --claude-args 的权限模式
-            self._control("set_permission_mode", mode="default")
-            self.added_auto_permission = False
-        self.approval = mode
+        cli_mode = CLI_PERMISSION_MODE[mode]
+        if cli_mode == "default" and self.owned_cli_mode is None:
+            # 询问与全部允许都对应命令行的 default：命令行模式不是服务设的就不发，
+            # 不覆盖用户 --claude-args 里的 --permission-mode
+            self.approval = mode
+            return
+        if cli_mode == "default":
+            # 服务自己设过命令行模式、现在要切回询问或全部允许：发回用户给的模式，
+            # 没给才是 default
+            _, user_mode = _arg_index(self.mon.claude_args, "--permission-mode")
+            target = user_mode or "default"
+        else:
+            target = cli_mode
+        # 宽限期从发请求前就开始算：命令行的状态帧紧跟着控制响应到达，
+        # 可能早于本线程从 _control 返回
+        self._status_grace_until = time.time() + _STATUS_GRACE_SECONDS
+        self._control("set_permission_mode", mode=target)
+        with self.ready:
+            self.owned_cli_mode = None if cli_mode == "default" else cli_mode
+            self.approval = mode
+            self._status_grace_until = time.time() + _STATUS_GRACE_SECONDS
+
+    def _on_permission_status(self, obj):
+        """命令行上报权限模式变化（system/status）：把档位同步成命令行实际生效的那一档。"""
+        mode = obj.get("permissionMode")
+        if not isinstance(mode, str):
+            return
+        approval = APPROVAL_OF_CLI_MODE.get(mode)
+        with self.ready:
+            self.cli_permission_mode = mode
+            if approval is None or approval == self.approval:
+                return
+            if time.time() < self._status_grace_until:
+                return          # 服务自己刚切换过，这是迟到的旧状态
+            if mode == "default" and self.approval in ("ask", "full"):
+                return          # 询问与全部允许都对应 default，区别只在服务是否自动放行：保留用户的选择
+            previous, self.approval = self.approval, approval
+            if self.owned_cli_mode is not None and self.owned_cli_mode != mode:
+                self.owned_cli_mode = None      # 命令行自己离开了服务设的模式（如批准计划后退出规划）
+        if self.session_id:
+            try:
+                self.mon.approvals.set(self.session_id, approval)
+            except ValueError:
+                pass
+        self._emit_session_event("hosted_approval", {
+            "hosted": self.hid, "approval": approval, "previous": previous,
+            "permission_mode": mode})
 
     def set_effort(self, level):
         """在线切换思考档位；None 回落模型默认。控制失败抛错，偏好由调用方处理。"""
@@ -1348,6 +1409,7 @@ class Hosted:
             busy = current is not None or self.processing or bool(self.pending)
             queued = sum(1 for _, job, _ in self.pending if job is not current)
             approval = self.approval
+            permission_mode = self.cli_permission_mode
             interrupting = self.interrupting
             turns = self.turns
             stream_text = self.stream_text
@@ -1356,6 +1418,7 @@ class Hosted:
                 "status": self.status, "pid": self.proc.pid if self.proc else None,
                 "busy": busy, "queued": queued,
                 "approval": approval, "interrupting": interrupting,
+                "permission_mode": permission_mode,
                 "current_job": current.get("id") if current else None,
                 "stream_text": stream_text, "streaming": streaming,
                 "last_api_retry": self.last_api_retry,

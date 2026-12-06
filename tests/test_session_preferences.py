@@ -97,6 +97,16 @@ class ApprovalPreferenceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             store.set("sid-1", "bypass")
 
+    def test_plan_and_accept_edits_are_valid_modes(self):
+        store = prefs.ApprovalPreferences(self.path)
+        self.assertEqual(prefs.APPROVAL_MODES, ("ask", "auto", "full", "plan", "acceptEdits"))
+        for mode in ("plan", "acceptEdits"):
+            store.set("sid-1", mode)
+            self.assertEqual(prefs.ApprovalPreferences(self.path).get("sid-1"), mode)
+        with self.assertRaises(ValueError) as caught:
+            store.set("sid-1", "bypassPermissions")
+        self.assertIn("plan / acceptEdits", str(caught.exception))
+
     def test_corrupt_file_does_not_overwrite(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.write_text("{broken", encoding="utf-8")

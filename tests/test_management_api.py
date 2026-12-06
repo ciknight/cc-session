@@ -843,6 +843,13 @@ class ManagementAPITests(unittest.TestCase):
         detail = json.load(self.request("/sessions/sid-1"))
         self.assertEqual(detail["approval"], "ask")
 
+    def test_approval_names_all_five_modes_when_rejecting(self):
+        code, resp = self.mon.set_approval("sid-1", "bypass")
+        self.assertEqual((code, resp["error"]), (400, "approval 必须是 ask / auto / full / plan / acceptEdits"))
+        code, resp = self.mon.host_session(str(self.project), None, "hi", approval="bypass")
+        self.assertEqual(code, 400)
+        self.assertIn("plan / acceptEdits", resp["error"])
+
     def test_approval_endpoint_persists(self):
         response = self.request("/sessions/sid-1/approval", {"approval": "full"},
                                 {"Content-Type": "application/json"})

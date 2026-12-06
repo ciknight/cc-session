@@ -361,9 +361,9 @@ class InteractionTests(unittest.TestCase):
         calls = []
         host._control = lambda subtype, **params: calls.append((subtype, params))
         host.set_approval("auto")
-        self.assertTrue(host.added_auto_permission)
+        self.assertEqual(host.owned_cli_mode, "auto")
         host.set_approval("ask")
-        self.assertFalse(host.added_auto_permission)
+        self.assertIsNone(host.owned_cli_mode)
         self.assertEqual(calls, [("set_permission_mode", {"mode": "auto"}),
                                  ("set_permission_mode", {"mode": "default"})])
 
@@ -371,12 +371,89 @@ class InteractionTests(unittest.TestCase):
         self.mon.claude_args = ["--permission-mode", "acceptEdits"]
         host, job = self.start_host("first", approval="auto")
         self.assertTrue(self.wait_for(lambda: self.mon.jobs[job]["status"] == "done"))
-        self.assertFalse(host.added_auto_permission)
+        self.assertIsNone(host.owned_cli_mode)
         calls = []
         host._control = lambda subtype, **params: calls.append((subtype, params))
         host.set_approval("ask")
         self.assertEqual(calls, [])
         self.assertEqual(host.approval, "ask")
+
+    def test_spawn_flag_and_reported_mode_for_each_approval(self):
+        for approval, cli in (("plan", "plan"), ("acceptEdits", "acceptEdits"),
+                             ("ask", "default"), ("full", "default")):
+            host, job = self.start_host("first", approval=approval)
+            self.assertTrue(self.wait_for(lambda h=host: h.cli_permission_mode == cli), approval)
+            self.assertEqual(host.owned_cli_mode, cli if cli != "default" else None)
+            self.assertEqual(host.info()["permission_mode"], cli)
+            self.assertTrue(self.wait_for(lambda j=job: self.mon.jobs[j]["status"] == "done"))
+            host.stop(kill=True)
+            self.assertTrue(self.wait_for(lambda h=host: h.proc.poll() is not None))
+
+    def test_switch_to_plan_and_accept_edits_then_back(self):
+        host, job = self.start_host("first", approval="ask")
+        self.assertTrue(self.wait_for(lambda: self.mon.jobs[job]["status"] == "done"))
+        calls = []
+        host._control = lambda subtype, **params: calls.append((subtype, params))
+        host.set_approval("plan")
+        self.assertEqual((host.approval, host.owned_cli_mode), ("plan", "plan"))
+        host.set_approval("acceptEdits")
+        self.assertEqual(host.owned_cli_mode, "acceptEdits")
+        host.set_approval("full")        # 命令行模式是服务自己设的：切回 default
+        self.assertIsNone(host.owned_cli_mode)
+        host.set_approval("ask")         # 没设过：不发
+        self.assertEqual(host.approval, "ask")
+        self.assertEqual(calls, [("set_permission_mode", {"mode": "plan"}),
+                                 ("set_permission_mode", {"mode": "acceptEdits"}),
+                                 ("set_permission_mode", {"mode": "default"})])
+
+    def test_plan_approval_resyncs_approval_from_cli_status(self):
+        host, job = self.start_host("plan", approval="plan")
+        self.assertTrue(self.wait_for(lambda: self.mon.pending_interactions("fake-session")))
+        events = []
+        self.mon.emit = lambda sess, kind, data, transient=False: events.append((kind, data))
+        pending = self.mon.pending_interactions("fake-session")[0]
+        self.assertEqual(pending["kind"], "plan")
+        code, _ = self.mon.respond_interaction(pending["id"], {"behavior": "allow"})
+        self.assertEqual(code, 200)
+        self.assertTrue(self.wait_for(lambda: host.approval == "ask"))
+        self.assertIsNone(host.owned_cli_mode)
+        self.assertEqual(self.mon.approvals.get("fake-session"), "ask")
+        self.assertEqual([d for k, d in events if k == "hosted_approval"],
+                         [{"hosted": host.hid, "approval": "ask", "previous": "plan",
+                           "permission_mode": "default"}])
+        self.assertTrue(self.wait_for(lambda: self.mon.jobs[job]["status"] == "done"))
+
+    def test_status_mapping_ignores_unknown_and_stale_messages(self):
+        host, job = self.start_host("first", approval="plan")
+        self.assertTrue(self.wait_for(lambda: host.cli_permission_mode == "plan"))
+        host._control = lambda subtype, **params: None
+        host._on_permission_status({"permissionMode": "bypassPermissions"})
+        self.assertEqual(host.approval, "full")
+        host._on_permission_status({"permissionMode": "acceptEdits"})
+        self.assertEqual(host.approval, "acceptEdits")
+        host._on_permission_status({"permissionMode": "dontAsk"})
+        host._on_permission_status({"permissionMode": None})
+        self.assertEqual(host.approval, "acceptEdits")
+        host._on_permission_status({"permissionMode": "default"})        # 命令行确实换了模式
+        self.assertEqual(host.approval, "ask")
+        host.approval = "full"
+        host._on_permission_status({"permissionMode": "default"})        # 询问与全部允许都对应 default
+        self.assertEqual(host.approval, "full", "default 不在询问与全部允许之间翻转")
+        host.set_approval("plan")
+        host._on_permission_status({"permissionMode": "acceptEdits"})     # 迟到的旧状态
+        self.assertEqual(host.approval, "plan")
+        self.assertEqual(host.owned_cli_mode, "plan")
+
+    def test_switching_back_restores_the_mode_the_user_launched_with(self):
+        self.mon.claude_args = ["--permission-mode", "acceptEdits"]
+        host, job = self.start_host("first", approval="full")
+        self.assertIsNone(host.owned_cli_mode)
+        calls = []
+        host._control = lambda subtype, **params: calls.append((subtype, params))
+        host.set_approval("plan")
+        host.set_approval("full")
+        self.assertEqual(calls, [("set_permission_mode", {"mode": "plan"}),
+                                 ("set_permission_mode", {"mode": "acceptEdits"})])
 
     def test_stop_mid_turn_does_not_leave_job_running(self):
         host, job = self.start_host("slow")
