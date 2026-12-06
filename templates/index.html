@@ -756,6 +756,7 @@ function dur(a, b){
 }
 function fmtTok(n){
   if(!n) return "0";
+  if(n >= 1e9) return (n/1e9).toFixed(2) + "B";
   if(n >= 1e6) return (n/1e6).toFixed(1) + "M";
   if(n >= 1e3) return (n/1e3).toFixed(1) + "k";
   return String(n);
@@ -1700,14 +1701,15 @@ function pushToast(kind, sid, title, body, key){
   dismissToasts();
 }
 // 整段重写 #toasts：条数很少，不做增量 DOM；点击由容器上的事件委托处理。
-// enterKey 是刚入场的条目：节点每次重建，靠 data-enter 保证只有它播放入场过渡
+// enterKey 是刚入场的条目：节点每次重建，靠 data-enter 保证只有它播放入场过渡，也只有它带
+// role="status"——容器是常驻的礼貌播报区，重写回来的旧条标 aria-hidden，读屏不会重复播报
 function renderToasts(enterKey){
   const box = document.getElementById("toasts");
   if(!box) return;
   updateToastOffset();   // 每次显示前按当前布局重算：发送区高度与状态胶囊都可能刚变过
   for(;;){
     box.innerHTML = toasts.map(t =>
-      `<div class="toast ${t.kind}" data-sid="${esc(t.sid)}"${enterKey && t.key === enterKey ? " data-enter" : ""} role="status">` +
+      `<div class="toast ${t.kind}" data-sid="${esc(t.sid)}"${enterKey && t.key === enterKey ? ' data-enter role="status"' : ' aria-hidden="true"'}>` +
       `<span class="toast-icon" aria-hidden="true">${TOAST_ICON[t.kind] || "🔔"}</span>` +
       `<span class="toast-body"><b>${esc(t.title)}</b><span>${esc(t.body)}</span></span></div>`).join("");
     box.hidden = !toasts.length;
@@ -1716,6 +1718,27 @@ function renderToasts(enterKey){
     if(toasts.length <= 1 || !(box.scrollHeight > box.clientHeight + 1)) break;
     toasts.shift();
   }
+  watchToastTargets();
+}
+// 提示条显示期间，发送区的高度和状态胶囊的显隐都可能变：用 ResizeObserver 盯着这两个节点，
+// 尺寸一变就重算位置。会话视图整体重画会换节点，所以每次渲染都核对一遍目标
+let toastResizeObserver = null, toastResizeTargets = [];
+function watchToastTargets(){
+  if(!toasts.length){
+    if(toastResizeObserver) toastResizeObserver.disconnect();   // 没有提示条了，不必再盯
+    toastResizeTargets = [];
+    return;
+  }
+  if(typeof ResizeObserver !== "function" || !document.querySelector) return;
+  const targets = ["main.convview .composer", "main.convview .composer-status"]
+    .map(sel => document.querySelector(sel)).filter(el => el && el.getBoundingClientRect);
+  if(!targets.length) return;
+  if(targets.length === toastResizeTargets.length
+     && targets.every((el, i) => el === toastResizeTargets[i])) return;
+  if(!toastResizeObserver) toastResizeObserver = new ResizeObserver(() => updateToastOffset());
+  toastResizeObserver.disconnect();
+  targets.forEach(el => toastResizeObserver.observe(el));
+  toastResizeTargets = targets;
 }
 // 移除已到期的条目并重渲染，再把定时器排到最早一条的 until；没有剩余条目就不排
 function dismissToasts(now = Date.now()){

@@ -3606,3 +3606,69 @@ test('输出口径：概览摘要与项目输出合计都是主对话加子代�
   // listmeta 沿用现有格式“<项目路径> · <N> 会话 · 输出合计 X tok”，只核对合计
   assert.match(list.node('listmeta').textContent, /输出合计 35 tok/);
 });
+
+test('提示条：显示期间用 ResizeObserver 盯着发送区与状态胶囊', () => {
+  const b = boot();
+  b.context.localStorage = {getItem:k => k === 'notify' ? '1' : null, setItem(){}};
+  const instances = [];
+  b.context.ResizeObserver = class {
+    constructor(callback){ this.callback = callback; this.targets = []; instances.push(this); }
+    observe(el){ this.targets.push(el); }
+    disconnect(){ this.targets.length = 0; }
+  };
+  const style = {setProperty(k, v){this[k] = v;}};
+  b.context.document.documentElement = {style};
+  b.context.window.innerHeight = 800;
+  let composerTop = 686;
+  const composer = {getBoundingClientRect: () => ({top: composerTop, height: 88})};
+  const pill = {getBoundingClientRect: () => ({top: 640, height: 26})};
+  b.context.document.querySelector = sel => sel.endsWith('.composer-status') ? pill : composer;
+  b.run('sessions=[{id:"a",title:"甲",project:"/p"},{id:"b",title:"乙",project:"/p"}]; ' +
+    'view={project:null,session:null,new:false}');
+  b.context.document.hidden = false;
+  const ev = sid => JSON.stringify({type:'turn_finished', session:sid, data:{id:'t'+sid, last:'完成', duration:120}});
+  b.run(`maybeNotify(${ev('a')})`);
+  assert.equal(instances.length, 1, '有提示条时才建观察器');
+  assert.deepEqual(instances[0].targets, [composer, pill], '发送区与状态胶囊都被盯上');
+  assert.equal(style['--toast-bottom'], '168px');   // 800 - min(686, 640) + 8
+  // 发送区长高（状态胶囊显隐同理）：回调一来就重算
+  composerTop = 620;
+  instances[0].callback();
+  assert.equal(style['--toast-bottom'], '188px');
+  // 会话视图整体重画换了节点：改盯新节点
+  const rebuilt = {getBoundingClientRect: () => ({top: 686, height: 88})};
+  b.context.document.querySelector = sel => sel.endsWith('.composer-status') ? pill : rebuilt;
+  b.run(`maybeNotify(${ev('b')})`);
+  assert.equal(instances.length, 1, '复用同一个观察器');
+  assert.deepEqual(instances[0].targets, [rebuilt, pill]);
+  // 提示条清空后不再盯
+  b.run('toasts.length = 0; renderToasts()');
+  assert.deepEqual(instances[0].targets, []);
+  assert.equal(b.run('toastResizeTargets.length'), 0);
+});
+
+test('提示条：只有新入场的提示条对读屏可播报', () => {
+  const b = boot();
+  b.context.localStorage = {getItem:k => k === 'notify' ? '1' : null, setItem(){}};
+  b.run('sessions=[{id:"a",title:"甲",project:"/p"},{id:"b",title:"乙",project:"/p"}]; toasts.length=0; notifyCooldown.clear(); ' +
+    'view={project:null,session:null,new:false}');
+  b.context.document.hidden = false;
+  const ev = sid => JSON.stringify({type:'turn_finished', session:sid, data:{id:'t'+sid, last:'完成', duration:120}});
+  b.run(`maybeNotify(${ev('a')})`);
+  assert.match(b.node('toasts').innerHTML, /class="toast reply" data-sid="a"[^>]*role="status"/);
+  b.run(`maybeNotify(${ev('b')})`);
+  const markup = b.node('toasts').innerHTML;
+  // 容器是常驻的礼貌播报区；重写回来的旧条对辅助技术隐藏，只有新入场的那条会被播报
+  assert.match(markup, /class="toast reply" data-sid="a" aria-hidden="true"/);
+  assert.match(markup, /class="toast reply" data-sid="b"[^>]*role="status"/);
+  assert.equal((markup.match(/role="status"/g) || []).length, 1);
+  assert.match(html, /<div id="toasts"[^>]*aria-live="polite"/);
+});
+
+test('fmtTok：十亿以上用 B', () => {
+  const b = boot();
+  assert.equal(b.run('fmtTok(1e9)'), '1.00B');
+  assert.equal(b.run('fmtTok(12345678901)'), '12.35B');
+  assert.equal(b.run('fmtTok(999e6)'), '999.0M');
+  assert.equal(b.run('fmtTok(0)'), '0');
+});
