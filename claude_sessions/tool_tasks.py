@@ -105,7 +105,7 @@ class ToolTaskTracker:
                 "background": bool(background),
                 "started_mono": time.monotonic(), "gave_up": False,
                 "offset": 0, "text": "", "esc": "", "bytes": 0, "lines": 0,
-                "encoding": "utf-8", "decoder": _new_decoder("utf-8"),
+                "encoding": "utf-8", "decoder": _new_decoder("utf-8"), "errors": "strict",
                 "sent": "", "last_emit": None,
             }
             self._ensure_thread_locked()
@@ -253,6 +253,12 @@ class ToolTaskTracker:
         if size - start > TICK_BYTES:
             start = size - TICK_BYTES       # 落后太多（一次读不完）：跳到末尾只读最后一段
             skipped = True
+        if skipped:
+            # 解码器里没解完的半个字符、扣着的半截转义序列都属于被跳过的那一段：带着它们解
+            # 新读到的字节会出错（UTF-8 的续字节被当成 GBK，满屏乱码）。换一个同编码、
+            # 同出错模式的新解码器，已判定的编码与 replace 模式都保留
+            rec["decoder"] = _new_decoder(rec["encoding"], errors=rec["errors"])
+            rec["esc"] = ""
         try:
             with open(path, "rb") as stream:
                 stream.seek(start)
@@ -282,7 +288,7 @@ class ToolTaskTracker:
     @staticmethod
     def _reset_reader(rec):
         rec.update(offset=0, text="", esc="", bytes=0, lines=0,
-                   decoder=_new_decoder(rec["encoding"]))
+                   decoder=_new_decoder(rec["encoding"]), errors="strict")
 
     def _decode_locked(self, rec, data):
         """把新读到的字节交给任务的解码器，返回解出的文本；要求调用方换编码重读时返回 None。
@@ -306,6 +312,7 @@ class ToolTaskTracker:
             return None
         # 出错后解码器还留着上一片末尾没解完的字节：一并交给新的解码器
         pending, _ = decoder.getstate()
+        rec["errors"] = "replace"
         rec["decoder"] = decoder = _new_decoder(rec["encoding"], errors="replace")
         return decoder.decode(pending + data)
 

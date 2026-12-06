@@ -121,11 +121,49 @@ class ToolTaskTrackerTests(unittest.TestCase):
         self.assertEqual(len(last["text"]), tool_tasks.TAIL_CHARS)
         self.assertTrue(last["text"].endswith("y" * 5000 + "\n"))
         self.assertEqual(last["bytes"], 10002)
-        self.output("t-1.output", b"z" * (tool_tasks.TICK_BYTES + 10))
+        self.output("t-1.output", b"z" * tool_tasks.TICK_BYTES + b"cut\n" + b"tail\n")
         self.tracker.poll()          # 一次读不完：跳到末尾，只保留最后一段
         last = self.outputs()[-1]
-        self.assertTrue(last["text"].endswith("z" * 10))
+        self.assertTrue(last["text"].endswith("tail\n"))     # 跳到的位置在半行上：丢到行首
+        self.assertEqual(last["bytes"], 10002 + 5)
         self.assertEqual(len(last["text"]), tool_tasks.TAIL_CHARS)
+
+    def test_skip_read_drops_stale_decoder_state(self):
+        # 第一轮只读到半个多字节字符；随后落后超过 TICK_BYTES 触发跳读。旧解码器里留着的
+        # 半个字符属于被跳过的那一段：带着它解，出错后会把后面的 UTF-8 全按 GBK 解成乱码
+        self.start()
+        self.output("t-1.output", b"head\n\xe4")
+        self.tracker.poll()
+        self.output("t-1.output", b"x\n" * 600000 + "结论：完成\n".encode())
+        self.tracker.poll()
+        self.tracker.finish("t-1")
+        self.assertTrue(self.outputs()[-1]["text"].endswith("结论：完成\n"))
+        self.assertNotIn("�", self.outputs()[-1]["text"])
+
+    def test_skip_read_keeps_the_detected_encoding_and_error_mode(self):
+        # 已判为 gb18030、出错模式已是 replace 的任务：跳读换的新解码器保持两者
+        self.start()
+        self.output("t-1.output", "中文输出\n".encode("gb18030") + b"\xffok\n")
+        self.tracker.poll()
+        rec = self.tracker.tasks["t-1"]
+        self.assertEqual((rec["encoding"], rec["errors"]), ("gb18030", "replace"))
+        self.output("t-1.output",
+                    b"x\n" * 600000 + "结论：完成\n".encode("gb18030") + b"\xff\n")
+        self.tracker.poll()
+        self.assertEqual((rec["encoding"], rec["errors"]), ("gb18030", "replace"))
+        self.assertEqual(rec["decoder"].errors, "replace")
+        self.assertTrue(self.outputs()[-1]["text"].endswith("结论：完成\n�\n"))
+
+    def test_skip_read_drops_a_partial_escape_sequence(self):
+        # 第一轮末尾是半截转义序列（扣在 esc 里等后续字节）；跳读后它属于被跳过的那一段，
+        # 不能拿去拼新读到的文本——否则新文本的第一个字符会被当成转义序列的结尾吃掉
+        with unittest.mock.patch.object(tool_tasks, "TICK_BYTES", 64):
+            self.start()
+            self.output("t-1.output", b"head\n\x1b[")
+            self.tracker.poll()
+            self.output("t-1.output", b"x\n" * 40 + b"tail\n")
+            self.tracker.poll()
+        self.assertTrue(self.outputs()[-1]["text"].endswith("x\n" * 29 + "tail\n"))
 
     def test_late_poll_does_not_revive_a_finished_task(self):
         self.start()
