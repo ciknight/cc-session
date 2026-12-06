@@ -151,6 +151,16 @@ def make_handler(mon, refresh_interval):
                 data["keep_awake_supported"] = system.keep_awake_supported()
                 data["orphans"] = mon.orphans.list()
                 return self._json(data)
+            if u.path == "/usage":
+                # 按天、模型、项目汇总用量；days 是 1–365 的整数，不是就当没给（全部）
+                raw = parse_qs(u.query).get("days", [None])[0]
+                try:
+                    days = int(raw) if raw is not None else None
+                except ValueError:
+                    days = None
+                if days is not None and not 1 <= days <= 365:
+                    days = None
+                return self._json(mon.usage_report(days))
             if u.path == "/interactions":
                 sid = parse_qs(u.query).get("session", [None])[0]
                 return self._json({"interactions": mon.pending_interactions(sid)})
@@ -168,7 +178,7 @@ def make_handler(mon, refresh_interval):
                 return self._fs_endpoint(u)
             if u.path == "/view":
                 return self._preview()
-            if u.path in ("/", "/pending", "/hosted") or u.path.startswith("/p/"):
+            if u.path in ("/", "/pending", "/hosted", "/usage") or u.path.startswith("/p/"):
                 # /p/<项目>[/s/<会话>|/new] 都由前端路由裁决，服务端统一回模板
                 return self._index()
             if u.path == "/sessions":

@@ -13,6 +13,7 @@ import secrets
 import shlex
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -106,6 +107,10 @@ class Monitor:
         self.usage_recount_thread_lock = threading.Lock()
         self.usage_recounted = 0
         self.agent_usage_scanned = 0      # 本次运行已首读并入的子代理转录份数
+        # 转录被清理后留下来的用量汇总（usage-history.json）：首次用到时加载，并入新条目后替换
+        self._usage_history = None
+        # 并入历史失败的已清理条目：随扫描缓存一起落盘，下次启动再并（否则首轮落盘就把它们丢掉）
+        self._unarchived_usage = {}
         self.shutdown_event = threading.Event()
         # 定时睡眠：内存态 threading.Timer，服务重启不恢复
         self.sleep_timer_lock = threading.Lock()
@@ -1267,6 +1272,22 @@ class Monitor:
                 print(f"[scan-cache] {self.scan_cache.error}", flush=True)
             else:
                 print(f"[scan-cache] 已加载 {len(self.scan_cache_entries)} 个会话状态", flush=True)
+            # 转录文件已经不在（Claude 默认 30 天后清理）的条目：把用量桶并进历史文件后
+            # 从缓存里摘掉，汇总数字留在 /usage 里。并入失败时条目留着，下次启动再并
+            dead = {}
+            for key, entry in self.scan_cache_entries.items():
+                try:
+                    Path(key).stat()
+                except FileNotFoundError:
+                    dead[key] = entry
+                except (OSError, ValueError):
+                    pass          # 暂时读不了（路径过长/无权限）：不当成已清理
+            if dead and self._archive_dead_usage(dead):
+                for key in dead:
+                    self.scan_cache_entries.pop(key, None)
+                self.cache_dirty = True
+            else:
+                self._unarchived_usage.update(dead)
         return self.scan_cache_entries
 
     @staticmethod
@@ -1575,6 +1596,8 @@ class Monitor:
                     "buf": base64.b64encode(sess.buf).decode("ascii"),
                     "session": sess.cache_state(),
                 }
+            # 转录已清理、但用量还没并进历史的条目照原样留着，下次启动再并
+            entries.update(self._unarchived_usage)
             self.cache_dirty = False
             self.last_cache_save = util.now_ts()
         try:
@@ -1890,6 +1913,182 @@ class Monitor:
             self.agent_usage_scanned += 1
             self.cache_dirty = True
         return True
+
+    # ---------- 用量汇总与清理后的历史 ----------
+    def _usage_history_path(self):
+        return config.CLAUDE_DIR / "claude-sessions" / "usage-history.json"
+
+    def _load_usage_history(self):
+        """已并入历史的转录路径与汇总行：{"merged": set, "rows": dict}。
+
+        rows 的键是 (日期, 模型, 项目)，值是 [input, output, cache_read, cache_creation,
+        messages]。文件不存在或损坏时返回空的；加载成功后留在内存里。
+        """
+        if self._usage_history is not None:
+            return self._usage_history
+        merged, rows = set(), {}
+        try:
+            data = json.loads(self._usage_history_path().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = None
+        if isinstance(data, dict) and data.get("version") == 1:
+            paths = data.get("merged")
+            if isinstance(paths, list):
+                merged = {p for p in paths if isinstance(p, str) and p}
+            items = data.get("rows")
+            if isinstance(items, list):
+                for item in items:
+                    if not isinstance(item, list) or len(item) != 8 \
+                            or not all(isinstance(v, str) for v in item[:3]) \
+                            or not all(usage._is_count(v) and v >= 0 for v in item[3:]):
+                        continue
+                    row = rows.setdefault(tuple(item[:3]), [0, 0, 0, 0, 0])
+                    for i in range(5):
+                        row[i] += item[3 + i]
+        history = {"merged": merged, "rows": rows}
+        if data is not None:
+            self._usage_history = history
+        return history
+
+    def _archive_dead_usage(self, dead):
+        """把转录已被清理的缓存条目的用量桶并进历史文件；返回是否已经记下。
+
+        dead 是 {转录路径: 缓存条目}。子代理会话自己的条目只记路径、不并桶（它的用量
+        已经在父会话的子代理转录里）；其余条目并进主转录的桶、名下子代理转录的桶与
+        未封口的那条消息。历史文件记着已并入的路径，同一条只并一次；原子写入，失败
+        只记一行日志、不抛出（条目留在缓存里，下次启动再并）。
+        """
+        history = self._load_usage_history()
+        merged, rows = set(history["merged"]), {k: list(v) for k, v in history["rows"].items()}
+        fresh = []
+        for key, entry in dead.items():
+            if key not in merged and isinstance(entry, dict):
+                merged.add(key)
+                fresh.append((key, entry))
+        if not fresh:
+            return True
+        for key, entry in fresh:
+            if Path(key).parent.name == "subagents":
+                continue
+            state = entry.get("session")
+            if not isinstance(state, dict):
+                continue
+            cwd = state.get("cwd")
+            project = util.project_root(cwd) if isinstance(cwd, str) and cwd else None
+            project = str(project or Path(key).parent.name)
+            pairs = list(usage.buckets_from_list(state.get("usage_buckets")).items())
+            for au in usage.AgentUsage.from_list(state.get("agent_usage")).values():
+                pairs.extend(au.buckets.items())
+                pending = au.pending_row()
+                if pending is not None:
+                    pairs.append(pending)
+            for bucket_key, vals in pairs:
+                day, _, model = bucket_key.partition("|")
+                row = rows.setdefault((day or "?", model, project), [0, 0, 0, 0, 0])
+                for i in range(5):
+                    row[i] += vals[i]
+        payload = {"version": 1, "merged": sorted(merged),
+                   "rows": [[*key, *vals] for key, vals in sorted(rows.items())]}
+        path = self._usage_history_path()
+        temp = None
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            fd, temp = tempfile.mkstemp(prefix="usage-history-", suffix=".tmp", dir=path.parent)
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump(payload, stream, ensure_ascii=False, separators=(",", ":"))
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temp, path)
+        except OSError as e:
+            print(f"[usage] 用量历史保存失败: {e}", flush=True)
+            return False
+        finally:
+            if temp and os.path.exists(temp):
+                try:
+                    os.unlink(temp)
+                except OSError:
+                    pass
+        self._usage_history = {"merged": merged, "rows": rows}
+        return True
+
+    def usage_report(self, days=None):
+        """按天、模型、项目汇总用量，结构见接口文档；days 是 1–365 的整数或 None（全部）。
+
+        主会话各取自己的桶加名下子代理转录的桶与未封口的那条消息（子代理会话自己的
+        用量已在父会话里，不重复取），再加上被清理的转录留在历史文件里的行。
+        持有 mon.lock 时只取项目映射与会话清单，逐个会话在它自己的 usage_lock 内取数。
+        """
+        if days is not None:
+            days = max(1, min(365, int(days)))
+            now = util.now_ts()
+            today = usage.local_day(now)
+            since = usage.local_day(now - (days - 1) * 86400)
+        else:
+            today, since = usage.local_day(util.now_ts()), None
+        tables = {"day": {}, "model": {}, "project": {}}
+
+        def add(name_kind, name, vals):
+            row = tables[name_kind].setdefault(
+                name, {"input": 0, "output": 0, "cache_read": 0, "cache_creation": 0, "messages": 0})
+            for i, channel in enumerate(usage.CHANNELS):
+                row[channel] += vals[i]
+            row["messages"] += vals[4]
+
+        def in_range(day):
+            # 有范围时只算最近 N 天（含今天）；日期未知的行不计
+            return since is None or (day != "?" and day >= since)
+
+        pending = 0
+        first_day = None        # 全部数据里最早的一天（不受 days 范围影响）
+        with self.lock:
+            pmap = self.project_map()
+            targets = []
+            for sess in self.sessions.values():
+                if sess.is_subagent:
+                    continue
+                project = self.project_of(sess, pmap) or util.project_root(sess.cwd) \
+                    or sess.path.parent.name
+                targets.append((sess, str(project)))
+        for sess, project in targets:
+            with sess.usage_lock:
+                rows = list(sess.usage_buckets.items())
+                migrating = sess.usage_v != config.USAGE_VERSION or bool(sess.agent_pending)
+                for au in sess.agent_usage.values():
+                    rows.extend(au.buckets.items())
+                    open_row = au.pending_row()      # 未封口的那条消息：不在桶里，单独取
+                    if open_row is not None:
+                        rows.append(open_row)
+                    migrating = migrating or not au.has_buckets
+            if migrating:
+                pending += 1
+            for key, vals in rows:
+                day, _, model = key.partition("|")
+                day = day or "?"
+                if day != "?" and (first_day is None or day < first_day):
+                    first_day = day
+                if in_range(day):
+                    add("day", day, vals)
+                    add("model", model, vals)
+                    add("project", project, vals)
+        for (day, model, project), vals in self._load_usage_history()["rows"].items():
+            if day != "?" and (first_day is None or day < first_day):
+                first_day = day
+            if in_range(day):
+                add("day", day, vals)
+                add("model", model, vals)
+                add("project", project, vals)
+
+        def by_input(item):     # 按输入量降序，同量按名称，保证稳定
+            return (-item[1]["input"], item[0])
+
+        return {
+            "today": today, "first_day": first_day, "pending": pending,
+            "days": [{"day": name, **row} for name, row in sorted(tables["day"].items())],
+            "models": [{"model": name, **row}
+                       for name, row in sorted(tables["model"].items(), key=by_input)],
+            "projects": [{"project": name, **row}
+                         for name, row in sorted(tables["project"].items(), key=by_input)],
+        }
 
     def _merge_task_dirs(self):
         """~/.claude/tasks/<sid>/*.json 若存在，以它为准校正任务列表。

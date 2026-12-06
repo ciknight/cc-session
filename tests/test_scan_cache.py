@@ -887,6 +887,113 @@ class ScanCacheTests(unittest.TestCase):
             second.join(2)
             self.assertFalse(second.is_alive())
 
+    # ---- 用量汇总与历史 ----
+    def usage_line(self, mid, model, vals, epoch):
+        row = self.assistant_line(mid, mid, vals[0], vals[1], epoch)
+        row["message"]["model"] = model
+        row["message"]["usage"].update(cache_read_input_tokens=vals[2],
+                                       cache_creation_input_tokens=vals[3])
+        return row
+
+    @staticmethod
+    def usage_row(key, vals):
+        return {key: vals[0], "input": vals[1], "output": vals[2], "cache_read": vals[3],
+                "cache_creation": vals[4], "messages": vals[5]}
+
+    def test_usage_report_sums_days_models_and_projects(self):
+        a, b = str(self.root / "a"), str(self.root / "b")
+        # 项目 a：主对话跨两天、两个模型，另有一份子代理转录（模型 haiku）
+        self.write([dict(self.user_line("hello"), cwd=a),
+                    self.usage_line("m1", "gpt", (10, 1, 100, 0), 1_700_000_001),
+                    self.usage_line("m2", "glm", (20, 2, 0, 5), 1_700_090_001)])
+        agent = self.agent_line("s1", "s1", 50, 5, 1_700_000_002)
+        agent["message"]["model"] = "haiku"
+        open_msg = self.agent_line("s2", "s2", 1, 1, 1_700_000_002)
+        open_msg["message"]["model"] = "haiku"
+        self.write_agent("agent-a.jsonl", [agent, open_msg])
+        # 项目 b：另一个会话，在第二天
+        other = self.proj.parent / "p2" / "sid-2.jsonl"
+        other.parent.mkdir(parents=True)
+        other.write_text(self.encoded(dict(self.user_line("hi"), cwd=b)) + self.encoded(
+            self.usage_line("q1", "kimi", (100, 5, 300, 20), 1_700_090_001)), encoding="utf-8")
+        with patch.object(usage.time, "localtime", time.gmtime), \
+                patch.object(util, "now_ts", lambda: 1_700_090_500.0):
+            mon = monitor.Monitor(600)
+            mon.usage_recount_inline = True
+            mon.scan_once()
+            report, week, everything = mon.usage_report(), mon.usage_report(days=1), mon.usage_report(days=None)
+        self.assertEqual((report["today"], report["first_day"], report["pending"]), ("2023-11-15", "2023-11-14", 0))
+        self.assertEqual(report["days"], [self.usage_row("day", ["2023-11-14", 61, 7, 100, 0, 3]),
+                                          self.usage_row("day", ["2023-11-15", 120, 7, 300, 25, 2])])
+        self.assertEqual(report["models"], [
+            self.usage_row("model", ["kimi", 100, 5, 300, 20, 1]),
+            self.usage_row("model", ["haiku", 51, 6, 0, 0, 2]),
+            self.usage_row("model", ["glm", 20, 2, 0, 5, 1]),
+            self.usage_row("model", ["gpt", 10, 1, 100, 0, 1])])
+        self.assertEqual(report["projects"], [self.usage_row("project", [b, 100, 5, 300, 20, 1]),
+                                              self.usage_row("project", [a, 81, 9, 100, 5, 4])])
+        self.assertEqual([r["day"] for r in week["days"]], ["2023-11-15"], "最近 1 天只含今天")
+        self.assertEqual([m["model"] for m in week["models"]], ["kimi", "glm"], "范围管到全部三张表")
+        self.assertEqual(len(everything["days"]), 2, "不给 days 就是全部")
+
+    def test_usage_report_marks_sessions_still_migrating(self):
+        self.legacy_setup()
+        mon = monitor.Monitor(600)
+        with patch.object(monitor.Monitor, "_start_usage_recount_thread", lambda self: None):
+            mon.scan_once()
+            self.assertEqual(mon.usage_report()["pending"], 1)
+            job = mon.usage_recount_queue.get_nowait()
+            mon._apply_usage_recount(job, usage.recount(self.transcript, job[2]))
+            self.assertEqual(mon.usage_report()["pending"], 0)
+
+    def test_cleaned_transcript_usage_is_archived_once(self):
+        self.write([self.user_line("hello"), self.legacy_line("m1", "a", 1_700_000_001)])
+        self.write_agent("agent-a.jsonl", [self.agent_line("a1", "a1", 10, 1),
+                                           self.agent_line("a2", "a2", 20, 2, 1_700_000_002)])
+        with patch.object(usage.time, "localtime", time.gmtime):
+            mon = monitor.Monitor(600)
+            mon.usage_recount_inline = True
+            mon.scan_once()
+            mon.save_scan_cache()
+            before = mon.usage_report()
+            # Claude 清理了转录（连同子代理目录）：缓存条目还在
+            shutil.rmtree(self.proj)
+            for _ in range(2):                      # 之后每次启动都只并一次
+                again = monitor.Monitor(600)
+                again.scan_once()
+                report = again.usage_report()
+                self.assertEqual((report["days"], report["models"], report["projects"]),
+                                 (before["days"], before["models"], before["projects"]))
+            self.assertEqual(report["pending"], 0)
+        history = json.loads((self.cache_path.parent / "usage-history.json").read_text(encoding="utf-8"))
+        self.assertEqual(history["merged"], [str(self.transcript)])
+        self.assertEqual(len(history["rows"]), 1)
+
+    def test_cleaned_transcript_waits_for_history_when_write_fails(self):
+        self.write([self.user_line("hello"), self.legacy_line("m1", "a", 1_700_000_001)])
+        with patch.object(usage.time, "localtime", time.gmtime):
+            monitor.Monitor(600).scan_once()
+        shutil.rmtree(self.proj)
+        blocked = self.root / "blocked"            # 历史文件的目录被一个同名文件占住：写不进去
+        blocked.write_text("not a directory", encoding="utf-8")
+        log = io.StringIO()
+        mon = monitor.Monitor(600)
+        with patch.object(monitor.Monitor, "_usage_history_path",
+                          lambda self: blocked / "usage-history.json"), patch("sys.stdout", log):
+            mon.scan_once()
+            mon.save_scan_cache()
+        self.assertIn("[usage] 用量历史保存失败", log.getvalue())
+        self.assertFalse((self.cache_path.parent / "usage-history.json").exists())
+        saved = json.loads(self.cache_path.read_text(encoding="utf-8"))["files"]
+        self.assertIn(str(self.transcript), saved, "没并进历史的条目留在缓存里，下次启动再并")
+
+        again = monitor.Monitor(600)               # 下次启动写得进了：并入后摘掉
+        again.scan_once()
+        history = json.loads((self.cache_path.parent / "usage-history.json").read_text(encoding="utf-8"))
+        self.assertEqual(history["merged"], [str(self.transcript)])
+        self.assertEqual(history["rows"], [["2023-11-14", "?", "p1", 10, 2, 30, 0, 1]])
+        self.assertEqual(list(json.loads(self.cache_path.read_text(encoding="utf-8"))["files"]), [])
+
 
 class ScanLockTests(unittest.TestCase):
     def setUp(self):
