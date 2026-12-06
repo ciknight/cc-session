@@ -193,12 +193,17 @@ def make_handler(mon, refresh_interval):
                     mon.scan_subagents_once()
                 with mon.lock:
                     pmap = mon.project_map()
+                    sessions = mon.unique_sessions(include_subagents)
                     items = sorted(((s.detail if full else s.summary)(mon.stale_after, mon.project_of(s, pmap))
-                                    for s in mon.unique_sessions(include_subagents)),
+                                    for s in sessions),
                                    key=lambda x: x["last_input_at"] or x["last_event_at"],
                                    reverse=True)
                     counts = Counter(i.session_id for i in mon.interactions.values()
                                      if i.state == "pending")
+                    # 没跑完的托管回合：只在这里查一次登记表（失效的记录顺手销掉），
+                    # 没有记录的会话下面补 None
+                    interrupted = {s.id: info for s in sessions
+                                   if (info := mon.interrupted_info(s))}
                 for it in items:
                     mon.with_metadata(it)
                     h = mon.hosted_by_sid.get(it["id"])
@@ -209,6 +214,7 @@ def make_handler(mon, refresh_interval):
                     it["selected_model"] = mon.preferences.get(it["id"])
                     it["active_model"] = active_model(mon, it["id"], it.get("model"))
                     it["pending_interactions"] = counts.get(it["id"], 0)
+                    it["interrupted"] = interrupted.get(it["id"])
                 return self._json(items)
             parts = u.path.strip("/").split("/")
             if len(parts) == 3 and parts[0] == "sessions" and parts[2] == "jobs":
@@ -346,6 +352,7 @@ def make_handler(mon, refresh_interval):
                 d["approval"] = mon.approvals.get(sid)
                 d["effort"] = mon.efforts.get(sid)
                 d["interactions"] = mon.pending_interactions(sid)
+                d["interrupted"] = mon.interrupted_info(s)
                 d["subagent_session_ids"] = mon.subagent_ids(s)
                 h = mon.hosted_by_sid.get(sid)
                 d["commands"] = (list(h.commands) if h and h.alive()
@@ -401,6 +408,18 @@ def make_handler(mon, refresh_interval):
                 return json.loads(self.rfile.read(min(n, max_bytes)) or b"{}")
             except (ValueError, json.JSONDecodeError):
                 return None
+
+        def _drain_body(self, max_bytes=1_000_000):
+            """读掉并丢弃请求体：不解析，只避免回应后关闭连接时 socket 里残留没读的数据。"""
+            try:
+                n = int(self.headers.get("Content-Length", 0))
+            except ValueError:
+                n = 0
+            if n > 0:
+                try:
+                    self.rfile.read(min(n, max_bytes))
+                except OSError:
+                    pass
 
         def _safe_write_origin(self):
             site = self.headers.get("Sec-Fetch-Site", "").lower()
@@ -489,6 +508,19 @@ def make_handler(mon, refresh_interval):
             print(f"[http] {self.command} {self.path} 收到", flush=True)   # 请求到达即记录，响应见 log_request
             if u.path.startswith("/hook/"):
                 return self._handle_hook(u.path[len("/hook/"):])
+            if not self._safe_write_origin():
+                return
+            parts = u.path.strip("/").split("/")
+            if (len(parts) == 3 and parts[0] == "sessions"
+                    and parts[2] in ("resume", "dismiss-interrupted")):
+                # 续跑与忽略没有参数、不要求 JSON 请求体：同源校验通过即可，
+                # 带了请求体就读掉丢弃（续跑会拉起进程，所以仍先过同源校验）
+                self._drain_body()
+                if parts[2] == "resume":
+                    code, resp = mon.resume_interrupted(parts[1])
+                else:
+                    code, resp = mon.dismiss_interrupted(parts[1])
+                return self._json(resp, code)
             if not self._safe_json_write():
                 return
             if u.path == "/prompt-templates":
@@ -877,11 +909,14 @@ def make_handler(mon, refresh_interval):
                     s = mon.by_sid(only)
                     detail = (s.detail(mon.stale_after, mon.project_of(s, mon.project_map()))
                               if s else None)
+                    # 没跑完的托管回合：断线重连后横幅靠这份快照对账
+                    interrupted = mon.interrupted_info(s) if s else None
                 mon.with_metadata(detail)
                 h = mon.hosted_by_sid.get(only)
                 if detail:
                     detail["active_model"] = active_model(mon, only, detail.get("model"))
                     merge_hosted_retry(mon, only, detail)
+                    detail["interrupted"] = interrupted
                 data = {
                     "session": detail,
                     "interactions": mon.pending_interactions(only),
@@ -895,9 +930,12 @@ def make_handler(mon, refresh_interval):
             else:
                 with mon.lock:
                     pmap = mon.project_map()
+                    unique = mon.unique_sessions()
+                    interrupted = {s.id: info for s in unique
+                                   if (info := mon.interrupted_info(s))}
                     sessions = sorted(
                         (s.summary(mon.stale_after, mon.project_of(s, pmap))
-                         for s in mon.unique_sessions()),
+                         for s in unique),
                         key=lambda x: x["last_input_at"] or x["last_event_at"],
                         reverse=True)
                     counts = Counter(i.session_id for i in mon.interactions.values()
@@ -905,6 +943,7 @@ def make_handler(mon, refresh_interval):
                 for item in sessions:
                     mon.with_metadata(item)
                     item["pending_interactions"] = counts.get(item["id"], 0)
+                    item["interrupted"] = interrupted.get(item["id"])
                     h = mon.hosted_by_sid.get(item["id"])
                     item["hosted"] = bool(h and h.alive())
                     item["hosted_id"] = h.hid if h else None

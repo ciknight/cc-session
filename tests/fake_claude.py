@@ -25,6 +25,8 @@ cancelled = set()
 fast_opt_in = False        # apply_flag_settings 注入的 fastMode opt-in
 fast_on = False            # /fast 的会话级开关
 turn_busy = threading.Event()   # 有回合进行中：/fast 等它结束（模拟 CLI 命令队列）
+# 续跑提示（core.RESUME_PROMPT 的开头）：当成还在干的活，回合要一会儿才完成
+RESUME_PREFIX = "上一轮在服务重启时被打断"
 
 
 def emit(obj):
@@ -46,10 +48,17 @@ def complete(uuid, text):
     emit({"type": "command_lifecycle", "command_uuid": uuid, "state": "completed"})
 
 
+def turn_seconds(text):
+    """长回合持续多久：slow 稍作停留，续跑提示一会儿，interrupt-me 等人来打断。"""
+    if text == "slow":
+        return 0.15
+    return 1.0 if text.startswith(RESUME_PREFIX) else 5
+
+
 def slow_turn(uuid, text):
     turn_busy.set()
     try:
-        time.sleep(5 if text == "interrupt-me" else 0.15)
+        time.sleep(turn_seconds(text))
         if uuid not in cancelled:
             complete(uuid, str(model) + ":" + text)
     finally:
@@ -222,7 +231,7 @@ for line in sys.stdin:
             emit({"type": "stream_event", "event": {
                 "type": "content_block_stop", "index": 1}})
             complete(uuid, "stream-parts-done")
-        elif text in ("slow", "interrupt-me"):
+        elif text in ("slow", "interrupt-me") or text.startswith(RESUME_PREFIX):
             pending_interrupt_uuid = uuid
             threading.Thread(target=slow_turn, args=(uuid, text), daemon=True).start()
         else:

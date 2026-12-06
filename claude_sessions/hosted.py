@@ -337,6 +337,7 @@ class Hosted:
                         self.stream_job = job
                         self.last_delta_emit = 0.0
                         self._reset_stream_parts_locked()
+                        self._register_turn_locked(job)
                     self.processing = True
                 self.mon.queue_changed(job["session"])
                 try:
@@ -375,6 +376,7 @@ class Hosted:
                         if self.current is job:
                             self.current = None
                             self.processing = False
+                            self._finish_turn(job)   # 这条消息没能送进命令行，它这一轮没有开始过
                         self.control_failed = isinstance(e, (TimeoutError, BrokenPipeError, OSError)) or "控制" in str(e)
                         if self.control_failed:
                             self.stopping = True
@@ -401,6 +403,31 @@ class Hosted:
             self.mon.queue_changed(self.session_id)
             if self.control_failed and self.proc and self.proc.poll() is None:
                 self.proc.terminate()
+
+    # ---------- 没跑完的回合登记 ----------
+
+    def _register_turn_locked(self, job):
+        """托管进程开始执行一轮：登记到回合登记表，服务被杀后重启才认得出它没跑完。
+
+        调用者持有 ready；登记表只用自己的锁，不在持有它时拿别的锁。
+        started_at 取开始执行的时刻而不是提交时间：排队中的消息在上一轮结束前就
+        提交了，用提交时间会让"上一轮正常结束"被误判成"中断之后又跑完过回合"。
+        """
+        job["_turn_sid"] = self.session_id
+        self.mon.turn_ledger.begin(self.session_id, {
+            "cwd": self.cwd, "started_at": util.now_ts(),
+            "prompt": job.get("text") or "", "approval": self.approval,
+            "effort": self.effort, "model": self.process_model, "hosted_id": self.hid})
+
+    def _finish_turn(self, job):
+        """这一轮有了终态（或根本没能开始）：销掉登记。调用者持有 ready。
+
+        只在拿到终态的两条路上调用。进程退出、控制失败这类"被切断"的地方不清：
+        回合就是在那里没跑完的，记录要留给下次启动。
+        """
+        sid = job.pop("_turn_sid", None)
+        if sid:
+            self.mon.turn_ledger.finish(sid)
 
     def _next_unsent_locked(self):
         """下一个还没领取的消息；调用者持有 ready。"""
@@ -607,6 +634,12 @@ class Hosted:
             self.session_id = sid
             if old and old != sid and not self.resume_id:
                 print(f"[hosted] {self.hid} session id 不一致: 预生成 {old}, init {sid}", flush=True)
+            job = self.current
+            if old and old != sid and job is not None and job.get("_turn_sid") == old:
+                # 预生成的 id 与命令行实际分配的不一致：正在执行的回合改登记在真实 id 下，
+                # 否则这条记录谁也认不出（首轮在 init 之前就已领取并登记）
+                self.mon.turn_ledger.discard(old)
+                self._register_turn_locked(job)
             with self.mon.lock:
                 self.mon.hosted_by_sid[sid] = self
                 if self.resume_id:
@@ -668,6 +701,7 @@ class Hosted:
                             self.stream_job = job
                             self.last_delta_emit = 0.0
                             self._reset_stream_parts_locked()
+                            self._register_turn_locked(job)
             return
         if job is None:
             self._emit_session_event("hosted_foreign_turn",
@@ -895,6 +929,8 @@ class Hosted:
             if self.current is job:
                 self.current = None
                 self.processing = False
+                # 回合终态：销掉登记。进程退出那条路不走这里——回合就是在那里被切断的
+                self._finish_turn(job)
             final_text = ""
             if self.stream_job is job:
                 final_text = self.stream_text

@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import monitor
-from claude_sessions import config, hosted
+from claude_sessions import config, hosted, util
 
 
 class InteractionTests(unittest.TestCase):
@@ -42,6 +42,19 @@ class InteractionTests(unittest.TestCase):
                     pass
         self.patch.stop()
         self.tmp.cleanup()
+
+    def fake_popen(self):
+        """与 start_host 相同的 Popen 替换：续跑接口内部自己启动进程，不能真的拉起 claude。"""
+        original = subprocess.Popen
+        fake = str(Path(__file__).with_name("fake_claude.py"))
+
+        def popen(cmd, **kwargs):
+            return original([sys.executable, fake] + cmd[1:], **kwargs)
+        return patch.object(hosted.subprocess, "Popen", side_effect=popen)
+
+    def resume(self, sid):
+        with self.fake_popen():
+            return self.mon.resume_interrupted(sid)
 
     def start_host(self, text="first", approval="ask"):
         original = subprocess.Popen
@@ -480,6 +493,107 @@ class InteractionTests(unittest.TestCase):
         self.assertTrue(self.wait_for(lambda: self.mon.jobs[first]["status"] == "cancelled"))
         self.assertEqual(self.mon.jobs[queued["job_id"]]["status"], "cancelled")
         self.assertTrue(host.alive())
+
+    def test_running_turn_is_registered_and_cleared_by_terminal_state(self):
+        host, job = self.start_host("interrupt-me")
+        self.assertTrue(self.wait_for(lambda: self.mon.turn_ledger.get("fake-session")))
+        rec = self.mon.turn_ledger.get("fake-session")
+        self.assertEqual((rec["prompt"], rec["approval"], rec["cwd"]), ("interrupt-me", "ask", str(self.root)))
+        self.assertTrue(self.wait_for(lambda: "fake-session" in self.mon.hosted_by_sid))
+        code, _ = self.mon.interrupt_session("fake-session")
+        self.assertEqual(code, 200)
+        self.assertTrue(self.wait_for(lambda: self.mon.jobs[job]["status"] == "cancelled"))
+        self.assertTrue(self.wait_for(lambda: self.mon.turn_ledger.get("fake-session") is None))
+
+    def test_turn_start_time_is_when_execution_begins_not_submit_time(self):
+        host, job = self.start_host("first")
+        self.assertTrue(self.wait_for(lambda: self.mon.jobs[job]["status"] == "done"))
+        with host.ready:
+            host._register_turn_locked({"text": "queued", "started_at": util.now_ts() - 1000})
+        rec = self.mon.turn_ledger.get("fake-session")
+        self.assertEqual(rec["prompt"], "queued")
+        self.assertGreater(rec["started_at"], util.now_ts() - 60)
+
+    def test_turn_cut_by_exit_stays_registered_and_is_reported_interrupted(self):
+        host, job = self.start_host("interrupt-me")
+        self.assertTrue(self.wait_for(lambda: self.mon.turn_ledger.get("fake-session")))
+        host.stop(kill=True)
+        self.assertTrue(self.wait_for(lambda: self.mon.jobs[job]["status"] in ("failed", "cancelled")))
+        self.assertIsNotNone(self.mon.turn_ledger.get("fake-session"))
+        again = monitor.Monitor(600, permission_timeout=0.3)
+        sess = monitor.Session("fake-session", self.root / "fake.jsonl")
+        info = again.interrupted_info(sess)
+        self.assertEqual((info["prompt"], info["approval"]), ("interrupt-me", "ask"))
+        sess.last_turn_end_ts = info["started_at"] + 1      # 中断之后又正常跑完过回合
+        self.assertIsNone(again.interrupted_info(sess))
+        self.assertIsNone(again.turn_ledger.get("fake-session"))
+
+    def test_resume_rehosts_with_saved_settings_and_sends_prompt(self):
+        self.mon.preferences.set("fake-session", "opus")
+        self.mon.efforts.set("fake-session", "high")
+        self.mon.turn_ledger.begin("fake-session", dict(self._record(), started_at=util.now_ts() - 60))
+        code, resp = self.resume("fake-session")
+        self.assertEqual(code, 202)
+        host = self.mon.hosted[resp["hosted_id"]]
+        self.hosts.append(host)
+        self.assertIn("没有跑完", self.mon.jobs[resp["job_id"]]["text"])
+        self.assertEqual((host.approval, host.effort, host.selected_model), ("ask", "high", "opus"))
+        self.assertTrue(self.wait_for(lambda j=resp["job_id"]: self.mon.jobs[j]["status"] == "done"))
+        self.assertIsNone(self.mon.turn_ledger.get("fake-session"))
+        self.assertEqual(self.resume("fake-session")[0], 409)
+
+    def _record(self, cwd=None):
+        return {"cwd": cwd or str(self.root), "started_at": util.now_ts(), "prompt": "old work",
+                "approval": "ask", "effort": None, "model": None, "hosted_id": "h-dead"}
+
+    def test_resume_refuses_missing_interrupted_and_over_limit(self):
+        self.assertEqual(self.resume("sid-none")[0], 404)
+        self.assertEqual(self.resume("fake-session")[0], 409)
+        self.mon.turn_ledger.begin("fake-session", self._record())
+        now = util.now_ts()
+        self.mon.resume_attempts["fake-session"] = [now - 400, now - 500]
+        code, resp = self.resume("fake-session")
+        self.assertEqual(code, 202)                # 只统计最近 5 分钟：旧的两次不算
+        host = self.mon.hosted[resp["hosted_id"]]
+        self.hosts.append(host)
+        self.assertTrue(self.wait_for(lambda: self.mon.turn_ledger.get("fake-session")))
+        host.stop(kill=True)                        # 又被打断一次
+        self.assertTrue(self.wait_for(lambda: host.proc.poll() is not None))
+        self.mon.turn_ledger.begin("fake-session", self._record())
+        self.mon.resume_attempts["fake-session"] = [now - 1, now - 2, now - 3]
+        self.assertEqual(self.resume("fake-session")[0], 429)
+        self.assertIsNotNone(self.mon.turn_ledger.get("fake-session"), "被限流时记录不动")
+        self.assertEqual(self.mon.dismiss_interrupted("fake-session"), (200, {"ok": True}))
+        self.assertEqual(self.mon.dismiss_interrupted("fake-session")[0], 409)
+
+    def test_resume_keeps_record_when_it_cannot_rehost(self):
+        gone = self.root / "gone"
+        self.mon.turn_ledger.begin("fake-session", self._record(gone))
+        code, resp = self.resume("fake-session")
+        self.assertEqual(code, 400)
+        self.assertEqual(self.mon.turn_ledger.get("fake-session")["cwd"], str(gone))
+        self.assertEqual(len(self.mon.resume_attempts["fake-session"]), 1)
+
+    def test_resume_uses_saved_approval_otherwise_the_interrupted_turns(self):
+        # 没保存过审批档：沿用被打断那一轮实际在用的（默认的"全部允许"等于悄悄放宽权限），
+        # 并记成偏好，下拉显示的才是续跑真正在用的那一档
+        self.mon.turn_ledger.begin("fake-session", self._record())
+        code, resp = self.resume("fake-session")
+        self.assertEqual(code, 202)
+        host = self.mon.hosted[resp["hosted_id"]]
+        self.hosts.append(host)
+        self.assertEqual((host.approval, self.mon.approvals.get("fake-session")), ("ask", "ask"))
+        host.stop(kill=True)
+        self.assertTrue(self.wait_for(lambda: host.proc.poll() is not None))
+        # 用户保存过的审批档优先于登记
+        self.mon.turn_ledger.begin("fake-session", self._record())
+        self.mon.approvals.set("fake-session", "plan")
+        code, resp = self.resume("fake-session")
+        self.assertEqual(code, 202)
+        host = self.mon.hosted[resp["hosted_id"]]
+        self.hosts.append(host)
+        self.assertEqual(host.approval, "plan")
+        self.assertEqual(self.mon.approvals.get("fake-session"), "plan")
 
 
 if __name__ == "__main__":

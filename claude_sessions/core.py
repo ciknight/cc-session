@@ -35,6 +35,16 @@ from .transcript import (AGENT_ID_RE, classify_user_line, TASK_TOOL_USE_ID_RE,
 from .hosted import Hosted
 from .orphans import OrphanWatcher
 from .prompts import PromptTemplates
+from .turn_ledger import TurnLedger
+
+
+# 续跑没跑完的托管回合时发给命令行的提示（原文见设计文档）
+RESUME_PROMPT = ("上一轮在服务重启时被打断，没有跑完。你当时启动的命令或操作可能已经完成，"
+                 "也可能还在运行：先核对当前状态（文件、进程、命令输出），再从中断处继续；"
+                 "已经完成的步骤不要重做。")
+# 同一会话的续跑限流：只统计最近 RESUME_WINDOW_SECONDS 秒内的尝试
+RESUME_WINDOW_SECONDS = 300
+RESUME_MAX_ATTEMPTS = 3
 
 
 class Monitor:
@@ -80,6 +90,15 @@ class Monitor:
         self.new_cwd_busy = set()  # 尚未取得 session id 的新会话目录
         self.hosted = {}           # hosted_id -> Hosted（服务托管的常驻进程）
         self.hosted_by_sid = {}    # session id -> Hosted
+        # 正在执行的托管回合登记表：服务被杀后重启，表里残留的就是"没跑完"的回合
+        self.turn_ledger = TurnLedger(config.CLAUDE_DIR / "claude-sessions" / "hosted-turns.json")
+        self.resume_attempts = {}  # sid -> [续跑时刻…]：限流用，内存态、不跨重启
+        if self.turn_ledger.error:
+            print(f"[hosted] {self.turn_ledger.error}", flush=True)
+        else:
+            unfinished = len(self.turn_ledger.all())
+            if unfinished:
+                print(f"[hosted] 上次运行有 {unfinished} 个托管回合没跑完", flush=True)
         self.preferences = ModelPreferences(config.CLAUDE_DIR / "claude-sessions" / "preferences.json")
         self.approvals = ApprovalPreferences(config.CLAUDE_DIR / "claude-sessions" / "approvals.json")
         self.efforts = EffortPreferences(config.CLAUDE_DIR / "claude-sessions" / "efforts.json")
@@ -713,6 +732,73 @@ class Monitor:
         resp["hosted_id"] = h.hid
         print(f"[hosted] {h.hid} 启动 (cwd={cwd}, resume={resume_id or '新会话'})", flush=True)
         return code, resp
+
+    # ---------- 没跑完的托管回合 ----------
+    def interrupted_info(self, sess):
+        """这个会话有没有"没跑完的托管回合"；已经不算数的记录顺手销掉。
+
+        算被打断要同时满足：登记表里有它的记录、没有活着的托管进程、中断之后
+        没有再正常跑完过回合（last_turn_end_ts >= started_at 说明用户已在别处
+        让它继续过）。
+        """
+        rec = self.turn_ledger.get(sess.id)
+        if not rec:
+            return None
+        hosted = self.hosted_by_sid.get(sess.id)
+        if (hosted and hosted.alive()) or (sess.last_turn_end_ts or 0) >= rec["started_at"]:
+            self.turn_ledger.discard(sess.id)
+            return None
+        return {"started_at": rec["started_at"], "prompt": rec["prompt"], "approval": rec["approval"],
+                "effort": rec["effort"], "model": rec["model"]}
+
+    def resume_interrupted(self, sid):
+        """重新托管被打断的会话并发续跑提示；按会话保存的模型、审批档、思考档来。
+
+        返回 (code, resp)：404 会话不存在；409 没有被打断的回合；429 限流；
+        其余是 host_session 的结果。没续上（目录没了、启动失败…）时把记录放回去，
+        横幅还在。
+        """
+        with self.lock:
+            sess = self.by_sid(sid)
+            if not sess:
+                return 404, {"error": "session not found"}
+            if not self.interrupted_info(sess):
+                return 409, {"error": "该会话没有被中断的托管回合"}
+            now = util.now_ts()
+            recent = [t for t in self.resume_attempts.get(sid, [])
+                      if now - t < RESUME_WINDOW_SECONDS]
+            if len(recent) >= RESUME_MAX_ATTEMPTS:
+                return 429, {"error": f"{RESUME_WINDOW_SECONDS // 60} 分钟内最多续跑 "
+                                      f"{RESUME_MAX_ATTEMPTS} 次，稍后再试"}
+            rec = self.turn_ledger.get(sid)
+            self.resume_attempts[sid] = recent + [now]
+            self.turn_ledger.discard(sid)      # 先销掉：新进程一开始执行就会登记新的回合
+            # 审批档优先用会话保存的；没保存过就沿用被打断那一轮实际在用的——
+            # 回落成默认的"全部允许"等于悄悄放宽权限
+            approval = self.approvals.get(sid, None)
+            if approval is None and rec.get("approval") in APPROVAL_MODES:
+                approval = rec["approval"]
+        try:
+            code, resp = self.host_session(rec["cwd"], sid, RESUME_PROMPT, force=True,
+                                           approval=approval)
+        except Exception:
+            self.turn_ledger.begin(sid, rec)   # 启动过程本身抛了错：同样把记录放回去
+            raise
+        if code != 202:
+            self.turn_ledger.begin(sid, rec)   # 没续上：记录放回去，横幅还在
+        elif approval is not None and self.approvals.get(sid, None) is None:
+            # 审批档来自登记而不是偏好：记下来，下拉显示的才是续跑真正在用的那一档
+            try:
+                self.approvals.bind(sid, approval)
+            except ValueError:
+                pass
+        return code, resp
+
+    def dismiss_interrupted(self, sid):
+        """用户点"忽略"：销掉记录。只看登记表，不查会话。"""
+        if self.turn_ledger.discard(sid):
+            return 200, {"ok": True}
+        return 409, {"error": "该会话没有被中断的托管回合"}
 
     # ---------- 权限审批 ----------
     def hook_command(self):
