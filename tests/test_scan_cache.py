@@ -700,6 +700,62 @@ class ScanCacheTests(unittest.TestCase):
             self.assertEqual(self.agent_input(mon), 45)
             self.assertNotEqual(sess.agent_checked_at, 0, "读完后恢复正常节奏")
 
+    def test_agent_backfill_result_is_marked_dirty_for_the_next_save(self):
+        # 服务跑了一阵之后（首轮已落盘、缓存是干净的）子代理目录里才出现新文件：父转录没有
+        # 新行，首读结果只在内存里。必须标脏，下一次定时落盘才会把它写进缓存；否则要等别的
+        # 会话有新行才落盘，这期间重启会把整批子代理转录重读一遍
+        self.write([self.user_line("hello")])
+        mon = monitor.Monitor(600)
+        mon.usage_recount_inline = True
+        mon.scan_once()
+        mon.first_scan_done = True              # 首轮已过：之后的扫描不再强制落盘
+        self.assertFalse(mon.cache_dirty)
+        self.write_agent("agent-a.jsonl", [self.agent_line("a1", "a1", 10, 1)])
+        sess = mon.by_sid("sid-1")
+        with patch.object(config, "SCAN_CACHE_SAVE_SECONDS", 3600):    # 定时落盘的间隔还没到
+            sess.agent_checked_at = 0
+            mon.scan_once()
+            self.assertEqual((self.agent_input(mon), sess.agent_pending), (10, set()))
+            self.assertTrue(mon.cache_dirty, "首读结果应用后缓存要标脏")
+            with patch.object(config, "SCAN_CACHE_SAVE_SECONDS", 0):
+                mon.maybe_save_cache()
+        self.assertFalse(mon.cache_dirty)
+        saved = json.loads(self.cache_path.read_text(encoding="utf-8"))["files"]
+        self.assertEqual([row[0] for row in saved[str(self.transcript)]["session"]["agent_usage"]],
+                         ["agent-a.jsonl"], "下一次定时落盘把首读结果写进缓存")
+
+    def test_agent_file_shrinking_inside_open_message_rereads_from_offset(self):
+        # 未封口的消息之内变短（仍不短于 offset）：不是截断，不丢状态——从 offset 重读，
+        # 已封口的用量原样保留；之后读到的位置仍对齐行首
+        self.write([self.user_line("hello")])
+        first = [self.agent_line("a1", "a1", 10, 1),
+                 self.agent_line("a2", "a2", 20, 2, 1_700_000_002)]
+        self.write_agent("agent-a.jsonl", first + [self.agent_line("x" * 400, "a2", 25, 2, 1_700_000_003)])
+        mon = monitor.Monitor(600)
+        mon.usage_recount_inline = True
+        mon.scan_once()
+        sess = mon.by_sid("sid-1")
+        self.assertEqual(self.agent_input(mon), 35)
+        offset = sess.agent_usage["agent-a.jsonl"].offset
+        # 最后一行被改写成更短、数值更大的一行：文件比已读到的位置短，但仍不短于 offset
+        self.write_agent("agent-a.jsonl", first + [self.agent_line("y", "a2", 27, 2, 1_700_000_003)])
+        size = (self.agent_dir() / "agent-a.jsonl").stat().st_size
+        self.assertTrue(offset <= size < sess.agent_usage["agent-a.jsonl"].pos, "场景：在未封口消息之内变短")
+        sess.agent_checked_at = 0
+        mon.scan_once()
+        self.assertEqual(self.agent_input(mon), 37, "从 offset 重读：a1 不丢，a2 取各行的最大值")
+        self.assertEqual(mon.agent_usage_scanned, 1, "不是丢掉状态从头重读")
+        self.append_agent("agent-a.jsonl", self.agent_line("a2 more", "a2", 30, 2, 1_700_000_004))
+        sess.agent_checked_at = 0
+        mon.scan_once()
+        self.assertEqual(self.agent_input(mon), 40, "之后新增的行照常从行首读到")
+        mon.save_scan_cache()
+        again = monitor.Monitor(600)            # 重启：落盘的 offset 没动，未封口的 a2 仍只计一份
+        again.usage_recount_inline = True
+        again.scan_once()
+        self.assertEqual((self.agent_input(again), again.agent_usage_scanned), (40, 0),
+                         "重启后沿用这份状态，不当成截断从头重读")
+
     def test_subagent_session_itself_has_no_agent_scan(self):
         self.write([self.user_line("hello")])
         self.write_agent("agent-abc.jsonl", [self.agent_line("s1", "s1", 10, 1)])
@@ -864,6 +920,36 @@ class ScanCacheTests(unittest.TestCase):
             self.assertLessEqual(len(sess.usage_seen.items), 2)
             self.assertEqual((sess.tokens["input"], sess.assistant_msgs), (70, 7))
 
+    def test_straddling_message_is_still_deducted_after_many_newer_messages(self):
+        # 重算还没应用时，重启后又来了超过 USAGE_SEEN_LIMIT 条新消息：跨缓存边界的那条
+        # 不能被挤出去，应用后仍要从重启后的增量里扣回，否则它被计两次
+        self.write([self.user_line("hello"), self.legacy_line("m1", "a", 1_700_000_001),
+                    self.legacy_line("m1", "b", 1_700_000_002),
+                    self.legacy_line("m2", "c", 1_700_000_003)])
+        self.write_legacy_cache()
+        self.append(self.legacy_line("m2", "d", 1_700_000_004))
+        for i in range(6):
+            self.append(self.legacy_line(f"n{i}", f"new {i}", 1_700_000_010 + i))
+        mon = monitor.Monitor(600)
+        with patch.object(config, "USAGE_SEEN_LIMIT", 4), \
+                patch.object(monitor.Monitor, "_start_usage_recount_thread", lambda self: None), \
+                patch.object(usage.time, "localtime", time.gmtime):
+            mon.scan_once()
+            sess = mon.by_sid("sid-1")
+            self.assertEqual([mid for mid, _ in sess.usage_seen.items.items()],
+                             ["m2", "n0", "n1", "n2", "n3", "n4", "n5"],
+                             "登记到应用之间不淘汰：跨边界的 m2 排在最前，后面已有 6 条新消息")
+            self.assertEqual(sess.tokens["input"], 160, "重算前：旧值 90 加重启后的 7 行")
+            job = mon.usage_recount_queue.get_nowait()
+            self.assertTrue(mon._apply_usage_recount(job, usage.recount(self.transcript, job[2])))
+            report = mon.usage_report()
+        self.assertEqual((sess.tokens["input"], sess.assistant_msgs), (80, 8),
+                         "m1、m2 各计一次，再加六条新消息")
+        self.assertEqual((report["pending"], report["days"]),
+                         (0, [self.usage_row("day", ["2023-11-14", 80, 16, 240, 0, 8])]),
+                         "桶与数字同一个口径")
+        self.assertLessEqual(len(sess.usage_seen.items), 4, "应用后恢复淘汰")
+
     def test_worker_exits_after_idle_and_restarts(self):
         self.legacy_setup()
         mon = monitor.Monitor(600)
@@ -945,6 +1031,83 @@ class ScanCacheTests(unittest.TestCase):
             job = mon.usage_recount_queue.get_nowait()
             mon._apply_usage_recount(job, usage.recount(self.transcript, job[2]))
             self.assertEqual(mon.usage_report()["pending"], 0)
+
+    def test_usage_report_counts_session_whose_agent_first_read_is_unfinished(self):
+        # 子代理转录的首读已登记、还没执行：它的用量还没读进来，这样的会话也计入未补齐
+        self.write([self.user_line("hello")])
+        self.write_agent("agent-a.jsonl", [self.agent_line("a1", "a1", 10, 1)])
+        mon = monitor.Monitor(600)
+        with patch.object(usage.time, "localtime", time.gmtime), \
+                patch.object(monitor.Monitor, "_start_usage_recount_thread", lambda self: None):
+            mon.scan_once()
+            sess = mon.by_sid("sid-1")
+            self.assertEqual(sess.agent_pending, {"agent-a.jsonl"})
+            report = mon.usage_report()
+            self.assertEqual((report["pending"], report["days"]), (1, []), "首读没完成：计入未补齐")
+            self.assertTrue(mon._run_agent_backfill(mon.usage_recount_queue.get_nowait()))
+            self.assertEqual(sess.agent_pending, set())
+            report = mon.usage_report()
+        self.assertEqual((report["pending"], report["days"]),
+                         (0, [self.usage_row("day", ["2023-11-14", 10, 1, 0, 0, 1])]),
+                         "首读并入后不再计入，数字进报表")
+
+    def test_usage_report_counts_session_whose_agent_state_has_no_buckets(self):
+        # 上一版落盘的子代理用量只有 6 个数：用量在、桶还没有（补桶的重读登记之前、或登记
+        # 被撤回之后，它不在待首读名单里）。没有桶的行进不了报表，这样的会话同样算未补齐
+        self.write([self.user_line("hello")])
+        mon = monitor.Monitor(600)
+        mon.usage_recount_inline = True
+        with patch.object(usage.time, "localtime", time.gmtime):
+            mon.scan_once()
+            sess = mon.by_sid("sid-1")
+            self.assertEqual((sess.agent_pending, mon.usage_report()["pending"]), (set(), 0))
+            sess.agent_usage["agent-a.jsonl"] = usage.AgentUsage.from_list(
+                [["agent-a.jsonl", 0, 5, 1, 0, 0]])["agent-a.jsonl"]
+            report = mon.usage_report()
+        self.assertEqual((report["pending"], report["days"]), (1, []))
+
+    def test_usage_report_range_keeps_first_day_and_skips_undated_rows(self):
+        # 带 days 时三张表只算范围内的天；first_day 仍是全部数据里最早的一天（不受范围影响）。
+        # 缺时间戳的行日期记 ?：有范围时不计（不知道落在哪天），无范围时照常计入
+        undated = self.usage_line("m3", "kimi", (5, 3, 0, 0), 1_700_000_001)
+        del undated["timestamp"]
+        self.write([self.usage_line("m1", "gpt", (10, 1, 100, 0), 1_700_000_001),
+                    self.usage_line("m2", "glm", (20, 2, 0, 5), 1_700_090_001), undated])
+        history = self.cache_path.parent / "usage-history.json"
+        with patch.object(usage.time, "localtime", time.gmtime), \
+                patch.object(util, "now_ts", lambda: 1_700_090_500.0):
+            mon = monitor.Monitor(600)
+            mon.usage_recount_inline = True
+            mon.scan_once()
+            # 只有在线会话：昨天在最近 1 天的范围之外，first_day 仍是它
+            week, everything = mon.usage_report(days=1), mon.usage_report(days=None)
+            self.assertEqual((week["today"], week["first_day"]), ("2023-11-15", "2023-11-14"))
+            self.assertEqual((week["days"], week["models"]),
+                             ([self.usage_row("day", ["2023-11-15", 20, 2, 0, 5, 1])],
+                              [self.usage_row("model", ["glm", 20, 2, 0, 5, 1])]))
+            self.assertEqual((everything["first_day"], everything["days"]),
+                             ("2023-11-14", [self.usage_row("day", ["2023-11-14", 10, 1, 100, 0, 1]),
+                                             self.usage_row("day", ["2023-11-15", 20, 2, 0, 5, 1]),
+                                             self.usage_row("day", ["?", 5, 3, 0, 0, 1])]),
+                             "不给范围：缺时间戳的行照常计入")
+            self.assertEqual([m["model"] for m in everything["models"]], ["glm", "gpt", "kimi"])
+            # 再加被清理的转录留在历史文件里的行（含一行日期未知的）
+            history.parent.mkdir(parents=True, exist_ok=True)
+            history.write_text(json.dumps({"version": 1, "merged": [], "projects": [], "rows": [
+                ["2023-11-01", "old", "p1", 7, 1, 0, 0, 1], ["?", "anc", "p1", 3, 1, 0, 0, 1]]}),
+                encoding="utf-8")
+            two_days, everything = mon.usage_report(days=2), mon.usage_report(days=None)
+            self.assertEqual((two_days["first_day"], two_days["days"]),
+                             ("2023-11-01", [self.usage_row("day", ["2023-11-14", 10, 1, 100, 0, 1]),
+                                             self.usage_row("day", ["2023-11-15", 20, 2, 0, 5, 1])]),
+                             "历史里更早的一天：不在范围内，first_day 仍是它；? 行不计")
+            self.assertEqual((everything["first_day"], everything["days"]),
+                             ("2023-11-01", [self.usage_row("day", ["2023-11-01", 7, 1, 0, 0, 1]),
+                                             self.usage_row("day", ["2023-11-14", 10, 1, 100, 0, 1]),
+                                             self.usage_row("day", ["2023-11-15", 20, 2, 0, 5, 1]),
+                                             self.usage_row("day", ["?", 8, 4, 0, 0, 2])]),
+                             "不给范围：在线与历史里的 ? 行都计入")
+            self.assertEqual(everything["projects"], [self.usage_row("project", ["p1", 45, 8, 100, 5, 5])])
 
     def test_cleaned_transcript_usage_is_archived_once(self):
         self.write([self.user_line("hello"), self.legacy_line("m1", "a", 1_700_000_001)])
@@ -1036,6 +1199,34 @@ class ScanCacheTests(unittest.TestCase):
             report = again.usage_report()
         self.assertEqual([(r["day"], r["input"]) for r in report["days"]], [("2023-11-14", 10)])
         self.assertFalse((self.cache_path.parent / "usage-history.json").exists())
+
+    def test_missing_project_dir_is_not_cleanup_while_projects_root_exists(self):
+        # projects/ 还在、只是其中一个项目目录整个不在（目录被挪走）：扫描照常进行，这时
+        # 也不能把它的条目并进历史——目录回来后转录重新扫一遍，并了就重复计
+        self.write([self.user_line("hello"), self.legacy_line("m1", "a", 1_700_000_001)])
+        other = self.proj.parent / "p2" / "sid-2.jsonl"
+        other.parent.mkdir(parents=True)
+        other.write_text(self.encoded(self.legacy_line("n1", "b", 1_700_000_001)), encoding="utf-8")
+        history = self.cache_path.parent / "usage-history.json"
+        with patch.object(usage.time, "localtime", time.gmtime):
+            mon = monitor.Monitor(600)
+            mon.usage_recount_inline = True
+            mon.scan_once()
+            mon.save_scan_cache()
+            content = self.transcript.read_bytes()
+            shutil.rmtree(self.proj)
+            again = monitor.Monitor(600)
+            again.scan_once()
+            self.assertFalse(history.exists(), "项目目录不在：不算清理，不并入历史")
+            self.assertEqual([(r["project"], r["input"]) for r in again.usage_report()["projects"]],
+                             [("p2", 10)])
+            self.proj.mkdir(parents=True)
+            self.transcript.write_bytes(content)    # 目录回来了
+            again.scan_once()
+            report = again.usage_report()
+        self.assertEqual([(r["project"], r["input"]) for r in report["projects"]],
+                         [("p1", 10), ("p2", 10)], "重新扫描只计一次，历史里没有它")
+        self.assertFalse(history.exists())
 
 
 class ScanLockTests(unittest.TestCase):
