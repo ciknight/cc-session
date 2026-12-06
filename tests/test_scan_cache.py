@@ -661,6 +661,43 @@ class ScanCacheTests(unittest.TestCase):
             mon.scan_once()
             self.assertEqual(len(looks), 4)
 
+    def test_agent_line_longer_than_incremental_window_still_progresses(self):
+        # 单行比每轮的增量窗口还长：窗口里没有完整行，要放大窗口再读，不能永远停在这里
+        self.write([self.user_line("hello")])
+        self.write_agent("agent-a.jsonl", [self.agent_line("short", "a1", 10, 1)])
+        mon = monitor.Monitor(600)
+        mon.usage_recount_inline = True
+        mon.scan_once()
+        self.assertEqual(self.agent_input(mon), 10)
+        self.append_agent("agent-a.jsonl", self.agent_line("y" * 2000, "a2", 5, 1, 1_700_000_005))
+        with patch.object(config, "AGENT_USAGE_CHUNK_BYTES", 100):
+            sess = mon.by_sid("sid-1")
+            sess.agent_checked_at = 0
+            mon.scan_once()
+        self.assertEqual(self.agent_input(mon), 15)
+
+    def test_agent_catch_up_is_budgeted_per_tick(self):
+        # 追赶的量按轮分摊：每轮读满额度就停，下一轮接着读，读完后才恢复 30 秒一次的节奏
+        names = ("agent-a.jsonl", "agent-b.jsonl", "agent-c.jsonl")
+        self.write([self.user_line("hello")])
+        for name in names:
+            self.write_agent(name, [self.agent_line("x", name[6], 10, 1)])
+        mon = monitor.Monitor(600)
+        mon.usage_recount_inline = True
+        mon.scan_once()
+        for name in names:
+            self.append_agent(name, self.agent_line("y", name[6] + "9", 5, 1, 1_700_000_005))
+        line_len = len(self.encoded(self.agent_line("y", "a9", 5, 1, 1_700_000_005)))
+        sess = mon.by_sid("sid-1")
+        with patch.object(config, "AGENT_USAGE_TICK_BYTES", line_len * 2):
+            sess.agent_checked_at = 0
+            mon.scan_once()
+            self.assertEqual(self.agent_input(mon), 40, "第一轮只跟得上前两份")
+            self.assertEqual(sess.agent_checked_at, 0, "没读完：下一轮接着读")
+            mon.scan_once()
+            self.assertEqual(self.agent_input(mon), 45)
+            self.assertNotEqual(sess.agent_checked_at, 0, "读完后恢复正常节奏")
+
     def test_subagent_session_itself_has_no_agent_scan(self):
         self.write([self.user_line("hello")])
         self.write_agent("agent-abc.jsonl", [self.agent_line("s1", "s1", 10, 1)])

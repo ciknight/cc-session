@@ -42,6 +42,7 @@ class Session:
         self.agent_usage = {}
         self.agent_pending = set()
         self.agent_checked_at = 0.0
+        self.agent_more = False       # 上一轮的读取额度没用完：下一轮接着读（内存态）
         self.user_msgs = 0
         self.assistant_msgs = 0
         self.first_ts = None

@@ -34,9 +34,11 @@ USAGE_VERSION = 2                             # 用量字段版本；旧缓存�
 USAGE_SEEN_LIMIT = 32                         # 每个会话记住最近多少个 message.id（实测重现间隔最大 10 行）
 USAGE_RECOUNT_CHUNK_BYTES = 8 * 1024 * 1024   # 旧缓存重算每读多少字节让出一次 GIL
 # 独立子代理转录的用量并入父会话：父会话非 working 时每 30 秒看一次子代理目录
-# （working 时每轮都看）；轮询线程每轮从每份子代理转录增量读取的字节上限
+# （working 时每轮都看）；轮询线程每轮从每份子代理转录增量读取的字节上限，
+# 以及每个父会话每轮合计的上限（增量解析持着会话锁，不能一轮读太久）
 AGENT_USAGE_SCAN_SECONDS = 30.0
 AGENT_USAGE_CHUNK_BYTES = 2 * 1024 * 1024
+AGENT_USAGE_TICK_BYTES = 4 * 1024 * 1024
 # 后台重算线程：队列连续为空多少秒后退出（下次登记再起）；旧缓存重算读失败时
 # 最多尝试几次、间隔多久（文件已不存在则不重试）
 USAGE_RECOUNT_IDLE_SECONDS = 10.0

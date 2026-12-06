@@ -1716,15 +1716,20 @@ class Monitor:
             return
         if self._scan_agent_usage(sess, path):
             self.cache_dirty = True
-        sess.agent_checked_at = now
+        if sess.agent_more:
+            sess.agent_checked_at = 0.0     # 本轮的读取额度用完：下一轮接着读
+        else:
+            sess.agent_checked_at = now
 
     def _scan_agent_usage(self, sess, path):
         """看一次子代理目录，跟读各份子代理转录的用量；返回落盘状态有没有变化。
 
         目录里新出现的文件登记后台首读（已登记的不重复）；已有状态的文件从 pos
         增量读；比 offset 短的按截断处理、丢掉状态重读；目录里没了的丢掉状态。
-        目录枚举在锁外；状态改写与增量解析都在 sess.usage_lock 内。
+        目录枚举在锁外；状态改写与增量解析都在 sess.usage_lock 内。每轮的增量读取
+        有总量上限（AGENT_USAGE_TICK_BYTES），读满即止并把 agent_more 置真。
         """
+        sess.agent_more = False
         sub_dir = path.parent / sess.id / "subagents"
         try:
             # Windows 上 DirEntry.stat() 的文件大小来自目录枚举本身，不必逐个 stat
@@ -1737,6 +1742,7 @@ class Monitor:
             return False          # 暂时读不了的目录：状态不动，下次再看
         changed = False
         schedule = []
+        budget = config.AGENT_USAGE_TICK_BYTES     # 本轮还能读多少字节
         with sess.usage_lock:
             present = {name for name, _ in files}
             for name in set(sess.agent_usage) | set(sess.agent_pending):
@@ -1760,14 +1766,27 @@ class Monitor:
                 if size < au.pos:
                     au.pos = au.offset     # 在未封口消息之内变短：从 offset 重读
                 if size > au.pos:
+                    if budget <= 0:
+                        # 本轮额度用完：余下的下一轮接着读（agent_checked_at 保持 0）
+                        sess.agent_more = True
+                        break
                     # 增量解析在 usage_lock 内进行：落盘快照读不到封口一半的状态。
                     # 先喂给副本、读完再整体替换：读失败时原状态不动
                     trial = au.copy()
-                    end = usage.scan_usage_lines(
-                        sub_dir / name, trial.pos, trial.feed,
-                        limit=min(size, trial.pos + config.AGENT_USAGE_CHUNK_BYTES))
+                    step = config.AGENT_USAGE_CHUNK_BYTES
+                    while True:
+                        end = usage.scan_usage_lines(
+                            sub_dir / name, trial.pos, trial.feed,
+                            limit=min(size, trial.pos + step))
+                        # 窗口里没有完整行（单行比窗口还长）：放大窗口再读，
+                        # 直到有进展或读到文件末尾，不能永远停在同一个位置
+                        if end is None or end is usage.RECOUNT_ABORTED \
+                                or end != au.pos or end >= size or step >= size:
+                            break
+                        step *= 8
                     if end is None or end is usage.RECOUNT_ABORTED or end == au.pos:
                         continue
+                    budget -= end - au.pos
                     trial.pos = end
                     sess.agent_usage[name] = trial
                     changed = True
