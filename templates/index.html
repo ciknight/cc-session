@@ -55,6 +55,7 @@ main{overflow-y:auto;padding:12px 18px;min-width:0}
 .working{background:#d97706}.idle{background:#16a34a}.stale{background:#888}
 .chip{display:inline-block;padding:0 7px;border:1px solid var(--bd);border-radius:10px;font-size:12px;color:var(--mut);margin:1px 2px;background:var(--card)}
 .chip.warn{color:#b45309;border-color:rgba(217,119,6,.4);background:rgba(217,119,6,.10)}
+.chip.interrupted{border-color:#d97706;color:#d97706}
 .mut{color:var(--mut);font-size:12px}
 .grid{display:flex;gap:14px;flex-wrap:wrap;margin:6px 0;font-size:12px;color:var(--mut)}
 .grid b{color:var(--fg);font-weight:600}
@@ -199,6 +200,8 @@ img.msg-image{cursor:zoom-in}
 .ibtn.secondary{background:none;border-color:var(--acc);color:var(--acc)}
 .ibtn.danger{background:none;border-color:#dc2626;color:#dc2626}
 .ibtn.danger:hover{background:rgba(220,38,38,.08)}
+/* 没跑完的托管回合横幅：与待审批同色系，四边都用琥珀色以示区分 */
+.interrupted-card{border-color:#d97706}
 /* 问答：选项整行可选，选中高亮。
    问题列表限高约四问，超出在卡片内滚动，头部与提交按钮始终可见 */
 .choice-list{max-height:min(46vh,440px);overflow-y:auto;overscroll-behavior:contain;
@@ -233,7 +236,7 @@ img.msg-image{cursor:zoom-in}
 @media(prefers-color-scheme:dark){
   .inter-card{border-left-color:#f59e0b}
   .inter-kind{color:#fbbf24;background:rgba(217,119,6,.18)}
-  #pendingbadge,.chip.pending{color:#fbbf24}
+  #pendingbadge,.chip.pending,.chip.interrupted{color:#fbbf24}
   #hostedbadge{color:#86efac}
 }
 .sysbody{font-size:12.5px;color:var(--mut);white-space:pre-wrap;word-break:break-word;
@@ -1238,6 +1241,8 @@ function wireCommandHints(box, getCommands){
   });
   box.addEventListener("blur", () => setTimeout(close, 150));
 }
+// 托管审批五档（值同后端 APPROVAL_MODES）；hosted_approval 事件的状态行文案也用它
+const APPROVAL_LABEL = {auto: "自动", ask: "询问", plan: "只读规划", acceptEdits: "自动改文件", full: "全部允许"};
 function composerHtml(mode, d){
   const isNew = mode === "new";
   d = d || {};
@@ -1262,6 +1267,8 @@ function composerHtml(mode, d){
           <select id="approvalsel" aria-label="托管审批模式">
             <option value="auto">自动</option>
             <option value="ask">询问</option>
+            <option value="plan">只读规划</option>
+            <option value="acceptEdits">自动改文件</option>
             <option value="full" selected>全部允许</option>
           </select></label>
         <label class="ctl" id="effortwrap" title="托管进程的思考档位；未托管时保存后下次托管生效">思考
@@ -1560,7 +1567,7 @@ const SSE_TYPES = ["snapshot", "session_discovered", "user_message", "assistant_
   "task_created",
   "task_updated", "context_compacted", "api_error", "hosted_turn_done",
   "hosted_api_retry", "hosted_rate_limit", "hosted_fast_mode", "hosted_conversation_reset",
-  "hosted_session_switched", "hosted_foreign_turn", "interaction_pending",
+  "hosted_session_switched", "hosted_foreign_turn", "hosted_approval", "interaction_pending",
   "interaction_resolved", "turn_interrupted", "turn_delta", "stream_part",
   "remote_message_sent", "remote_message_done", "hosted_exited",
   "session_metadata_changed", "projects_starred_changed", "queue_changed"];
@@ -1658,6 +1665,15 @@ function handleSseMessage(msg){
       kind: d.kind || inferApiErrorKind(text, status),
       retry_attempt: d.retry_attempt != null ? d.retry_attempt : d.attempt,
       max_retries: d.max_retries, retry_in_ms: d.retry_in_ms});
+  }
+  if(msg.type === "hosted_approval" && view.session === msg.session){
+    // 命令行自己改了权限模式（如批准计划后退出规划）：下拉显示实际生效的档位；
+    // 表外的模式（dontAsk 等）不把下拉清空
+    const d = msg.data || {};
+    const sel = document.getElementById("approvalsel");
+    if(sel && APPROVAL_LABEL[d.approval]) sel.value = d.approval;
+    flashSendSt(msg.session, "命令行已切换权限模式：" + (APPROVAL_LABEL[d.previous] || "?") + " → " +
+      (APPROVAL_LABEL[d.approval] || d.approval));
   }
   if(msg.type === "user_message" && view.session === msg.session) clearApiError();
   if(msg.type === "assistant_message" && view.session === msg.session) clearApiError();
@@ -2444,6 +2460,7 @@ function renderSessionList(p){
         ${s.hosted ? '<span class="chip" title="消息直接写入常驻 claude 进程">⚙ 托管中</span>' : ""}${rateLimitChip(s)}
         ${apiErrorChip(s)}
         ${s.pending_interactions ? `<span class="chip pending">待审批 ${s.pending_interactions}</span>` : ""}
+        ${s.interrupted ? '<span class="chip interrupted" title="上次托管的回合在服务退出时被打断，可一键续跑">被中断</span>' : ""}
         ${unreadSessions.has(s.id) ? '<span class="chip" title="本页面观察到主回合结束；不代表任务成功或后台子代理全部结束">新回复</span>' : ""}
         <span class="stitle">${esc(sessTitle(s))}</span>
         ${metadataActionsHtml(s)}
@@ -2947,6 +2964,68 @@ function renderInteractions(items){
     anchor = card.nextSibling;
   }
 }
+// 没跑完的托管回合：服务重启后详情的 interrupted 带回当时的提示词摘要，横幅放在审批卡之上，
+// 可一键重新托管续跑或忽略。请求进行中与失败原因记在模块级：轮询每轮都会重画横幅，
+// 按钮的禁用态与错误要能跨重画保留，否则请求未返回时又能再点一次
+const interruptedBusy = new Set(), interruptedErrors = new Map();
+function renderInterrupted(d){
+  const el = document.getElementById("interruptedbox");
+  if(!el) return;
+  const info = d && d.interrupted;
+  if(!info){ el.innerHTML = ""; if(d && d.id) interruptedErrors.delete(d.id); return; }
+  const id = d.id;
+  const busy = interruptedBusy.has(id), error = interruptedErrors.get(id) || "";
+  el.innerHTML = `<div class="inter-card interrupted-card">
+    <div class="inter-head"><span class="inter-kind">回合没跑完</span>
+      <span class="mut">${esc(new Date(info.started_at * 1000).toLocaleString())}</span></div>
+    <div>上次托管在服务退出时被打断，当时在做：${esc(info.prompt || "")}</div>
+    ${error ? `<div class="terror">${esc(error)}</div>` : ""}
+    <div class="inter-actions">
+      <button class="ibtn primary" id="resumebtn"${busy ? " disabled" : ""}>重新托管并续跑</button>
+      <button class="back" id="dismissintbtn"${busy ? " disabled" : ""}>忽略</button>
+    </div></div>`;
+  document.getElementById("resumebtn").onclick = () => resumeInterrupted(id);
+  document.getElementById("dismissintbtn").onclick = () => dismissInterrupted(id);
+}
+// 两个按钮共用的请求收尾。成功时本地先清横幅（服务端已销掉记录，下一轮详情带回 null），
+// 列表由 SSE 与轮询跟上；失败时记录还在、横幅保留，原因写进状态行并画进横幅——
+// 状态行的瞬时提示会被每秒 ticker 的任务状态覆盖，只写那里读不到
+async function interruptedPost(id, path, okText, failText){
+  const resume = document.getElementById("resumebtn"), dismiss = document.getElementById("dismissintbtn");
+  interruptedBusy.add(id);
+  interruptedErrors.delete(id);
+  if(resume) resume.disabled = true;
+  if(dismiss) dismiss.disabled = true;
+  try{
+    const r = await fetchT("/sessions/" + encodeURIComponent(id) + path, {method: "POST"});
+    const j = await r.json().catch(() => ({})) || {};
+    if(!r.ok) throw Error(j.error || ("HTTP " + r.status));
+  }catch(e){
+    const reason = failText + (e.message || e);
+    interruptedErrors.set(id, reason);
+    interruptedBusy.delete(id);
+    if(resume) resume.disabled = false;
+    if(dismiss) dismiss.disabled = false;
+    if(panelMatch(id)) flashSendSt(id, reason, 10000);
+    if(panelMatch(id) && convState.detail && convState.detail.interrupted)
+      renderInterrupted(convState.detail);
+    return false;
+  }
+  interruptedBusy.delete(id);
+  if(panelMatch(id)){   // 已切到别的面板就不动它：横幅随该会话下次详情刷新自行消失
+    if(convState.detail) delete convState.detail.interrupted;
+    renderInterrupted(convState.detail || {id, interrupted: null});
+    if(okText) flashSendSt(id, okText);
+  }
+  return true;
+}
+function resumeInterrupted(id){
+  // 服务端按会话保存的模型、审批档、思考档重新托管，并发一句续跑提示
+  return interruptedPost(id, "/resume", "已重新托管并发送续跑提示", "续跑失败: ");
+}
+function dismissInterrupted(id){
+  return interruptedPost(id, "/dismiss-interrupted", "", "忽略失败: ");
+}
 async function respondInteraction(card, act, scope, reason){
   if(!card) return;
   const iid = card.dataset.iid;
@@ -3235,6 +3314,7 @@ async function renderConversation(id, force){
                       aria-label="降噪模式：隐藏已完成的工具卡，只看对话正文" aria-pressed="false">≋<span class="back-label"> 降噪</span></button>
             </div>
             <div id="overviewwrap">${overviewHtml(mergeMetadata(d))}</div>
+            <div id="interruptedbox"></div>
             <div id="interactions"></div>
             <div id="apierr" class="apierr" style="display:none"></div>
           </div>
@@ -3283,6 +3363,7 @@ async function renderConversation(id, force){
       const detailChanged = applySessionDetail(d);
       loadQueue(id);
       renderInteractions(d.interactions || []);
+      renderInterrupted(d);
       updateHostedControls(d);
       if(keepOld){ if(detailChanged) renderConvList(); return; }   // 消息保留，仅状态变化时重绘
       clearLiveBubble();
@@ -3307,6 +3388,7 @@ async function renderConversation(id, force){
     const detailChanged = applySessionDetail(d);
     loadQueue(id);
     renderInteractions(d.interactions || []);
+    renderInterrupted(d);
     updateHostedControls(d);
     updateSendSt(id);
     let requestEnd = turnEndHighWater.get(id) || 0;

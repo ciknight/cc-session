@@ -3864,3 +3864,100 @@ test('用量面板：离开后停掉 10 秒刷新，回来重新取数', async (
   assert.equal(calls.length, 2, '回到面板重新取数');
   assert.match(b.node('main').innerHTML, /id="usagestate">统计完成/);
 });
+
+test('审批档位：下拉有五档；命令行改了模式时下拉跟着变', async () => {
+  assert.match(html, /<option value="plan">只读规划<\/option>\s*<option value="acceptEdits">自动改文件<\/option>/);
+  const b = boot();
+  b.context.setTimeout = () => 0;
+  b.context.clearTimeout = () => {};
+  b.run('view={project:"/p",session:"sid",new:false}');
+  b.node('approvalsel').value = 'plan';
+  b.run('onGlobalSse({data: JSON.stringify({type:"hosted_approval",seq:50,session:"sid",' +
+    'data:{approval:"ask",previous:"plan",permission_mode:"default"}})})');
+  assert.equal(b.node('approvalsel').value, 'ask');
+  assert.match(b.node('sendst').textContent, /只读规划.*询问/, '状态行说明档位怎么变的');
+  b.node('approvalsel').value = 'ask';
+  b.run('onGlobalSse({data: JSON.stringify({type:"hosted_approval",seq:51,session:"other",' +
+    'data:{approval:"full",previous:"ask",permission_mode:"default"}})})');
+  assert.equal(b.node('approvalsel').value, 'ask', '别的会话的事件不动当前下拉');
+  b.run('onGlobalSse({data: JSON.stringify({type:"hosted_approval",seq:52,session:"sid",' +
+    'data:{approval:"dontAsk",previous:"ask",permission_mode:"dontAsk"}})})');
+  assert.equal(b.node('approvalsel').value, 'ask', '不认识的档位不把下拉清空');
+});
+
+test('续跑：被中断的会话卡片有标记，会话头有横幅、续跑与忽略', async () => {
+  const calls = [];
+  const interrupted = {started_at:1730000000, prompt:'跑到一半的活', approval:'full', effort:null, model:'opus'};
+  const b = boot(async (url, opts={}) => {
+    calls.push([url, opts.method]);
+    if(url === '/sessions') return response([{id:'sid',title:'半截活',project:'/p',cwd:'/p',state:'idle',tokens:{},interrupted}]);
+    if(url.startsWith('/sessions/sid/messages')) return response({messages:[],total:0,end:0,size:0});
+    if(url.endsWith('/jobs')) return response({session:'sid',running:[],queued:[],recent:[]});
+    if(url === '/sessions/sid') return response({id:'sid',cwd:'/p',state:'idle',tokens:{},tool_uses:{},subagents:[],tasks:[],interrupted});
+    if(url === '/sessions/sid/resume') return {ok:true, status:202, json:async () => ({hosted_id:'h-1', job_id:'j-9'})};
+    if(url === '/sessions/sid/dismiss-interrupted') return response({ok:true});
+    return response({});
+  });
+  b.context.setTimeout = () => 0;
+  b.context.clearTimeout = () => {};
+  // 沙箱去掉了启动时的 load()，navigate 自身不拉列表：先 load 再进项目列表
+  b.run('load(); navigate({project:"/p",session:null,new:false})');
+  await flush();
+  assert.match(b.node('sessioncards').innerHTML, /chip interrupted[^>]*>被中断/);
+  b.run('view={project:"/p",session:"sid",new:false}; renderConversation("sid",true)');
+  await flush();
+  const banner = b.node('interruptedbox').innerHTML;
+  assert.match(banner, /没跑完/);
+  assert.match(banner, /跑到一半的活/);
+  assert.match(banner, /id="resumebtn"/);
+  assert.match(banner, /id="dismissintbtn"/);
+  b.node('resumebtn').click();
+  await flush();
+  assert.ok(calls.some(c => c[0] === '/sessions/sid/resume' && c[1] === 'POST'));
+  assert.match(b.node('sendst').textContent, /已重新托管/);
+  assert.equal(b.node('interruptedbox').innerHTML, '', '续跑后横幅消失');
+  b.run(`renderInterrupted({id:"sid",interrupted:${JSON.stringify(interrupted)}})`);
+  b.node('dismissintbtn').click();
+  await flush();
+  assert.ok(calls.some(c => c[0] === '/sessions/sid/dismiss-interrupted' && c[1] === 'POST'));
+  assert.equal(b.node('interruptedbox').innerHTML, '');
+  b.run('renderInterrupted({id:"sid",interrupted:null})');
+  assert.equal(b.node('interruptedbox').innerHTML, '', '没有被打断的回合时不显示横幅');
+  assert.match(html, /<div id="interruptedbox"><\/div>\s*<div id="interactions"><\/div>/);
+});
+
+test('续跑：请求进行中按钮禁用且跨重画保留，失败时横幅保留并写明原因', async () => {
+  const interrupted = {started_at:1730000000, prompt:'跑到一半的活', approval:'full', effort:null, model:'opus'};
+  let finishResume = null, dismissFails = true;
+  const b = boot(async url => {
+    if(url === '/sessions/sid/resume') return new Promise(resolve => { finishResume = resolve; });
+    if(url === '/sessions/sid/dismiss-interrupted')
+      return dismissFails ? {ok:false, status:500, json:async () => ({error:'会话目录已不存在'})} : response({ok:true});
+    return response({});
+  });
+  b.context.setTimeout = () => 0;
+  b.context.clearTimeout = () => {};
+  b.run('curPanel={type:"conv",key:"sid"}; convState.id="sid"; convState.detail={id:"sid",interrupted:'
+    + JSON.stringify(interrupted) + '}; renderInterrupted(convState.detail)');
+  b.node('resumebtn').click();
+  await flush();
+  assert.equal(typeof finishResume, 'function', '续跑请求已发出且尚未返回');
+  assert.equal(b.node('resumebtn').disabled, true);
+  b.run('renderInterrupted(convState.detail)');   // 轮询在请求返回前重画横幅
+  assert.match(b.node('interruptedbox').innerHTML, /id="resumebtn" disabled/, '重画后按钮仍禁用，不能再点一次');
+  finishResume({ok:false, status:500, json:async () => ({error:'启动失败'})});
+  await flush();
+  assert.match(b.node('sendst').textContent, /续跑失败: 启动失败/, '失败原因写进状态行');
+  const failed = b.node('interruptedbox').innerHTML;
+  assert.match(failed, /跑到一半的活/, '续跑失败时横幅保留');
+  assert.match(failed, /class="terror">续跑失败: 启动失败</, '状态行提示会被任务状态覆盖，原因同时写进横幅');
+  assert.doesNotMatch(failed, / disabled/, '失败后按钮恢复可点');
+  b.node('dismissintbtn').click();
+  await flush();
+  assert.match(b.node('interruptedbox').innerHTML, /忽略失败: 会话目录已不存在</);
+  dismissFails = false;
+  b.node('dismissintbtn').click();
+  await flush();
+  assert.equal(b.node('interruptedbox').innerHTML, '', '忽略成功后横幅消失');
+  assert.equal(b.run('interruptedBusy.size + interruptedErrors.size'), 0, '不残留进行中标记与旧错误');
+});
