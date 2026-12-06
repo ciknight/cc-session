@@ -2065,14 +2065,16 @@ class Monitor:
         return config.CLAUDE_DIR / "claude-sessions" / "usage-history.json"
 
     def _load_usage_history(self):
-        """已并入历史的转录路径与汇总行：{"merged": set, "rows": dict}。
+        """已并入历史的转录路径、汇总行与项目根：
+        {"merged": set, "rows": dict, "projects": set[str]}。
 
         rows 的键是 (日期, 模型, 项目)，值是 [input, output, cache_read, cache_creation,
-        messages]。文件不存在或损坏时返回空的；加载成功后留在内存里。
+        messages]；projects 是并入过的会话的项目根（没有这个键的旧文件按空集读，下次
+        写入补上）。文件不存在或损坏时返回空的；加载成功后留在内存里。
         """
         if self._usage_history is not None:
             return self._usage_history
-        merged, rows = set(), {}
+        merged, rows, projects = set(), {}, set()
         try:
             data = json.loads(self._usage_history_path().read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -2081,6 +2083,9 @@ class Monitor:
             paths = data.get("merged")
             if isinstance(paths, list):
                 merged = {p for p in paths if isinstance(p, str) and p}
+            known = data.get("projects")
+            if isinstance(known, list):
+                projects = {p for p in known if isinstance(p, str) and p}
             items = data.get("rows")
             if isinstance(items, list):
                 for item in items:
@@ -2091,7 +2096,7 @@ class Monitor:
                     row = rows.setdefault(tuple(item[:3]), [0, 0, 0, 0, 0])
                     for i in range(5):
                         row[i] += item[3 + i]
-        history = {"merged": merged, "rows": rows}
+        history = {"merged": merged, "rows": rows, "projects": projects}
         if data is not None:
             self._usage_history = history
         return history
@@ -2103,9 +2108,15 @@ class Monitor:
         已经在父会话的子代理转录里）；其余条目并进主转录的桶、名下子代理转录的桶与
         未封口的那条消息。历史文件记着已并入的路径，同一条只并一次；原子写入，失败
         只记一行日志、不抛出（条目留在缓存里，下次启动再并）。
+
+        项目归并与在线会话同一套规则，但参与归并的是在线会话、本批全部条目与历史里
+        记下的项目根（文件的 projects），整批只算一次映射：祖先与子目录里的会话一起
+        被清理，或祖先早先被清理，子目录会话才认得出该归到哪一行。
         """
         history = self._load_usage_history()
-        merged, rows = set(history["merged"]), {k: list(v) for k, v in history["rows"].items()}
+        merged = set(history["merged"])
+        rows = {k: list(v) for k, v in history["rows"].items()}
+        known = set(history["projects"])
         fresh = []
         for key, entry in dead.items():
             if key not in merged and isinstance(entry, dict):
@@ -2113,19 +2124,30 @@ class Monitor:
                 fresh.append((key, entry))
         if not fresh:
             return True
+
+        def root_of(entry):
+            """条目所属会话的项目根；子代理会话自己的条目与没有 cwd 的不算。"""
+            state = entry.get("session")
+            cwd = state.get("cwd") if isinstance(state, dict) else None
+            return util.project_root(cwd) if isinstance(cwd, str) and cwd else None
+
+        for key, entry in fresh:
+            if Path(key).parent.name != "subagents":
+                root = root_of(entry)
+                if root:
+                    known.add(root)
+        pmap = {}
+        if known:
+            with self.lock:
+                pmap = self.project_map(known)
         for key, entry in fresh:
             if Path(key).parent.name == "subagents":
                 continue
             state = entry.get("session")
             if not isinstance(state, dict):
                 continue
-            cwd = state.get("cwd")
-            root = util.project_root(cwd) if isinstance(cwd, str) and cwd else None
-            project = None
-            if root:
-                # 与在线会话同一套归并规则：子目录里的会话归到祖先项目，清理前后落在同一行
-                with self.lock:
-                    project = self.project_map([root]).get(root)
+            root = root_of(entry)
+            project = pmap.get(root) if root else None
             project = str(project or root or Path(key).parent.name)
             pairs = list(usage.buckets_from_list(state.get("usage_buckets")).items())
             for au in usage.AgentUsage.from_list(state.get("agent_usage")).values():
@@ -2138,7 +2160,7 @@ class Monitor:
                 row = rows.setdefault((day or "?", model, project), [0, 0, 0, 0, 0])
                 for i in range(5):
                     row[i] += vals[i]
-        payload = {"version": 1, "merged": sorted(merged),
+        payload = {"version": 1, "merged": sorted(merged), "projects": sorted(known),
                    "rows": [[*key, *vals] for key, vals in sorted(rows.items())]}
         path = self._usage_history_path()
         temp = None
@@ -2159,7 +2181,7 @@ class Monitor:
                     os.unlink(temp)
                 except OSError:
                     pass
-        self._usage_history = {"merged": merged, "rows": rows}
+        self._usage_history = {"merged": merged, "rows": rows, "projects": known}
         return True
 
     def usage_report(self, days=None):

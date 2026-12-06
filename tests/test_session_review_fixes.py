@@ -1,4 +1,7 @@
-"""会话审查后的后端修复：续跑记录放回、清理后的用量按同一批与历史里的项目归并。"""
+"""会话审查后的后端修复：续跑记录放回、清理后的用量按同一批与历史里的项目归并。
+
+实时输出跳读时重置解码器的用例在 tests/test_tool_tasks.py。
+"""
 import json
 import subprocess
 import sys
@@ -152,6 +155,76 @@ class ResumeSourceTests(unittest.TestCase):
         gate.set()
         self.assertEqual(job["status"], "cancelled")
         self.assertEqual(self.record()["prompt"], "cut")
+
+
+class UsageHistoryProjectTests(unittest.TestCase):
+    """祖先与子目录会话的转录被清理后，并进历史时仍落在同一行。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        patcher = patch.object(config, "CLAUDE_DIR", self.root / "config")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.mon = monitor.Monitor(600)
+        self.big, self.web = str(self.root / "big"), str(self.root / "big" / "web")
+        for folder in (self.root / "projects" / "p" / name for name in ("big", "web")):
+            folder.mkdir(parents=True, exist_ok=True)
+        self.path_a = str(self.root / "projects" / "p" / "big" / "a.jsonl")
+        self.path_b = str(self.root / "projects" / "p" / "web" / "b.jsonl")
+
+    @staticmethod
+    def dead(cwd, count):
+        """一条"转录已被清理"的缓存条目：某天某模型 count 条消息（模型占位同历史用例里的 ?）。"""
+        return {"session": {"cwd": cwd,
+                            "usage_buckets": [["2026-12-01|?", 1, 1, 0, 0, count]]}}
+
+    def write_history(self, **extra):
+        path = self.mon._usage_history_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"version": 1, "merged": [], "rows": [], **extra}),
+                        encoding="utf-8")
+
+    def test_cleaned_ancestor_and_subdir_sessions_stay_in_one_row(self):
+        dead = {self.path_a: self.dead(self.big, 10), self.path_b: self.dead(self.web, 10)}
+        self.assertTrue(self.mon._archive_dead_usage(dead))
+        rows = {r["project"]: r for r in self.mon.usage_report()["projects"]}
+        self.assertEqual(list(rows), [self.big])
+        self.assertEqual(rows[self.big]["messages"], 20)
+
+    def test_projects_known_from_history_merge_later_batches(self):
+        # 第一次运行只清理祖先；第二次运行（新的 Monitor，同一个配置目录）才清理子目录会话
+        self.assertTrue(self.mon._archive_dead_usage({self.path_a: self.dead(self.big, 10)}))
+        mon2 = monitor.Monitor(600)
+        self.assertTrue(mon2._archive_dead_usage({self.path_b: self.dead(self.web, 10)}))
+        rows = {r["project"]: r for r in mon2.usage_report()["projects"]}
+        self.assertEqual(list(rows), [self.big])
+        self.assertEqual(rows[self.big]["messages"], 20)
+
+    def test_history_without_projects_key_still_loads(self):
+        # 旧文件没有 projects：按空集读，下次写入补上
+        path = self.mon._usage_history_path()
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"version": 1, "merged": [], "rows": [
+            ["2026-11-30", "?", "old", 5, 1, 0, 0, 1]]}), encoding="utf-8")
+        self.assertEqual(self.mon._load_usage_history()["projects"], set())
+        self.assertTrue(self.mon._archive_dead_usage({self.path_a: self.dead(self.big, 10)}))
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["projects"], [self.big])
+        self.assertEqual(saved["rows"], [["2026-11-30", "?", "old", 5, 1, 0, 0, 1],
+                                         ["2026-12-01", "?", self.big, 1, 1, 0, 0, 10]])
+
+    def test_history_with_malformed_projects_keeps_only_real_paths(self):
+        for value, expected in (("big", set()), ({"big": True}, set()),
+                               (["big", "", 3, None], {"big"})):
+            self.write_history(projects=value)
+            history = monitor.Monitor(600)._load_usage_history()
+            self.assertEqual(history["projects"], expected, value)
+        self.write_history(projects="big")
+        self.assertTrue(self.mon._archive_dead_usage({self.path_b: self.dead(self.web, 10)}))
+        saved = json.loads(self.mon._usage_history_path().read_text(encoding="utf-8"))
+        self.assertEqual(saved["projects"], [self.web])
 
 
 if __name__ == "__main__":
