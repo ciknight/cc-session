@@ -111,6 +111,8 @@ class Monitor:
         self._usage_history = None
         # 并入历史失败的已清理条目：随扫描缓存一起落盘，下次启动再并（否则首轮落盘就把它们丢掉）
         self._unarchived_usage = {}
+        # 本次运行是否已经检查过"转录被清理"的缓存条目（只在首轮扫描结束后做一次）
+        self._usage_archive_checked = False
         self.shutdown_event = threading.Event()
         # 定时睡眠：内存态 threading.Timer，服务重启不恢复
         self.sleep_timer_lock = threading.Lock()
@@ -244,14 +246,16 @@ class Monitor:
                 best[s.id] = s
         return [s for s in best.values() if include_subagents or not s.is_subagent]
 
-    def project_map(self):
+    def project_map(self, extra=()):
         """会话 cwd -> 归并后的项目根目录。
 
         先剥掉 worktree 后缀，再把子目录里的会话归并到最外层的
         祖先项目（即本身也有会话的最短祖先路径），
         如 <proj>/web -> <proj>、<proj>/desktop_app -> <proj>。
+        extra 是不在会话表里、也要一起参与归并的 cwd（如已被清理的会话）。
         """
         cwds = {util.project_root(s.cwd) for s in self.sessions.values() if s.cwd}
+        cwds |= {util.project_root(c) for c in extra if c}
         norm = {c: c.replace("\\", "/").rstrip("/").lower() for c in cwds}
 
         def root_of(cwd):
@@ -1272,23 +1276,37 @@ class Monitor:
                 print(f"[scan-cache] {self.scan_cache.error}", flush=True)
             else:
                 print(f"[scan-cache] 已加载 {len(self.scan_cache_entries)} 个会话状态", flush=True)
-            # 转录文件已经不在（Claude 默认 30 天后清理）的条目：把用量桶并进历史文件后
-            # 从缓存里摘掉，汇总数字留在 /usage 里。并入失败时条目留着，下次启动再并
-            dead = {}
-            for key, entry in self.scan_cache_entries.items():
-                try:
-                    Path(key).stat()
-                except FileNotFoundError:
-                    dead[key] = entry
-                except (OSError, ValueError):
-                    pass          # 暂时读不了（路径过长/无权限）：不当成已清理
-            if dead and self._archive_dead_usage(dead):
-                for key in dead:
-                    self.scan_cache_entries.pop(key, None)
-                self.cache_dirty = True
-            else:
-                self._unarchived_usage.update(dead)
         return self.scan_cache_entries
+
+    def _archive_cleaned_transcripts(self):
+        """转录文件已经不在（Claude 默认 30 天后清理）的缓存条目：把用量桶并进历史文件后
+        从缓存里摘掉，汇总数字留在 /usage 里。并入失败时条目留着，下次启动再并。
+
+        只在首轮扫描结束后做一次：这时在线会话都已登记，被清理的会话能按与它们相同的
+        规则归并项目（子目录里的会话归到祖先项目），清理前后落在同一行。
+        项目目录本身都不在的（盘没挂上、目录被整体挪走）不算清理——文件回来后会被
+        重新扫描，并进历史就重复了；这类条目既不并也不留，随下次落盘自然丢掉。
+        """
+        if self._usage_archive_checked:
+            return
+        self._usage_archive_checked = True
+        dead = {}
+        for key, entry in (self.scan_cache_entries or {}).items():
+            try:
+                Path(key).stat()
+            except FileNotFoundError:
+                if Path(key).parent.exists():
+                    dead[key] = entry
+            except (OSError, ValueError):
+                pass          # 暂时读不了（路径过长/无权限）：不当成已清理
+        if not dead:
+            return
+        if self._archive_dead_usage(dead):
+            for key in dead:
+                self.scan_cache_entries.pop(key, None)
+            self.cache_dirty = True
+        else:
+            self._unarchived_usage.update(dead)
 
     @staticmethod
     def _read_tail(path, offset):
@@ -1475,6 +1493,7 @@ class Monitor:
             else:
                 parent_id, sid = None, path.stem
             self._scan_path(path, sid, parent_id, is_subagent)
+        self._archive_cleaned_transcripts()
         if self._merge_task_dirs():
             self.cache_dirty = True
         self._refresh_liveness()
@@ -1974,8 +1993,13 @@ class Monitor:
             if not isinstance(state, dict):
                 continue
             cwd = state.get("cwd")
-            project = util.project_root(cwd) if isinstance(cwd, str) and cwd else None
-            project = str(project or Path(key).parent.name)
+            root = util.project_root(cwd) if isinstance(cwd, str) and cwd else None
+            project = None
+            if root:
+                # 与在线会话同一套归并规则：子目录里的会话归到祖先项目，清理前后落在同一行
+                with self.lock:
+                    project = self.project_map([root]).get(root)
+            project = str(project or root or Path(key).parent.name)
             pairs = list(usage.buckets_from_list(state.get("usage_buckets")).items())
             for au in usage.AgentUsage.from_list(state.get("agent_usage")).values():
                 pairs.extend(au.buckets.items())

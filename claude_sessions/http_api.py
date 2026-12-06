@@ -151,8 +151,10 @@ def make_handler(mon, refresh_interval):
                 data["keep_awake_supported"] = system.keep_awake_supported()
                 data["orphans"] = mon.orphans.list()
                 return self._json(data)
-            if u.path == "/usage":
-                # 按天、模型、项目汇总用量；days 是 1–365 的整数，不是就当没给（全部）
+            if u.path == "/usage/stats":
+                # 按天、模型、项目汇总用量；days 是 1–365 的整数，不是就当没给（全部）。
+                # 接口放在子路径上：/usage 本身是看板页面（直接打开、刷新要回模板），
+                # 同一路径不能既是页面又是 JSON
                 raw = parse_qs(u.query).get("days", [None])[0]
                 try:
                     days = int(raw) if raw is not None else None

@@ -4319,7 +4319,8 @@ async function loadUsage(){
   const box = document.getElementById("usage");
   if(box && box.classList) box.classList.add("is-loading");   // 重新取数时保留内容、降低不透明度
   try{
-    const r = await fetchT("/usage" + (range === "all" ? "" : "?days=" + range));
+    // 接口在子路径上：/usage 本身是看板页面（刷新、直链回模板）
+    const r = await fetchT("/usage/stats" + (range === "all" ? "" : "?days=" + range));
     let data = null;
     try{ data = await r.json(); }catch(e){}
     if(!r.ok || !data || data.error)

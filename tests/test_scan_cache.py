@@ -956,8 +956,9 @@ class ScanCacheTests(unittest.TestCase):
             mon.scan_once()
             mon.save_scan_cache()
             before = mon.usage_report()
-            # Claude 清理了转录（连同子代理目录）：缓存条目还在
-            shutil.rmtree(self.proj)
+            # Claude 清理了转录（连同子代理目录；项目目录本身还在）：缓存条目还在
+            shutil.rmtree(self.transcript.parent / "sid-1")
+            self.transcript.unlink()
             for _ in range(2):                      # 之后每次启动都只并一次
                 again = monitor.Monitor(600)
                 again.scan_once()
@@ -973,7 +974,7 @@ class ScanCacheTests(unittest.TestCase):
         self.write([self.user_line("hello"), self.legacy_line("m1", "a", 1_700_000_001)])
         with patch.object(usage.time, "localtime", time.gmtime):
             monitor.Monitor(600).scan_once()
-        shutil.rmtree(self.proj)
+        self.transcript.unlink()
         blocked = self.root / "blocked"            # 历史文件的目录被一个同名文件占住：写不进去
         blocked.write_text("not a directory", encoding="utf-8")
         log = io.StringIO()
@@ -993,6 +994,48 @@ class ScanCacheTests(unittest.TestCase):
         self.assertEqual(history["merged"], [str(self.transcript)])
         self.assertEqual(history["rows"], [["2023-11-14", "?", "p1", 10, 2, 30, 0, 1]])
         self.assertEqual(list(json.loads(self.cache_path.read_text(encoding="utf-8"))["files"]), [])
+
+    def test_cleaned_session_stays_in_the_merged_project_row(self):
+        # 子目录里的会话在线时归并到祖先项目：被清理后也要落在同一行，而不是换成自己的目录名
+        root, sub = str(self.root / "big"), str(self.root / "big" / "web")
+        self.write([dict(self.user_line("hello"), cwd=root), self.legacy_line("m1", "a", 1_700_000_001)])
+        other = self.proj / "sid-2.jsonl"
+        other.write_text(self.encoded(dict(self.user_line("hi"), cwd=sub)) + self.encoded(
+            self.legacy_line("n1", "b", 1_700_000_001)), encoding="utf-8")
+        with patch.object(usage.time, "localtime", time.gmtime):
+            mon = monitor.Monitor(600)
+            mon.usage_recount_inline = True
+            mon.scan_once()
+            mon.save_scan_cache()
+            live = mon.usage_report()["projects"]
+            other.unlink()                          # 只清理了子目录那个会话的转录
+            again = monitor.Monitor(600)
+            again.scan_once()
+            after = again.usage_report()["projects"]
+        self.assertEqual([(r["project"], r["input"]) for r in live], [(root, 20)], "在线时归并到祖先项目")
+        self.assertEqual([(r["project"], r["input"]) for r in after], [(root, 20)], "清理后仍在同一行")
+
+    def test_transcripts_on_an_unavailable_drive_are_not_archived(self):
+        self.write([self.user_line("hello"), self.legacy_line("m1", "a", 1_700_000_001)])
+        with patch.object(usage.time, "localtime", time.gmtime):
+            mon = monitor.Monitor(600)
+            mon.usage_recount_inline = True
+            mon.scan_once()
+            mon.save_scan_cache()
+            content = self.transcript.read_bytes()
+            shutil.rmtree(self.proj.parent)         # 整个 projects 目录暂时不可见（盘没挂上）
+            again = monitor.Monitor(600)
+            again.scan_once()
+            self.assertFalse((self.cache_path.parent / "usage-history.json").exists(),
+                             "项目目录本身都不在：不算清理")
+            saved = json.loads(self.cache_path.read_text(encoding="utf-8"))["files"]
+            self.assertIn(str(self.transcript), saved, "缓存条目原样留着")
+            self.proj.mkdir(parents=True)
+            self.transcript.write_bytes(content)    # 盘回来了：沿用缓存，不重复计
+            again.scan_once()
+            report = again.usage_report()
+        self.assertEqual([(r["day"], r["input"]) for r in report["days"]], [("2023-11-14", 10)])
+        self.assertFalse((self.cache_path.parent / "usage-history.json").exists())
 
 
 class ScanLockTests(unittest.TestCase):

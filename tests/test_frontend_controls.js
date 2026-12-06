@@ -3729,7 +3729,7 @@ test('用量面板：概览、图例与三张表', async () => {
   b.context.clearTimeout = () => {};
   b.run('navigate({usage:true,project:null,session:null,new:false})');
   await flush();
-  assert.deepEqual(calls, ['/usage?days=14'], '默认取最近 14 天');
+  assert.deepEqual(calls, ['/usage/stats?days=14'], '默认取最近 14 天');
   const markup = b.node('main').innerHTML;
   assert.match(markup, /<section class="usage" id="usage">/);
   assert.match(markup, /<span>命中率<\/span><b>19%<\/b>/, '30 ÷ (100 + 30 + 30)');
@@ -3779,12 +3779,12 @@ test('用量面板：切换时间范围会重新取数并记住', async () => {
   b.context.clearTimeout = () => {};
   b.run('navigate({usage:true,project:null,session:null,new:false})');
   await flush();
-  assert.deepEqual(calls, ['/usage?days=30'], '沿用上次选的范围');
+  assert.deepEqual(calls, ['/usage/stats?days=30'], '沿用上次选的范围');
   assert.equal(b.node('usrange').value, '30');
   b.node('usrange').value = 'all';
   b.node('usrange').onchange();
   await flush();
-  assert.equal(calls[1], '/usage', '全部不加参数');
+  assert.equal(calls[1], '/usage/stats', '全部不加参数');
   assert.equal(b.run('usageRange'), 'all');
   assert.equal(store.usage_range, 'all', '记住选择');
   assert.match(b.node('main').innerHTML, /<option value="all" selected>/);

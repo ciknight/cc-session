@@ -292,7 +292,7 @@ class ManagementAPITests(unittest.TestCase):
         self.assertIn(b"Bad request version", data)
 
     def test_spa_route_serves_index_html(self):
-        for path in ("/", "/p/demo%5Cproject", "/pending", "/hosted"):
+        for path in ("/", "/p/demo%5Cproject", "/pending", "/hosted", "/usage"):
             response = self.request(path)
             self.assertEqual(response.headers.get_content_type(), "text/html")
             self.assertIn("Claude Sessions", response.read().decode("utf-8"))
@@ -963,6 +963,17 @@ class ManagementAPITests(unittest.TestCase):
         self.assertEqual(result['swap_total'], 2 * 2**30)
         self.assertGreaterEqual(result['uptime'], 3599)
         self.assertTrue(result['hostname'])
+
+    def test_usage_stats_endpoint_passes_days_and_treats_bad_days_as_all(self):
+        with patch.object(self.mon, "usage_report", return_value={"days": []}) as report:
+            json.load(self.request("/usage/stats?days=14"))
+            report.assert_called_once_with(14)
+            report.reset_mock()
+            json.load(self.request("/usage/stats?days=abc"))
+            report.assert_called_once_with(None)
+            report.reset_mock()
+            json.load(self.request("/usage/stats"))
+            report.assert_called_once_with(None)
 
     def test_system_endpoint_handles_edge_cases(self):
         edge = SimpleNamespace(
