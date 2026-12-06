@@ -80,7 +80,7 @@ uv run monitor.py --host 0.0.0.0 --port 8765
 | --- | --- | --- |
 | **Monitor** | Watching sessions already running in terminals | Incrementally reads Claude Code transcript files without changing them. |
 | **One-shot messaging** | Occasional browser follow-ups | Runs one `claude -p --resume` turn per message, with per-session queuing. |
-| **Hosted session** | Long-running, interactive work | Keeps a persistent Claude process alive for streaming, queued messages, approvals, and live control; follow-ups sent while busy go straight to the CLI and are absorbed between tool rounds. |
+| **Hosted session** | Long-running, interactive work | Keeps a persistent Claude process alive for streaming (including the live tail of a running command's output), queued messages, approvals, and live control; follow-ups sent while busy go straight to the CLI and are absorbed between tool rounds. |
 
 When hosting an existing session, exit its terminal process first so two processes do not write to the same conversation.
 Mid-turn absorption of follow-ups relies on a recent Claude Code CLI; older versions fall back to the CLI's own queue and still work.
@@ -131,7 +131,7 @@ The dashboard is only one client of the service. You can use the same live data 
 | Endpoint | Purpose |
 | --- | --- |
 | `GET /sessions` | List session summaries; use `?full=1` for details or `?include_subagents=1` to load subagents. |
-| `GET /sessions/<id>` | Get one session, including tasks, subagents, interactions, and hosted state. |
+| `GET /sessions/<id>` | Get one session, including tasks, subagents, interactions, hosted state, and the live output of running commands (`live_outputs`). |
 | `GET /sessions/<id>/messages` | Read paginated conversation messages (`limit`, `before`, `from`). |
 | `GET /events` | Subscribe to the SSE stream; `?session=<id>` filters to one session. |
 | `GET /interactions` | List pending permission and question interactions. |

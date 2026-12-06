@@ -61,6 +61,10 @@ hook 子命令（由托管进程的内联 --settings 调用，不面向用户）
   acceptEdits 自动放行文件修改；超时（--permission-timeout，默认 1800 秒）自动拒绝。
   服务在回合没跑完时退出：重启后该会话标"被中断"，POST /sessions/<id>/resume 一键重新托管续跑。
   ExitPlanMode 显示计划卡片；AskUserQuestion 通过 PreToolUse hook 在网页回答。
+  命令执行期间网页实时显示输出末尾：stdout 的 system/task_started → 跟读任务输出文件 →
+  transient 事件 tool_output；详情接口与会话快照带 live_outputs。
+  Windows 上没给 CLAUDE_CODE_GIT_BASH_PATH 时，服务从 PATH 推导 Git Bash 并带给子进程
+  （命令行只认默认安装位置，Git 装在别处时托管会话会少掉 Bash 工具）。
   注意: 要托管已有会话，先在终端里把它退出，避免两个进程同时写一个会话。
 
 接口无鉴权，发消息/托管可远程执行 claude，请只在可信网络内暴露。

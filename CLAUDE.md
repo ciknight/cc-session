@@ -37,6 +37,7 @@ uv run monitor.py --webhook http://localhost:3000/hook
 - `interactions.py` — `Interaction` 与审批预览；`system.py` — 系统采样、电源与推迟睡眠；
   `orphans.py` — 托管残留进程观察；`commands.py` — slash 命令扫描；
   `turn_ledger.py` — 正在执行的托管回合登记表（原子写、宽松加载）；
+  `tool_tasks.py` — 托管命令的实时输出：跟着命令行写的任务输出文件读末尾；
   `prompts.py` — 常用提示词模板的服务端 JSON 存储（原子写、mtime 自动重载、数量/长度/字符校验）；
   `fileview.py` — 文件预览的分类、文本解码（BOM/UTF-16 启发 → utf-8 → gb18030 回退）与单段 Range 解析；
   `util.py` — 纯工具函数；`config.py` — 路径与可调常量；
@@ -260,7 +261,11 @@ uv run monitor.py --webhook http://localhost:3000/hook
   （shim 同目录 → PATH → `~/.local/bin/claude.exe`），显式 `--claude-bin` 保持原样并告警；
   `.cmd/.bat` 只能经 cmd.exe 执行、参数会被二次解析且超时只杀到 cmd.exe。子进程统一用
   `util.child_env` 去掉 `CLAUDECODE`、父会话 id、消息 socket/token 等变量，
-  保留 `ANTHROPIC_*`、代理等用户配置，并把 `PWD` 对齐到 `cwd`。
+  保留 `ANTHROPIC_*`、代理等用户配置，并把 `PWD` 对齐到 `cwd`。Windows 上没给
+  `CLAUDE_CODE_GIT_BASH_PATH` 时从 PATH 推导 Git Bash（`util.git_bash_from_path`：逐个试 PATH 上的
+  `git.exe`，向上找含 `cmd`/`mingw64`/`usr` 的 Git 根目录，取根下的 `bin\bash.exe`）并带上——
+  命令行只认默认安装位置或 PATH 上第一个 git.exe 所在的 Git 目录，Git 装在别处、或从 Git Bash
+  窗口启动服务（`mingw64\bin` 排在 `cmd` 前面）时托管会话会悄悄少掉 Bash 工具；推不出来就不带。
 - **托管审批**：五档 `full`（全部允许，**默认，服务自动放行**）/ `ask`（询问）/ `auto`（自动）/
   `plan`（只读规划）/ `acceptEdits`（自动改文件），持久化在 `~/.claude/claude-sessions/approvals.json`；
   已有明确保存的模式优先，新建对话框里选的非默认档在 init 后绑定成会话偏好。档位与命令行权限
@@ -375,8 +380,20 @@ uv run monitor.py --webhook http://localhost:3000/hook
   思考与工具调用通过 transient `stream_part` 事件（start/delta/done，按 id 幂等）在网页
   底部预览，思考结束约 1 秒后自动折叠，工具参数在 `content_block_stop` 后一次性展示
   （不播半截 JSON，官方 Claude Code 同样等参数完整）；转录落盘后前端按 `tool_use_id` /
-  思考文本对账移除预览。stream-json 没有工具执行输出（Bash stdout）的增量帧，
-  结果仍由转录轮询一次性补上。
+  思考文本对账移除预览。
+- **命令的实时输出**：stream-json 没有工具执行输出的增量帧，但命令行开始执行一条命令时发
+  `system/task_started`（带 `task_id` 与 `tool_use_id`，比工具调用晚两三秒），执行期间把输出
+  实时写进 `<CLAUDE_CODE_TMPDIR 或系统临时目录>/claude/<项目哈希>/<会话 id>/tasks/<task_id>.output`，
+  结束时发 `system/task_notification`（后台任务另有 `task_updated`，其终态不一定伴随
+  notification；前台命令结束后输出文件被清掉）。`tool_tasks.ToolTaskTracker` 每个托管进程一个：
+  只跟 `task_type` 缺省或为 `local_bash` 的任务，一个跟读线程每 0.5 秒只读新增字节、每个任务只留
+  末尾 8192 字符，文本变化时以 transient `tool_output` 发**累计末尾**（每任务最多每秒 2 次；字段
+  `{hosted, job, tool_use_id, task_id, name, input, description, background, text, bytes, lines, done,
+  status}`）；结束帧补读一次再发 `done`，回合结束丢弃该回合还没结束的任务，进程退出停线程。
+  解码先按 UTF-8 严格解，到出错位置只解出过 ASCII 就改用 gb18030；去掉 ANSI 转义序列。
+  找不到输出文件（10 秒内）就安静放弃。详情接口与会话级 SSE 快照带 `live_outputs`（登记中的
+  任务，每项同事件），中途打开页面、SSE 断开时靠它兜底；`Hosted.info()` 的 `live_tasks` 是数量。
+  终端里跑的会话没有 stdout 可听，不覆盖；子代理内部的命令不在主进程的输出流里。
 - **网页问答**：托管启动时用内联 `--settings` 注册 AskUserQuestion 的 PreToolUse hook，
   command 为 `python monitor.py hook --port <port> --token <token>`；
   `/hook/PreToolUse` 只接受回环地址和每次启动随机生成的令牌。若用户已通过
@@ -387,7 +404,14 @@ uv run monitor.py --webhook http://localhost:3000/hook
   托管限流状态在会话卡片/头部显示 chip（`resets_at` 过期自动隐藏）；`/clear` 后收到
   `hosted_session_switched`，等新会话被扫描进列表再自动切换视图。
   对话只加载最近 100 条，消息列表顶部按钮加载更早；`cursor` 记录已加载末尾，
-  服务端前插旧块时用响应里的 `shift` 调整，避免增量漏消息。
+  服务端前插旧块时用响应里的 `shift` 调整，避免增量漏消息。同面板刷新**有新消息到达时**会连同
+  它前面的 20 条一起重取、用服务端的当前版本替换本地：工具结果是事后合并进同一条消息的（长命令
+  尤其明显），只追加新消息的话已加载的那条工具消息永远补不上结果，回合一结束卡片就停在
+  “待结果”；没有新消息时不发这个请求，日常轮询的流量不变。
+正在执行的命令有一张实时输出卡（`applyToolOutput`，挂在同 `tool_use_id` 的流式预览块上，没有就
+自建）：累计末尾只前进不回退，输出块限高内部滚动、贴底时跟底；`tool_use` 行在命令执行期间
+就已落盘，所以**命令结束后**才与转录对账。详情与快照的 `live_outputs` 只增不删，唯一的例外是
+比本地条目更新的列表里连续两次没有它就标成已结束（SSE 断线期间错过了结束事件）。
 - **通知与连接健康**：SSE 慢消费者队列满时标记 `overflowed` 并断开连接（不再静默丢事件），
   客户端重连走 `snapshot` 全量对账；keepalive 为无 id 事件帧（15 秒，游标粘性不受影响），
   前端看门狗 90 秒无帧重建连接、回前台 45 秒检查（系统睡眠/网络切换造成的假死无错误事件），
