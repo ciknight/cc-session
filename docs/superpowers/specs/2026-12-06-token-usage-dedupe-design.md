@@ -143,7 +143,8 @@ Claude Code 把同一条 assistant 消息按 content block 写成多行转录，
 - 不做成本估算，不按天、模型、项目聚合（第 3 批"用量与缓存命中率面板"）。
 - 不改 `context_tokens` 的口径。
 - 不改子代理会话自身的 `user_msgs`/`assistant_msgs`（现状为 0，不在本批范围）。
-- 不把独立的子代理转录（`<parent>/subagents/agent-*.jsonl`）的用量并入父会话。实施时核对：
+- 独立的子代理转录（`<parent>/subagents/agent-*.jsonl`）的用量不在本批并入父会话。实施时核对：
   当前版本的 CLI 把子代理对话存成独立文件，本机 273 个主转录里没有内联的 sidechain 行，
-  `subagent_tokens` 只统计旧格式的内联行，在这批数据上恒为 0。
+  本批的 `subagent_tokens` 只统计旧格式的内联行、在这批数据上恒为 0。审查后已另行补上，
+  做法见 `2026-12-06-review-fixes-design.md`。
 - 不整体提升扫描缓存版本。

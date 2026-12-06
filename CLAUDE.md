@@ -221,13 +221,21 @@ uv run monitor.py --webhook http://localhost:3000/hook
 - **用量按消息去重**：Claude Code 把同一条 assistant 消息按 content block 写成多行、每行带一份
   相同的 `usage`，`handle_line` 按 `message.id` 只计一次（`claude_sessions/usage.py`；同一 id
   数值变大时只补差值，`<synthetic>` 与 `isApiErrorMessage` 不计，没有 id 的行各算一次），每个会话
-  只记最近 `config.USAGE_SEEN_LIMIT` 个 id 并随扫描缓存落盘。sidechain 行进 `subagent_tokens`，
-  `tokens` 只算主对话（子代理自身转录仍记在 `tokens`）；`assistant_msgs` 同样按消息计。当前版本的 CLI 把
-  子代理对话存成独立转录（`<parent>/subagents/agent-*.jsonl`），主转录里没有 sidechain 行，所以
-  `subagent_tokens` 通常为 0（独立子代理转录的用量尚未并入父会话）。
+  只记最近 `config.USAGE_SEEN_LIMIT` 个 id 并随扫描缓存落盘。内联 sidechain 行进 `subagent_tokens`，
+  `tokens` 只算主对话（子代理自身转录仍记在 `tokens`）；`assistant_msgs` 同样按消息计。
+  当前版本的 CLI 把子代理对话存成独立转录（`<parent>/subagents/agent-*.jsonl`），主转录里没有
+  sidechain 行，所以另有**子代理转录并入父会话**：每份转录一个 `usage.AgentUsage`，挂在父会话的
+  `agent_usage` 上，对外 `subagent_tokens` = 内联行 + 全部子代理转录。落盘只有
+  `[offset, 四通道]`，offset 停在未封口消息的起点、该消息的用量不计入——重启后从 offset 重读即恢复，
+  不必保存 message.id。首次遇到的文件登记后台线程从头读完（与旧缓存重算共用线程和队列）；之后
+  父转录有新增或父会话 working 时每轮增量跟读，其余每 `config.AGENT_USAGE_SCAN_SECONDS` 看一次
+  目录；变短按截断重读，消失则丢弃；增量解析与首读结果都在 `usage_lock` 内写入。读失败的文件
+  只登记一次、不重试。
   旧缓存条目没有 `usage_v`：恢复后由后台线程把缓存 offset 之前的 usage 重算一遍一次性校正
-  （跨缓存边界的消息从增量里扣掉、尾部 id 并入 `usage_seen`），完成前 `save_scan_cache`
-  沿用旧条目，读取失败则直接标记版本以免条目被永久冻结；测试用 `usage_recount_inline` 同步执行。
+  （跨缓存边界的消息从增量里扣掉、尾部 id 并入 `usage_seen`；登记到应用之间 `usage_seen.hold`
+  为真、不淘汰），完成前 `save_scan_cache` 沿用旧条目；读失败且文件还在时重试
+  `USAGE_RECOUNT_ATTEMPTS` 次，仍失败或文件已不在才标记版本以免条目被永久冻结；
+  测试用 `usage_recount_inline` 同步执行。
 - **claude 进程启动**：Windows 上默认把 `claude` 解析到原生 `claude.exe`
   （shim 同目录 → PATH → `~/.local/bin/claude.exe`），显式 `--claude-bin` 保持原样并告警；
   `.cmd/.bat` 只能经 cmd.exe 执行、参数会被二次解析且超时只杀到 cmd.exe。子进程统一用
@@ -339,8 +347,10 @@ uv run monitor.py --webhook http://localhost:3000/hook
   后台不做定时重连。提醒（header 🔔 开关存 localStorage `notify`；权限在用户手势里申请，被拒或浏览器不支持时开关仍可开）
   只由实时 SSE 事件驱动，按页面是否可见分流：隐藏时发浏览器通知（需通知权限），可见时显示站内提示条
   （body 顶层 `#toasts`，宽屏右下角，窄屏横向撑满；会话视图里让到发送区及其上方状态胶囊之上、距其顶边
-  8px——位置按坐标算并在每次显示前重算，窄屏再叠加键盘高度；最多 3 条、6 秒消失、点击跳到对应会话，
-  可用高度不够时从最旧的起整条移除、顶部始终给会话头留出一块；
+  8px——位置按坐标算并在每次显示前重算，显示期间用 `ResizeObserver` 盯着发送区与状态胶囊，
+  尺寸一变就跟着变；窄屏再叠加键盘高度；最多 3 条、6 秒消失、点击跳到对应会话，
+  可用高度不够时从最旧的起整条移除（按布局位置量，入场位移不算）、顶部始终给会话头留出一块；
+  容器是 `aria-live="polite"` 的常驻播报区，只有新入场的提示条带 `role="status"`；
   正开着的会话不提示，关掉开关立即清空），两条通道共用短回合阈值与冷却（新回复 `turn_finished` /
   待审批 `interaction_pending` / 失败 `hosted_turn_done`、`remote_message_done`，
   按 kind+sid+id 5 秒冷却去重，覆盖两路重复投递），
