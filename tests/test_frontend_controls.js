@@ -3443,3 +3443,59 @@ test('降噪开关：会话头按钮切换、仅会话视图生效、偏好跨�
   assert.equal(store.quiet, '0');
   assert.ok(b.context.document.body.classList.contains('zen'), '关闭降噪不牵动沉浸');
 });
+
+test('提醒开关：开启不再因权限被拒而中止，页面隐藏仍需权限才发通知', async () => {
+  const store = {};
+  let asked = 0;
+  const Notification = {permission:'denied', requestPermission:async () => { asked++; return 'granted'; }};
+  const notes = [];
+  const b = boot(undefined, {Notification});
+  b.context.Notification = Notification;
+  b.context.alert = m => notes.push(m);
+  b.context.localStorage = {getItem:k => store[k] ?? null, setItem:(k,v) => {store[k] = String(v);}};
+  b.node('notifybtn').dispatchEvent({type:'click'});
+  await flush();
+  assert.equal(store.notify, '1', '开关先落盘');
+  assert.equal(asked, 0, '已被拒绝时不再申请');
+  assert.equal(notes.length, 1, '提示页面可见时仍有站内提示');
+  assert.equal(b.run('alertOn()'), true);
+  assert.equal(b.run('notifyOn()'), false, '没有权限就不发浏览器通知');
+  assert.equal(b.node('notifybtn').textContent, '🔔');
+  b.node('notifybtn').dispatchEvent({type:'click'});
+  await flush();
+  assert.equal(store.notify, '0');
+  assert.equal(b.run('alertOn()'), false);
+});
+
+test('站内提示：页面可见时走提示条，当前会话不提示；页面隐藏仍走浏览器通知', () => {
+  const store = {};
+  const created = [];
+  function Notification(title, opts){ created.push([title, opts.tag]); this.close = () => {}; }
+  Notification.permission = 'granted';
+  const b = boot(undefined, {Notification});
+  b.context.Notification = Notification;
+  b.context.localStorage = {getItem:k => store[k] ?? null, setItem:(k,v) => {store[k] = String(v);}};
+  store.notify = '1';
+  b.run('sessions=[{id:"a",title:"甲",project:"/p"},{id:"b",title:"乙",project:"/p"}]; toasts.length=0; notifyCooldown.clear(); ' +
+    'view={project:"/p",session:"a",new:false}');
+  const reply = (sid, n) => JSON.stringify({type:'turn_finished', session:sid, data:{id:'t'+n, last:'好了', duration:120}});
+  b.context.document.hidden = false;
+  b.run(`maybeNotify(${reply('a', 1)})`);
+  assert.equal(b.run('toasts.length'), 0, '正开着的会话不提示');
+  b.run(`maybeNotify(${reply('b', 2)})`);
+  assert.equal(b.run('toasts.length'), 1);
+  assert.equal(b.run('toasts[0].sid'), 'b');
+  assert.equal(b.run('toasts[0].kind'), 'reply');
+  assert.equal(created.length, 0, '页面可见时不发浏览器通知');
+  b.run(`maybeNotify(${JSON.stringify({type:'turn_finished', session:'b', data:{id:'short', last:'快', duration:5}})})`);
+  assert.equal(b.run('toasts.length'), 1, '短于阈值的回合不提示');
+  b.run(`maybeNotify(${reply('b', 2)})`);
+  assert.equal(b.run('toasts.length'), 1, '两路重复投递在 5 秒冷却内不重复');
+  b.context.document.hidden = true;
+  b.run(`maybeNotify(${reply('a', 3)})`);
+  assert.equal(created.length, 1, '页面隐藏时当前会话的事件仍发浏览器通知');
+  store.notify = '0';
+  b.context.document.hidden = false;
+  b.run(`maybeNotify(${reply('b', 4)})`);
+  assert.equal(b.run('toasts.length'), 1, '开关关闭时不提示');
+});

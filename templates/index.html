@@ -444,7 +444,7 @@ body.quiet .msg[data-qempty]{display:none}
           title="有权限请求等待审批，点击跳转">待审批 0</button>
   <span id="connbadge" class="chip pending" role="status" aria-live="polite" hidden>连接断开，重连中…</span>
   <span id="err"></span>
-  <button id="notifybtn" class="back" title="开启浏览器通知">🔕</button>
+  <button id="notifybtn" class="back" title="开启提醒（页面可见时显示站内提示，隐藏时发浏览器通知）">🔕</button>
   <button id="sysbtn" class="back" style="margin-left:auto" aria-label="系统状态与电源操作"
           title="系统状态与电源操作">🖥<span class="hdr-label"> 系统</span></button>
 </header>
@@ -1635,21 +1635,38 @@ function disconnectSessionSse(){
   updateConnBadge();
 }
 
-/* ---------- 浏览器通知 / 标题待办 / SSE 看门狗 ---------- */
-// 通知只由实时 SSE 事件驱动：页面隐藏时才发，正看着不打扰；
+/* ---------- 提醒（浏览器通知 / 站内提示条） / 标题待办 / SSE 看门狗 ---------- */
+// 提醒只由实时 SSE 事件驱动，按页面是否可见分流：隐藏时发浏览器通知（需通知权限），
+// 可见时显示站内提示条（正开着的会话不提示）；两条通道共用短回合阈值与冷却。
 // 重连对账（snapshot/轮询）不补发，系统睡眠期间错过的事件醒来后只更新看板与标题。
 // 无 Service Worker / 推送，不持有任何唤醒锁，系统睡眠行为不受影响。
 const notifyCooldown = new Map();   // 去重键 -> 上次通知毫秒（全局+单会话两路 SSE 会重复投递）
+// 提醒开关与浏览器通知权限解耦：权限被拒或浏览器不支持时开关仍可开，
+// 页面可见时的站内提示不需要权限
+function alertOn(){ return localStorage.getItem("notify") === "1"; }
 function notifyOn(){
-  return localStorage.getItem("notify") === "1" && window.Notification
-    && Notification.permission === "granted";
+  return alertOn() && !!window.Notification && Notification.permission === "granted";
+}
+// 站内提示条：内存数组，按时间顺序（最早到期在前），整段写入 body 顶层的 #toasts
+const toasts = [];                  // {key, kind: reply|approval|failed, sid, title, body, until}
+function pushToast(kind, sid, title, body, key){
+  toasts.push({key, kind, sid, title, body, until: Date.now() + 6000});
+  while(toasts.length > 3) toasts.shift();   // 最多叠 3 条，超出移除最旧的
 }
 function sessionDisplayName(sid){
   const s = sessions.find(x => x.id === sid);
   return (s && (s.alias || s.title)) || (s && s.cwd) || sid || "会话";
 }
+// 浏览器通知与提示条点击共用：跳到对应会话
+function openSessionFromAlert(sid){
+  if(window.focus) window.focus();
+  const s = sessions.find(x => x.id === sid);
+  navigate({project: s ? s.project : null, session: sid || null, new: false});
+}
 function maybeNotify(msg){
-  if(!msg || !msg.type || !document.hidden || !notifyOn()) return;
+  if(!msg || !msg.type) return;
+  const visible = !document.hidden;
+  if(visible ? !alertOn() : !notifyOn()) return;
   let kind = null;
   if(msg.type === "turn_finished") kind = msg.data.api_error ? "failed" : "reply";
   else if(msg.type === "interaction_pending") kind = "approval";
@@ -1661,6 +1678,8 @@ function maybeNotify(msg){
   if(kind === "reply" && minDur > 0 && typeof msg.data.duration === "number"
      && msg.data.duration < minDur) return;
   const sid = msg.session || msg.data.session_id || "";
+  // 正开着的会话内容已在眼前：不提示，也不占用冷却
+  if(visible && view.session === sid) return;
   // 失败事件可能由 turn_finished 与 hosted_turn_done 同时投递：按会话去重，
   // 避免一次失败弹两条通知
   const key = kind + ":" + sid + ":"
@@ -1674,23 +1693,20 @@ function maybeNotify(msg){
   if(kind === "reply"){ title = "新回复 · " + name; body = msg.data.last || ""; }
   else if(kind === "approval"){ title = "待审批 · " + (msg.data.tool_name || "权限请求"); body = name; }
   else { title = "任务失败 · " + name; body = msg.data.error || msg.data.result || ""; }
+  if(visible){ pushToast(kind, sid, title, body, key); return; }
   try{
     const n = new Notification(title, {body: String(body).slice(0, 140), tag: key});
-    n.onclick = () => {
-      window.focus();
-      const s = sessions.find(x => x.id === sid);
-      navigate({project: s ? s.project : null, session: sid || null, new: false});
-      n.close();
-    };
+    n.onclick = () => { openSessionFromAlert(sid); n.close(); };
   }catch(e){ /* 某些平台页面级 Notification 构造可能失败，忽略不影响看板 */ }
 }
 function updateNotifyBtn(){
   const btn = document.getElementById("notifybtn");
   if(!btn) return;
-  const on = notifyOn();
+  const on = alertOn();
   btn.textContent = on ? "🔔" : "🔕";
-  btn.title = on ? "浏览器通知已开启（页面隐藏时提醒新回复/待审批/失败），点击关闭"
-                 : "开启浏览器通知（页面隐藏时提醒新回复/待审批/失败）";
+  btn.title = !on ? "开启提醒（页面可见时显示站内提示，隐藏时发浏览器通知）"
+    : notifyOn() ? "提醒已开启（页面可见时显示站内提示，隐藏时发浏览器通知），点击关闭"
+                 : "提醒已开启（页面可见时显示站内提示；浏览器通知不可用或未授权），点击关闭";
 }
 function updateDocTitle(){
   const pending = sessions.reduce((sum, s) => sum + (s.pending_interactions || 0), 0);
@@ -4361,7 +4377,7 @@ function keepAwakeHtml(data){
 }
 function notifyFilterHtml(){
   const v = localStorage.getItem("notify_min_duration") || "30";
-  return `<div class="systimer"><label title="短于该时长的回合完成不发送浏览器通知（待审批与失败不受影响）">短回合不提醒
+  return `<div class="systimer"><label title="短于该时长的回合完成不提醒：站内提示与浏览器通知都不发（待审批与失败不受影响）">短回合不提醒
     <select id="notifymindur">${[[0, "不限制"], [10, "10 秒"], [30, "30 秒"], [60, "60 秒"]]
       .map(([n, t]) => `<option value="${n}" ${String(n) === v ? "selected" : ""}>${t}</option>`).join("")}
     </select></label></div>`;
@@ -4488,20 +4504,20 @@ async function setSleepTimer(minutes){
 // 不 stopPropagation：syspop 自己的 document 级关闭 handler 已豁免 #sysbtn，
 // 放行冒泡可让队列浮层等其他 document 级浮层借这次点击正常收起
 document.getElementById("notifybtn").addEventListener("click", async () => {
-  if(!window.Notification){ alert("当前浏览器不支持通知"); return; }
-  if(notifyOn()){
+  if(alertOn()){
     localStorage.setItem("notify", "0");
   }else{
-    // 权限申请必须发生在用户手势里；denied 时不再重复弹窗，引导到站点设置
-    if(Notification.permission === "denied"){
-      alert("浏览器已拒绝通知权限，请在地址栏的站点设置中允许通知");
-      return;
-    }
-    if(Notification.permission !== "granted"){
-      const p = await Notification.requestPermission();
-      if(p !== "granted") return;
-    }
+    // 开关先落盘：提醒不依赖浏览器通知权限，页面可见时的站内提示不需要权限
     localStorage.setItem("notify", "1");
+    if(!window.Notification){
+      alert("当前浏览器不支持浏览器通知：页面可见时仍会显示站内提示");
+    }else if(Notification.permission === "denied"){
+      // denied 时不再重复申请权限，引导到站点设置
+      alert("浏览器已拒绝通知权限，页面可见时仍会显示站内提示；如需页面隐藏时也提醒，请在地址栏的站点设置中允许通知");
+    }else if(Notification.permission !== "granted"){
+      // 权限申请必须发生在用户手势里（上面的落盘是同步的，仍在同一次点击内）
+      await Notification.requestPermission();
+    }
   }
   updateNotifyBtn();
 });
