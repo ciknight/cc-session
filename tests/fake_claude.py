@@ -4,6 +4,10 @@ import sys
 import threading
 import time
 
+# 服务用 UTF-8 写 stdin（与真实命令行一致）；Windows 中文系统的默认代码页是 GBK，
+# 不重设的话中文消息会被读成乱码
+sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+
 model = None
 cli_mode = "default"       # --permission-mode <x>：命令行当前实际生效的权限模式
 args = sys.argv[1:]
