@@ -103,6 +103,8 @@ h4,h5{margin:10px 0 2px;font-size:12px;color:var(--mut);font-weight:600;text-tra
 .tool-out{margin:4px 0;max-height:320px;overflow:auto;background:var(--card2);
   border:1px solid var(--bd);border-radius:6px;padding:6px 8px;white-space:pre-wrap;
   font:12px ui-monospace,monospace}
+/* 托管命令的实时输出：限高内部滚动，贴底时自动跟底 */
+.tool-details.live pre.liveout{max-height:min(40vh,320px);overflow:auto}
 .diff-add{color:#16a34a}.diff-del{color:#dc2626}.diff-hunk{color:var(--acc)}
 .cmd{background:var(--card2);border:1px solid var(--bd);border-radius:6px;padding:4px 10px;font-size:12.5px;display:inline-block;margin:2px 0}
 /* 工具卡：按工具类型给出颜色、状态与摘要 */
@@ -582,7 +584,8 @@ let lastListLoad = 0;              // 上次 /sessions 请求开始的毫秒时�
 let liveText = "", liveRaf = null;
 let liveParts = new Map();        // 托管流式预览块：id -> {kind,text,input,...}
 let livePartsRaf = null;
-const endedJobs = new Set();      // 已结束的 job，屏蔽迟到的 stream_part
+const liveOutputs = new Map();    // 托管命令的实时输出：tool_use_id -> {task_id,job,name,input,text,bytes,lines,done,status}
+const endedJobs = new Set();      // 已结束的 job，屏蔽迟到的 stream_part / tool_output
 const thinkingDurations = new Map();  // thinking 前缀哈希 -> 秒数（正式卡沿用）
 let timer = null;
 let sendJobs = {};                 // key -> {jobId, status, result, error} 发送任务状态，跨刷新保留；
@@ -1569,6 +1572,7 @@ const SSE_TYPES = ["snapshot", "session_discovered", "user_message", "assistant_
   "hosted_api_retry", "hosted_rate_limit", "hosted_fast_mode", "hosted_conversation_reset",
   "hosted_session_switched", "hosted_foreign_turn", "hosted_approval", "interaction_pending",
   "interaction_resolved", "turn_interrupted", "turn_delta", "stream_part",
+  "tool_output",
   "remote_message_sent", "remote_message_done", "hosted_exited",
   "session_metadata_changed", "projects_starred_changed", "queue_changed"];
 const raf = window.requestAnimationFrame || (fn => setTimeout(fn, 16));
@@ -1619,6 +1623,8 @@ function handleSseMessage(msg){
       if(msg.data.live && msg.data.live.text) updateLiveBubble(msg.data.live.text);
       scheduleConvRefresh(msg.session);
     }
+    // 在跑命令的实时输出随快照重发：断线重连后没有 stream_part 也能显示
+    if(msg.session && view.session === msg.session) applyLiveOutputs(msg.data.live_outputs || []);
     return;
   }
   if(msg.type === "turn_delta"){
@@ -1627,6 +1633,10 @@ function handleSseMessage(msg){
   }
   if(msg.type === "stream_part"){
     if(view.session === msg.session) applyStreamPart(msg.data || {});
+    return;
+  }
+  if(msg.type === "tool_output"){
+    if(view.session === msg.session) applyToolOutput(msg.data || {});
     return;
   }
   if(msg.type === "projects_starred_changed"){
@@ -1952,6 +1962,7 @@ function applySessionDetail(d){
   renderApiError(visibleApiError(d));
   renderBgStrip();
   updateModelSt(d.id || convState.id || "");
+  applyLiveOutputs(d.live_outputs || []);   // 在跑命令的实时输出：打开页面与轮询兜底
   return detailChanged;
 }
 const API_ERROR_HEAD = {
@@ -2130,7 +2141,8 @@ function makeLivePartNode(block){
 }
 function updateLivePartNode(block){
   const el = block.el, summary = block.summaryEl, body = block.bodyEl;
-  if(!el || !summary || !body) return;
+  // 思考块结束后要收起 el，工具块只写 summary/body
+  if(!summary || !body || (!el && block.kind === "thinking")) return;
   if(block.kind === "thinking"){
     const secs = block.duration_ms != null
       ? Math.max(1, Math.round(block.duration_ms / 1000)) : 0;
@@ -2152,6 +2164,24 @@ function updateLivePartNode(block){
     return;
   }
   const value = liveToolSummary(block);
+  const out = block.output;
+  if(out){
+    // 命令的实时输出：text 是累计末尾，限高内部滚动。贴底时写入后继续跟底，往上翻看时不打扰
+    const count = Number(out.lines) > 0 ? " · " + out.lines + " 行" : "";
+    const other = out.done && out.status && out.status !== "completed" ? " · " + out.status : "";
+    summary.innerHTML = `<span class="tool-kind">${esc(block.name || "工具")}</span>` +
+      (value ? `<code class="tool-value">${esc(value)}</code>` : "") +
+      `<span class="tool-status${out.done ? (other ? "" : " done") : " running"}">` +
+      (out.done ? "已结束" + (other ? esc(other) : "") + count : "运行中" + count) + "</span>";
+    const text = out.text || (out.done ? "" : "（还没有输出）");
+    if(body.textContent !== text || body.className !== "tool-out liveout"){
+      const stick = body.scrollHeight - body.scrollTop - body.clientHeight < 24;
+      body.className = "tool-out liveout";
+      body.textContent = text;
+      if(stick) body.scrollTop = body.scrollHeight;
+    }
+    return;
+  }
   const status = block.done
     ? (block.input_ok === false ? "参数不可用" : "运行中")
     : "参数生成中";
@@ -2226,6 +2256,64 @@ function applyStreamPart(d){
   }
   renderLivePartsSoon();
 }
+/* ---------- 托管命令的实时输出 ---------- */
+// tool_output 是 transient 事件，text 是输出文件的累计末尾（不是增量）：同一任务的新旧两帧
+// 只看谁更新，两路 SSE 重复投递或迟到的事件不能把内容回退。输出挂在同 tool_use_id 的流式
+// 预览工具块上，没有预览块（中途打开页面、重连）时自建一块；结束后由 reconcileLiveParts 对账。
+function applyToolOutput(d){
+  if(!d || !d.tool_use_id) return;
+  if(d.job && endedJobs.has(d.job)) return;   // 结束的 job 屏蔽迟到事件
+  const task = d.task_id || "", text = typeof d.text === "string" ? d.text : "";
+  const bytes = Number(d.bytes), lines = Number(d.lines);
+  let out = liveOutputs.get(d.tool_use_id), changed = false;
+  if(!out){
+    out = {tool_use_id: d.tool_use_id, task_id: "", job: d.job || "", name: d.name || "",
+           input: d.input && typeof d.input === "object" ? d.input : {},
+           text: "", bytes: 0, lines: 0, done: false, status: ""};
+    liveOutputs.set(d.tool_use_id, out);
+  }
+  if(out.task_id !== task){
+    // 同一条工具调用先后对应两个任务（前台转后台）：换任务后文本从头开始
+    out.task_id = task;
+    out.text = ""; out.bytes = 0; out.lines = 0; out.done = false; out.status = "";
+    if(d.job) out.job = d.job;
+    changed = true;
+  }else if(out.done && !d.done){
+    return;   // 结束之后同任务的迟到事件不回退
+  }
+  if(!out.name && d.name) out.name = d.name;
+  // 末尾裁到上限后长度不再增长：文本更长、带着结束，或已读字节数更多才算新的一帧
+  if(text.length > out.text.length || d.done || bytes > out.bytes){
+    if(text !== out.text){ out.text = text; changed = true; }
+  }
+  if(bytes > out.bytes){ out.bytes = bytes; changed = true; }
+  if(lines > out.lines){ out.lines = lines; changed = true; }
+  if(d.done){
+    if(!out.done || out.status !== (d.status || "")) changed = true;
+    out.done = true;
+    out.status = d.status || "";
+  }
+  let block = null;
+  for(const item of liveParts.values()){
+    if(item.kind === "tool" && item.tool_use_id === d.tool_use_id){ block = item; break; }
+  }
+  if(!block){
+    block = {id: "out:" + d.tool_use_id, kind: "tool", name: out.name, tool_use_id: d.tool_use_id,
+             text: "", input: out.input, input_ok: true, truncated: false,
+             duration_ms: null, done: true, el: null, summaryEl: null, bodyEl: null,
+             userToggled: false, closeTimer: null};
+    liveParts.set(block.id, block);
+    changed = true;
+  }
+  if(!block.name && out.name) block.name = out.name;
+  block.output = out;
+  if(changed || !block.el) renderLivePartsSoon();
+}
+// 会话快照与详情接口的 live_outputs：只增不删，没出现在列表里的本地条目等结束事件或转录对账
+function applyLiveOutputs(list){
+  if(!Array.isArray(list)) return;
+  for(const item of list) applyToolOutput(item || {});
+}
 // 转录落盘后移除被正式 part 覆盖的预览，避免同一内容显示两次
 function reconcileLiveParts(){
   if(!liveParts.size) return;
@@ -2239,6 +2327,9 @@ function reconcileLiveParts(){
   const remove = [];
   for(const block of liveParts.values()){
     if(block.kind === "tool"){
+      // 命令还在跑的实时输出留到结束再对账：tool_use 在命令执行期间就已落盘（结果未出），
+      // 这时移除会让输出卡在每次事件与对账之间反复重建
+      if(block.output && !block.output.done) continue;
       if(block.tool_use_id && ids.has(block.tool_use_id)) remove.push(block);
       continue;
     }
@@ -2254,6 +2345,7 @@ function reconcileLiveParts(){
     if(block.closeTimer) clearTimeout(block.closeTimer);
     if(block.el && block.el.remove) block.el.remove();
     liveParts.delete(block.id);
+    if(block.output) liveOutputs.delete(block.output.tool_use_id);
   }
   if(remove.length) renderLiveParts();
 }
@@ -2263,6 +2355,7 @@ function clearLiveStream(){
     if(block.el && block.el.remove) block.el.remove();
   }
   liveParts.clear();
+  liveOutputs.clear();
   const box = document.getElementById("liveparts");
   if(box && box.remove) box.remove();
   clearLiveBubble();

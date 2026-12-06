@@ -3983,3 +3983,116 @@ test('状态行：瞬时提示显示期间例行刷新不覆盖；发送状态�
   real.run('updateSendSt("sid")');
   assert.equal(real.node('sendst').textContent, '', '到期后回落任务状态');
 });
+
+test('实时输出：附着到流式预览卡，累计末尾只前进，结束后保留到对账', () => {
+  const b = boot();
+  b.run(`applyStreamPart({id:"toolu_1",kind:"tool",phase:"done",name:"Bash",tool_use_id:"toolu_1",input:{command:"ls"},input_ok:true,job:"j1"})`);
+  b.run(`applyToolOutput({hosted:"h1",job:"j1",tool_use_id:"toolu_1",task_id:"t-1",name:"Bash",text:"line 1\\n",bytes:7,lines:1,done:false,status:""})`);
+  let out = b.run('liveParts.get("toolu_1").output');
+  assert.equal(out.text, 'line 1\n');
+  assert.equal(out.done, false);
+  assert.equal(out.lines, 1);
+  // 更短的迟到事件不能把累计末尾回退
+  b.run(`applyToolOutput({job:"j1",tool_use_id:"toolu_1",task_id:"t-1",text:"li",bytes:2,lines:0,done:false})`);
+  assert.equal(b.run('liveParts.get("toolu_1").output.text'), 'line 1\n');
+  b.run(`applyToolOutput({job:"j1",tool_use_id:"toolu_1",task_id:"t-1",text:"line 1\\nline 2\\n",bytes:14,lines:2,done:false})`);
+  // 卡片文案与输出块
+  b.run(`var sum={innerHTML:""}, body={className:"",textContent:"",scrollHeight:0,clientHeight:0,scrollTop:0};
+    Object.assign(liveParts.get("toolu_1"), {summaryEl:sum, bodyEl:body});
+    updateLivePartNode(liveParts.get("toolu_1"))`);
+  assert.match(b.run('sum.innerHTML'), /Bash[\s\S]*ls[\s\S]*运行中[\s\S]*2 行/);
+  assert.equal(b.run('body.className'), 'tool-out liveout');
+  assert.equal(b.run('body.textContent'), 'line 1\nline 2\n');
+  b.run(`applyToolOutput({job:"j1",tool_use_id:"toolu_1",task_id:"t-1",text:"line 1\\nline 2\\n",bytes:14,lines:2,done:true,status:"completed"})`);
+  b.run('updateLivePartNode(liveParts.get("toolu_1"))');
+  assert.match(b.run('sum.innerHTML'), /已结束/);
+  assert.doesNotMatch(b.run('sum.innerHTML'), /运行中/);
+  // 结束之后同任务的迟到事件不回退
+  b.run(`applyToolOutput({job:"j1",tool_use_id:"toolu_1",task_id:"t-1",text:"line 1\\n",bytes:7,lines:1,done:false})`);
+  assert.equal(b.run('liveParts.get("toolu_1").output.done'), true);
+  assert.equal(b.run('liveParts.get("toolu_1").output.text'), 'line 1\nline 2\n');
+  // 正式工具卡落盘后对账移除
+  b.run('convState.msgs=[{role:"assistant",parts:[{type:"tool",tool_use_id:"toolu_1",name:"Bash"}]}]');
+  b.run('reconcileLiveParts()');
+  assert.equal(b.run('liveParts.has("toolu_1")'), false);
+  assert.equal(b.run('liveOutputs.has("toolu_1")'), false);
+});
+
+test('实时输出：没有预览卡时自建卡，快照与详情兜底，结束的 job 屏蔽迟到事件', () => {
+  assert.match(html, /"tool_output"/);
+  const b = boot();
+  // 中途打开页面：只有详情里的 live_outputs，没有 stream_part
+  b.run(`applyLiveOutputs([{hosted:"h1",job:"j1",tool_use_id:"toolu_9",task_id:"t-9",name:"PowerShell",input:{command:"ping x"},text:"a\\nb\\n",bytes:4,lines:2,done:false,status:""}])`);
+  const made = b.run('liveParts.get("out:toolu_9")');
+  assert.equal(made.kind, 'tool');
+  assert.equal(made.name, 'PowerShell');
+  assert.equal(made.done, true);
+  assert.equal(made.input.command, 'ping x');
+  assert.equal(made.output.text, 'a\nb\n');
+  // 事件到达后并到同一张卡上
+  b.run(`applyToolOutput({job:"j1",tool_use_id:"toolu_9",task_id:"t-9",text:"a\\nb\\nc\\n",bytes:6,lines:3,done:false})`);
+  assert.equal(b.run('liveParts.get("out:toolu_9").output.text'), 'a\nb\nc\n');
+  assert.equal(b.run('liveParts.size'), 1);
+  // 详情里已经没有它（旧的列表）：本地条目不删
+  b.run('applyLiveOutputs([])');
+  assert.equal(b.run('liveParts.has("out:toolu_9")'), true);
+  // 同一条工具调用换了一个任务：文本从头开始
+  b.run(`applyToolOutput({job:"j1",tool_use_id:"toolu_9",task_id:"t-10",text:"new\\n",bytes:4,lines:1,done:false})`);
+  assert.equal(b.run('liveParts.get("out:toolu_9").output.text'), 'new\n');
+  // 结束的 job 屏蔽迟到事件
+  b.run('markJobEnded("j2")');
+  b.run(`applyToolOutput({job:"j2",tool_use_id:"toolu_late",task_id:"t-l",text:"x"})`);
+  assert.equal(b.run('liveParts.has("out:toolu_late")'), false);
+  b.run('clearLiveStream()');
+  assert.equal(b.run('liveOutputs.size'), 0);
+});
+
+test('实时输出：贴底时自动跟底，往上翻看时不打扰', () => {
+  const b = boot();
+  b.run(`applyToolOutput({job:"j1",tool_use_id:"toolu_1",task_id:"t-1",name:"Bash",text:"1\\n",lines:1,done:false})`);
+  b.run(`var body={className:"",textContent:"",scrollHeight:300,clientHeight:100,scrollTop:0};
+    Object.assign(liveParts.get("out:toolu_1"), {summaryEl:{innerHTML:""}, bodyEl:body})`);
+  b.run('body.scrollTop = 200');             // 贴底（body 是沙箱全局）
+  b.run(`applyToolOutput({job:"j1",tool_use_id:"toolu_1",task_id:"t-1",text:"1\\n2\\n",lines:2,done:false});
+    updateLivePartNode(liveParts.get("out:toolu_1"))`);
+  assert.equal(b.run('body.scrollTop'), 300);
+  b.run('body.scrollTop = 20');              // 往上翻看
+  b.run(`applyToolOutput({job:"j1",tool_use_id:"toolu_1",task_id:"t-1",text:"1\\n2\\n3\\n",lines:3,done:false});
+    updateLivePartNode(liveParts.get("out:toolu_1"))`);
+  assert.equal(b.run('body.scrollTop'), 20);
+});
+
+test('实时输出：事件与快照只进当前会话，命令还在跑时对账不移除，裁到上限后按字节数更新', () => {
+  const b = boot();
+  b.run('view={project:"/p",session:"s1",new:false}');
+  // 其他会话的命令输出不进当前对话
+  b.run(`handleSseMessage({type:"tool_output",session:"s2",seq:1,
+    data:{job:"j1",tool_use_id:"toolu_other",task_id:"t-o",text:"x"}})`);
+  assert.equal(b.run('liveParts.has("out:toolu_other")'), false);
+  // 会话级快照顶层的 live_outputs：重连后没有 stream_part 也能显示
+  b.run(`handleSseMessage({type:"snapshot",seq:1,session:"s1",data:{starred_projects:[],live_outputs:[
+    {hosted:"h1",job:"j1",tool_use_id:"toolu_1",task_id:"t-1",name:"Bash",input:{command:"ls"},text:"a\\n",bytes:2,lines:1,done:false,status:""}]}})`);
+  assert.equal(b.run('liveParts.get("out:toolu_1").output.text'), 'a\n');
+  // 详情轮询兜底：并到同一张卡
+  b.run(`applySessionDetail({id:"s1",cwd:"/p",state:"working",tokens:{},tool_uses:{},subagents:[],tasks:[],
+    live_outputs:[{job:"j1",tool_use_id:"toolu_1",task_id:"t-1",name:"Bash",text:"a\\nb\\n",bytes:4,lines:2,done:false,status:""}]})`);
+  assert.equal(b.run('liveParts.get("out:toolu_1").output.text'), 'a\nb\n');
+  assert.equal(b.run('liveParts.size'), 1);
+  // 正式工具卡在命令执行期间就已落盘（结果未出）：命令还在跑时输出卡保留，结束后才对账移除
+  b.run('convState.msgs=[{role:"assistant",parts:[{type:"tool",tool_use_id:"toolu_1",name:"Bash"}]}]');
+  b.run('reconcileLiveParts()');
+  assert.equal(b.run('liveParts.has("out:toolu_1")'), true);
+  b.run(`applyToolOutput({job:"j1",tool_use_id:"toolu_1",task_id:"t-1",text:"a\\nb\\n",bytes:4,lines:2,done:true,status:"completed"})`);
+  b.run('reconcileLiveParts()');
+  assert.equal(b.run('liveParts.has("out:toolu_1")'), false);
+  assert.equal(b.run('liveOutputs.has("toolu_1")'), false);
+  // 末尾裁到上限后长度不再增长：同长度的新帧按已读字节数识别，字节数更小的旧帧不回退
+  const tail = "x".repeat(50), slid = tail.slice(1) + "y";
+  b.run(`applyToolOutput({job:"j1",tool_use_id:"toolu_2",task_id:"t-2",name:"Bash",text:${JSON.stringify(tail)},bytes:100,lines:5,done:false})`);
+  b.run(`applyToolOutput({job:"j1",tool_use_id:"toolu_2",task_id:"t-2",text:${JSON.stringify(slid)},bytes:120,lines:6,done:false})`);
+  assert.equal(b.run('liveParts.get("out:toolu_2").output.text'), slid);
+  assert.equal(b.run('liveParts.get("out:toolu_2").output.lines'), 6);
+  b.run(`applyToolOutput({job:"j1",tool_use_id:"toolu_2",task_id:"t-2",text:${JSON.stringify(tail)},bytes:100,lines:5,done:false})`);
+  assert.equal(b.run('liveParts.get("out:toolu_2").output.text'), slid);
+  assert.equal(b.run('liveParts.get("out:toolu_2").output.lines'), 6);
+});
