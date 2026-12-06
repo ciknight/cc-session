@@ -137,6 +137,22 @@ class ToolTaskTrackerTests(unittest.TestCase):
         self.assertEqual(len(self.outputs()), 1)
         self.assertTrue(self.outputs()[0]["done"])
 
+    def test_count_includes_a_task_until_its_done_event_is_delivered(self):
+        # 看到 tool_output（哪怕是结束事件）的调用方随后查数量，两者要对得上
+        seen = []
+
+        def emit(data):
+            seen.append((data["done"], self.tracker.count(), self.tracker.snapshot()))
+        self.tracker.emit = emit
+        self.start()
+        self.output("t-1.output", b"line\n")
+        self.tracker.poll()
+        self.tracker.finish("t-1", "completed")
+        self.assertEqual([(done, count) for done, count, _ in seen], [(False, 1), (True, 1)])
+        self.assertEqual(seen[0][2][0]["task_id"], "t-1")
+        self.assertEqual(seen[1][2], [])          # 结束事件发出时快照里已经没有它
+        self.assertEqual(self.tracker.count(), 0)
+
     def test_task_updated_terminal_state_finishes_the_task(self):
         self.start()
         self.tracker.note_status("t-1", "running")

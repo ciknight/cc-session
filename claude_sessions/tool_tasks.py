@@ -78,6 +78,7 @@ class ToolTaskTracker:
         self.emit_interval = emit_interval  # 同一任务两次事件的最小间隔（秒）
         self.threaded = threaded
         self.tasks = {}                     # task_id -> 记录（按登记顺序）
+        self._closing = []                  # 已移出 tasks、结束事件还没送达的记录（只供 count）
         self.lock = threading.Lock()
         self._stopped = threading.Event()
         self._thread = None
@@ -113,19 +114,25 @@ class ToolTaskTracker:
         """任务结束：补读一次，发 done 事件并移除；返回这个任务此前是否在跟踪中。
 
         结束不受节流限制；输出文件已经被清掉时带着已读到的末尾收尾，不清空文本。
+        记录一进来就移出 tasks（快照、轮询与重复的结束帧都看不到它），但结束事件送达
+        之前仍计入 count()：看到 tool_output 的调用方随后查数量，两者要对得上。
         """
-        event = None
         with self.lock:
             rec = self.tasks.pop(task_id, None)
-            if rec is not None:
-                self._advance_locked(rec, final=True)
-                self._flush_locked(rec)
-                event = self._event(rec, done=True,
-                                    status=status if isinstance(status, str) and status
-                                    else "completed")
-        if event is not None:
+            if rec is None:
+                return False
+            self._advance_locked(rec, final=True)
+            self._flush_locked(rec)
+            event = self._event(rec, done=True,
+                                status=status if isinstance(status, str) and status
+                                else "completed")
+            self._closing.append(rec)
+        try:
             self.emit(event)
-        return event is not None
+        finally:
+            with self.lock:
+                self._closing = [item for item in self._closing if item is not rec]
+        return True
 
     def note_status(self, task_id, status):
         """task_updated 的 patch.status：仍在执行的状态忽略，其余按 finish 收尾。"""
@@ -145,14 +152,16 @@ class ToolTaskTracker:
             return [self._event(rec) for rec in self.tasks.values()]
 
     def count(self):
+        """在跟踪的任务数，含结束事件正在送达的那几个。"""
         with self.lock:
-            return len(self.tasks)
+            return len(self.tasks) + len(self._closing)
 
     def stop(self):
         """进程退出：让跟读线程退出并清掉记录；之后的 start() 直接忽略。"""
         with self.lock:
             self._stopped.set()
             self.tasks.clear()
+            self._closing = []
             self.tasks_dir = self.tasks_dir_sid = None
             self._thread = None
 
