@@ -1,6 +1,8 @@
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from claude_sessions import util
 
@@ -129,6 +131,53 @@ class ResolveClaudeBinTests(unittest.TestCase):
 
 
 class ChildEnvTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+
+    def _git(self, name, folders):
+        root = Path(self.temp.name) / name
+        for folder in folders:
+            (root / folder).mkdir(parents=True)
+        return root
+
+    def test_git_bash_is_derived_when_git_is_not_in_the_default_location(self):
+        root = self._git("Git", ["cmd", "bin", "mingw64/bin"])
+        (root / "cmd" / "git.exe").touch()
+        (root / "mingw64" / "bin" / "git.exe").touch()
+        (root / "bin" / "bash.exe").touch()
+        # Git Bash 窗口里 mingw64/bin 排在 cmd 前面：命令行自己找不到 Git Bash
+        path = os.pathsep.join([str(root / "mingw64" / "bin"), str(root / "cmd"), r"C:\WINDOWS\system32"])
+        with patch.object(util.os, "name", "nt"):
+            env = util.child_env(cwd=None, base={"PATH": path})
+        self.assertEqual(Path(env["CLAUDE_CODE_GIT_BASH_PATH"]), (root / "bin" / "bash.exe").resolve())
+        self.assertNotIn("CLAUDE_CODE_GIT_BASH_PATH", {"PATH": path})
+
+    def test_git_bash_searches_every_git_on_path_and_skips_git_without_bash(self):
+        naked = self._git("MinGit", ["cmd"])
+        (naked / "cmd" / "git.exe").touch()
+        good = self._git("Git", ["cmd", "usr/bin", "bin"])
+        for folder in ("cmd", "usr/bin"):
+            (good / folder / "git.exe").touch()
+        (good / "bin" / "bash.exe").touch()
+        path = os.pathsep.join([str(naked / "cmd"), str(good / "usr" / "bin")])
+        self.assertEqual(Path(util.git_bash_from_path({"PATH": path})),
+                         (good / "bin" / "bash.exe").resolve())
+
+    def test_explicit_git_bash_and_other_platforms_are_left_alone(self):
+        root = self._git("Git", ["cmd", "bin"])
+        (root / "cmd" / "git.exe").touch()
+        (root / "bin" / "bash.exe").touch()
+        path = str(root / "cmd")
+        base = {"PATH": path, "CLAUDE_CODE_GIT_BASH_PATH": r"D:\Tools\bash.exe"}
+        with patch.object(util.os, "name", "nt"):
+            self.assertEqual(util.child_env(cwd=None, base=base)["CLAUDE_CODE_GIT_BASH_PATH"],
+                             r"D:\Tools\bash.exe")
+        with patch.object(util.os, "name", "posix"):
+            self.assertNotIn("CLAUDE_CODE_GIT_BASH_PATH", util.child_env(cwd=None, base={"PATH": path}))
+        self.assertNotIn("CLAUDE_CODE_GIT_BASH_PATH",
+                         util.child_env(cwd=None, base={"PATH": str(self.temp.name)}))
+
     def test_drops_parent_session_vars_keeps_user_config(self):
         base = {
             "CLAUDECODE": "1",

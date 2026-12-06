@@ -91,14 +91,64 @@ CHILD_ENV_DROP = (
     "AI_AGENT",
 )
 
+# Git 安装的标志：含这些子目录的那一级是 Git 根目录，Git Bash 在它下面的 bin\bash.exe
+_GIT_ROOT_MARKERS = ("cmd", "mingw64", "usr")
+_GIT_ROOT_LEVELS = 4     # git.exe 所在目录向上最多找这么多级（如 Git\mingw64\libexec\git-core）
+
+
+def _git_root(folder):
+    """git.exe 所在目录及其上级里，含 cmd / mingw64 / usr 子目录的那一级；找不到返回 None。"""
+    current = Path(folder)
+    for _ in range(_GIT_ROOT_LEVELS + 1):
+        if any((current / marker).is_dir() for marker in _GIT_ROOT_MARKERS):
+            return current
+        if current.parent == current:
+            break
+        current = current.parent
+    return None
+
+
+def git_bash_from_path(env):
+    """从 PATH 推导 Git Bash（bin\\bash.exe）的绝对路径；推不出来返回 None。
+
+    命令行在 Windows 上只看 PATH 上第一个 git.exe，并要求 Git 装在默认位置；从 Git Bash
+    窗口启动 monitor 时 mingw64\\bin 排在 Git\\cmd 前面，命令行反而找不到，托管会话就悄悄
+    少掉 Bash 工具。这里把 PATH 上每个 git.exe 都试一遍（环境变量名不分大小写），从它所在的
+    目录向上找 Git 根目录，哪个安装带 bash 就用哪个。
+    """
+    if not isinstance(env, dict):
+        return None
+    path = next((env[key] for key in env if key.upper() == "PATH"), None)
+    if not isinstance(path, str):
+        return None
+    for entry in path.split(os.pathsep):
+        folder = entry.strip().strip('"')
+        if not folder or not os.path.isfile(os.path.join(folder, "git.exe")):
+            continue
+        root = _git_root(folder)
+        if root is None:
+            continue        # 这个 git 推不出根目录（如精简版、shim）：试下一个
+        bash = root / "bin" / "bash.exe"
+        if bash.is_file():
+            return str(bash.resolve())
+    return None
+
 
 def child_env(cwd=None, base=None):
-    """为 claude 子进程准备环境变量：只去掉 Claude Code 的会话内部变量。"""
+    """为 claude 子进程准备环境变量：去掉 Claude Code 的会话内部变量，Windows 上补 Git Bash 路径。
+
+    CLAUDE_CODE_GIT_BASH_PATH 只在 Windows、且用户没有给（或给了空值）时推导；PATH 上
+    推不出来就什么都不做，行为与原先一致。
+    """
     env = dict(os.environ if base is None else base)
     for key in CHILD_ENV_DROP:
         env.pop(key, None)
     if cwd:
         env["PWD"] = str(cwd)
+    if os.name == "nt" and not env.get("CLAUDE_CODE_GIT_BASH_PATH"):
+        bash = git_bash_from_path(env)
+        if bash:
+            env["CLAUDE_CODE_GIT_BASH_PATH"] = bash
     return env
 
 
