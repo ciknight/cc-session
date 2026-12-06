@@ -3367,6 +3367,14 @@ async function loadEarlier(){
   }catch(e){ /* 下次点击重试 */ }
   finally{ if(state.loadingEarlier === generation) state.loadingEarlier = false; }
 }
+// 消息身份：角色、时间戳与第一个片段（工具用 tool_use_id，其余用类型加文本前 60 个字符）。
+// 增量重取按它在服务端列表里找本地最后一条，不依赖会挪动的下标
+function msgKey(m){
+  if(!m) return "";
+  const p = (Array.isArray(m.parts) ? m.parts : [])[0] || {};
+  const head = p.tool_use_id ? String(p.tool_use_id) : String(p.type || "") + ":" + String(p.text || "").slice(0, 60);
+  return String(m.role || "") + "\u0000" + String(m.ts ?? "") + "\u0000" + head;
+}
 async function renderConversation(id, force){
   if(!force && (convLoading?.id === id && convLoading.route === routeGeneration
      || convState.id === id && convState.loadingEarlier)) return;
@@ -3531,23 +3539,33 @@ async function renderConversation(id, force){
       const nearBottom = !convEl || convEl.scrollHeight - convEl.scrollTop - convEl.clientHeight < 80;
       // 工具结果是在工具调用落盘之后才合并进同一条消息的（长命令尤其明显）：只取新增的话，
       // 已经加载的那条工具消息永远补不上结果，回合一结束卡片就停在“待结果”。所以有新消息
-      // 到达时，把它前面的一小段也重取一遍，用服务端的当前版本替换本地的；重取失败就退回只追加
+      // 到达时，把它前面的一小段也重取一遍，用服务端的当前版本替换本地的；拿不到就退回只追加
       const overlap = Math.min(convState.msgs.length, 20);
-      const tailRes = await fetchT(`/sessions/${encodeURIComponent(id)}/messages` +
-        `?from=${Math.max(0, convState.cursor - overlap)}&limit=500`);
-      const tail = await tailRes.json();
+      const from = Math.max(0, convState.cursor - overlap);
+      let tailRes = null, tail = null;
+      try{
+        tailRes = await fetchT(`/sessions/${encodeURIComponent(id)}/messages?from=${from}&limit=500`);
+        tail = await tailRes.json();
+      }catch(e){ tailRes = null; }   // 超时、断网、非 JSON：拿不到就退回只追加
       if(!current()) return;
-      if(tailRes.ok && !tail.error && Array.isArray(tail.messages)
-         && tail.messages.length >= overlap && tail.total >= m.total){
-        convState.msgs.splice(Math.max(0, convState.msgs.length - overlap), overlap, ...tail.messages);
-        convState.total = tail.total;
-        convState.cursor = tail.end;
-        convState.size = tail.size;
+      const msgs = tail && tail.messages;
+      let k = -1;                    // 本地最后一条在服务端列表里的位置，从末尾向前找
+      if(tailRes && tailRes.ok && !tail.error && Array.isArray(msgs) && msgs.length >= overlap
+         && tail.total >= m.total){
+        const last = msgKey(convState.msgs[convState.msgs.length - 1]);
+        for(k = msgs.length - 1; k >= 0 && msgKey(msgs[k]) !== last; k--){}
+      }
+      if(k >= 0){
+        // 服务端的前插/吸收会挪动下标，不能按“本地最后 overlap 条”硬替换（前面插入会留下重复、
+        // 前面减少会丢掉窗口开头的消息）：按消息身份对齐，本地末尾 n 条对应服务端的那一段，
+        // 其后才是真正的新消息；窗口起点按对齐结果校正
+        const len = convState.msgs.length, n = Math.min(k + 1, len);
+        convState.msgs.splice(len - n, n, ...msgs.slice(k + 1 - n));
+        convState.start = from + k - (len - 1);
+        convState.total = tail.total; convState.cursor = tail.end; convState.size = tail.size;
       }else{
         convState.msgs.push(...m.messages);
-        convState.total = m.total;
-        convState.cursor = m.end;
-        convState.size = m.size;
+        convState.total = m.total; convState.cursor = m.end; convState.size = m.size;
       }
       reconcileLiveParts();   // 正式 part 已落盘：先移除被覆盖的预览再渲染，避免重复
       clearLiveBubble();

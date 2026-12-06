@@ -4368,10 +4368,157 @@ test('增量刷新：有新消息时连同前面一小段一起重取，已加�
     }
   }
   // 没有新消息时不发重取请求：日常轮询的流量不变
-  const quiet = boot(async url => url === '/sessions/a/messages?from=2&limit=500'
-    ? response({size:20, total:2, end:2, start:2, messages:[]}) : frontendFetch(url));
+  const fromRequests = [];
+  const quiet = boot(async url => {
+    if(url.includes('/messages?from=')) fromRequests.push(url);
+    return frontendFetch(url);
+  });
   quiet.run('renderMain=()=>{}; view={project:"/p",session:"a"}');
   await quiet.run('renderConversation("a",true)');
   await quiet.run('renderConversation("a",false)');
   assert.equal(quiet.run('convState.msgs.length'), 0);
+  assert.deepEqual(fromRequests, ['/sessions/a/messages?from=0&limit=500'], '只有一次增量请求，没有重取');
+});
+
+// 增量刷新的桩：首屏、增量、重取三段请求由 reply 应答（返回 falsy 时走 frontendFetch），
+// 应答一律深拷贝——页面与服务端不共用引用，页面只能靠自己重取拿到合并后的结果
+const say = (role, text, ts) => ({role, ts, parts:[{type:'text', text}]});
+const pageOf = data => response(JSON.parse(JSON.stringify(data)));
+const convTexts = b => b.run('convState.msgs.map(m => m.parts[0].text || m.parts[0].tool_use_id)');
+function convBoot(reply){
+  const b = boot(async url => reply(url) || frontendFetch(url));
+  b.run('renderMain=()=>{}; view={project:"/p",session:"a"}');
+  return b;
+}
+
+test('增量刷新：重取请求被拒时退回只追加', async () => {
+  for(const fail of ['reject', 'not-json', 'http']){
+    const server = {messages: [say('user', '跑个长命令', 1),
+      {role:'assistant', ts:2, parts:[{type:'tool', name:'Bash', tool_use_id:'t1', input_data:{command:'sleep 9'}}]}]};
+    const b = convBoot(url => {
+      if(url === '/sessions/a/messages?limit=100') return pageOf({size:20, total:2, end:2, start:0, messages:server.messages});
+      if(url === '/sessions/a/messages?from=2&limit=500'){
+        server.messages.push(say('assistant', 'DONE', 3));
+        return pageOf({size:30, total:3, end:3, start:2, messages:[server.messages[2]]});
+      }
+      if(url === '/sessions/a/messages?from=0&limit=500'){
+        if(fail === 'reject') return Promise.reject(Error('offline'));                     // 超时、断网
+        if(fail === 'not-json') return {ok:true, status:200, json:async () => { throw new SyntaxError('Unexpected token <'); }};
+        return {ok:false, status:503, json:async () => ({error:'busy'})};
+      }
+    });
+    await b.run('renderConversation("a",true)');
+    await b.run('renderConversation("a",false)');
+    assert.deepEqual(convTexts(b), ['跑个长命令', 't1', 'DONE'], `${fail}：新消息照常追加，不抛`);
+    assert.equal(b.run('convState.cursor'), 3);
+    assert.equal(b.run('convState.total'), 3);
+  }
+});
+
+test('增量刷新：服务端下标前移后按身份对齐，不插入重复消息', async () => {
+  // 本地 5 条（服务端下标 0-4）。之后服务端在窗口前面并入 3 条（别的标签页加载更早、
+  // 旧结果并入工具条目都会挪动下标）：旧游标 5 起取回的“新消息”其实是挪了位置的最后 3 条
+  const local = [1, 2, 3, 4, 5].map(ts => say('user', 'm' + ts, ts));
+  const prepended = ['p1', 'p2', 'p3'].map((text, i) => say('assistant', text, 10 + i));
+  const b = convBoot(url => {
+    if(url === '/sessions/a/messages?limit=100') return pageOf({size:20, total:5, end:5, start:0, messages:local});
+    if(url === '/sessions/a/messages?from=5&limit=500')
+      return pageOf({size:30, total:8, end:8, start:5, messages:[...prepended, ...local].slice(5)});
+    if(url === '/sessions/a/messages?from=0&limit=500')
+      return pageOf({size:30, total:8, end:8, start:0, messages:[...prepended, ...local]});
+  });
+  await b.run('renderConversation("a",true)');
+  assert.equal(b.run('convState.msgs.length'), 5);
+  await b.run('renderConversation("a",false)');
+  assert.deepEqual(convTexts(b), ['m1', 'm2', 'm3', 'm4', 'm5'], '还是那 5 条，没有重复');
+  assert.equal(b.run('convState.start'), 3, '窗口起点随下标前移');
+  assert.equal(b.run('convState.cursor'), 8);
+  assert.equal(b.run('convState.total'), 8);
+});
+
+test('增量刷新：服务端下标后移时同样对齐', async () => {
+  // 本地是长对话里起点为 3 的一段。之后服务端把窗口前面的 2 条并进更早的工具条目（下标后移 2），
+  // 又来了 3 条新消息：旧游标 8 起取回 1 条“新消息”，进入重取
+  const local = [1, 2, 3, 4, 5].map(ts => say('user', 'm' + ts, ts));
+  const fresh = ['n1', 'n2', 'n3'].map((text, i) => say('assistant', text, 10 + i));
+  const b = convBoot(url => {
+    if(url === '/sessions/a/messages?limit=100') return pageOf({size:20, total:8, end:8, start:3, messages:local});
+    if(url === '/sessions/a/messages?from=8&limit=500') return pageOf({size:40, total:9, end:9, start:8, messages:[fresh[2]]});
+    if(url === '/sessions/a/messages?from=3&limit=500')
+      return pageOf({size:40, total:9, end:9, start:3, messages:[...local.slice(2), ...fresh]});
+  });
+  await b.run('renderConversation("a",true)');
+  assert.equal(b.run('convState.start'), 3);
+  await b.run('renderConversation("a",false)');
+  assert.deepEqual(convTexts(b), ['m1', 'm2', 'm3', 'm4', 'm5', 'n1', 'n2', 'n3'], '窗口前面的 m1、m2 不丢，也不重复');
+  assert.equal(b.run('convState.start'), 1);
+  assert.equal(b.run('convState.cursor'), 9);
+  assert.equal(b.run('convState.total'), 9);
+});
+
+test('增量刷新：本地最后一条在服务端找不到时退回只追加', async () => {
+  const server = {messages: [say('user', '跑个长命令', 1),
+    {role:'assistant', ts:2, parts:[{type:'tool', name:'Bash', tool_use_id:'t1', input_data:{command:'sleep 9'}}]}]};
+  const b = convBoot(url => {
+    if(url === '/sessions/a/messages?limit=100') return pageOf({size:20, total:2, end:2, start:0, messages:server.messages});
+    if(url === '/sessions/a/messages?from=2&limit=500'){
+      server.messages.push(say('assistant', 'DONE', 3));
+      return pageOf({size:30, total:3, end:3, start:2, messages:[server.messages[2]]});
+    }
+    // 重取拿回的窗口里没有本地最后那条（服务端缓存重建、列表被改写）：按位置硬替换会把已加载的消息换掉
+    if(url === '/sessions/a/messages?from=0&limit=500')
+      return pageOf({size:30, total:3, end:3, start:0,
+        messages:[say('user', '别的对话', 7), say('assistant', 'x', 8), server.messages[2]]});
+  });
+  await b.run('renderConversation("a",true)');
+  await b.run('renderConversation("a",false)');
+  assert.deepEqual(convTexts(b), ['跑个长命令', 't1', 'DONE'], '对不上就只追加：已加载的消息与新消息都不丢');
+  assert.equal(b.run('convState.cursor'), 3);
+});
+
+test('增量刷新：tail 条数不足时回退', async () => {
+  const server = {messages: [say('user', 'a', 1), say('assistant', 'b', 2), say('user', 'c', 3)]};
+  const b = convBoot(url => {
+    if(url === '/sessions/a/messages?limit=100') return pageOf({size:20, total:3, end:3, start:0, messages:server.messages});
+    if(url === '/sessions/a/messages?from=3&limit=500'){
+      server.messages.push(say('assistant', 'DONE', 4));
+      return pageOf({size:30, total:4, end:4, start:3, messages:[server.messages[3]]});
+    }
+    if(url === '/sessions/a/messages?from=0&limit=500') return pageOf({size:30, total:4, end:4, start:0, messages:[server.messages[2]]});
+  });
+  await b.run('renderConversation("a",true)');
+  await b.run('renderConversation("a",false)');
+  assert.deepEqual(convTexts(b), ['a', 'b', 'c', 'DONE'], '重取的条数盖不住要替换的那一段：退回只追加');
+  assert.equal(b.run('convState.cursor'), 4);
+});
+
+test('增量刷新：加载更早之后重取，start 与 cursor 保持一致', async () => {
+  // 大转录首次只给尾部窗口；加载更早时服务端把窗口里的孤儿结果并进前面块的工具调用：
+  // 并入 2 条、吸走 1 条，净位移 1，页面按同一规则合并
+  const tool = {role:'assistant', ts:1, parts:[{type:'tool', name:'Bash', tool_use_id:'t1', input_data:{command:'sleep 9'},
+    result:{type:'tool_result', tool_use_id:'t1', text:'ok'}}]};
+  const earlier = [say('user', '跑', 0), tool];
+  const tail = () => [{role:'tool', ts:2, parts:[{type:'tool_result', tool_use_id:'t1', text:'ok'}]},
+    say('user', '继续', 3), say('assistant', '好', 4)];
+  let extra = [];
+  const b = convBoot(url => {
+    if(url === '/sessions/a/messages?limit=100') return pageOf({size:100, total:3, end:3, start:0, has_more:true, messages:tail()});
+    if(url === '/sessions/a/messages?before=0&limit=100')
+      return pageOf({size:100, total:5, end:2, start:0, shift:1, has_more:false, messages:earlier});
+    if(url === '/sessions/a/messages?from=4&limit=500') return pageOf({size:120, total:5, end:5, start:4, messages:extra});
+    if(url === '/sessions/a/messages?from=0&limit=500')
+      return pageOf({size:120, total:5, end:5, start:0, messages:[...earlier, ...tail().slice(1), ...extra]});
+  });
+  await b.run('renderConversation("a",true)');
+  assert.equal(b.run('convState.hasMore'), true);
+  await b.run('loadEarlier()');
+  assert.deepEqual(convTexts(b), ['跑', 't1', '继续', '好'], '孤儿结果并进工具条目');
+  assert.equal(b.run('convState.start'), 0);
+  assert.equal(b.run('convState.cursor'), 4);
+  extra = [say('assistant', 'DONE', 5)];
+  await b.run('renderConversation("a",false)');
+  assert.deepEqual(convTexts(b), ['跑', 't1', '继续', '好', 'DONE']);
+  assert.equal(b.run('convState.start + convState.msgs.length'), 5);
+  assert.equal(b.run('convState.cursor'), 5);
+  assert.equal(b.run('convState.total'), 5);
 });
