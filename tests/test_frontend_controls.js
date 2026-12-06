@@ -3499,3 +3499,51 @@ test('站内提示：页面可见时走提示条，当前会话不提示；页�
   b.run(`maybeNotify(${reply('b', 4)})`);
   assert.equal(b.run('toasts.length'), 1, '开关关闭时不提示');
 });
+
+test('提示条：渲染到 body 顶层、最多 3 条、到期消失、点击跳转', async () => {
+  const store = {notify:'1'};
+  const b = boot(frontendFetch);
+  b.context.localStorage = {getItem:k => store[k] ?? null, setItem:(k,v) => {store[k] = String(v);}};
+  b.context.setTimeout = () => 0;
+  b.context.clearTimeout = () => {};
+  b.run('sessions=[{id:"a",title:"甲",project:"/p"},{id:"b",title:"乙",project:"/p"},' +
+    '{id:"c",title:"丙",project:"/p"},{id:"d",title:"丁",project:"/p"}]; toasts.length=0; notifyCooldown.clear(); ' +
+    'view={project:null,session:null,new:false}');
+  b.context.document.hidden = false;
+  let n = 0;
+  for(const sid of ['a','b','c','d'])
+    b.run(`maybeNotify(${JSON.stringify({type:'turn_finished', session:sid, data:{id:'t'+(++n), last:'完成', duration:120}})})`);
+  assert.equal(b.run('toasts.length'), 3, '最多叠 3 条');
+  assert.equal(b.node('toasts').hidden, false);
+  assert.equal((b.node('toasts').innerHTML.match(/class="toast /g) || []).length, 3);
+  assert.doesNotMatch(b.node('toasts').innerHTML, /甲/, '最旧的被移除');
+  assert.match(b.node('toasts').innerHTML, /class="toast reply" data-sid="d"/);
+  b.node('toasts').dispatchEvent({type:'click', target:{dataset:{sid:'d'}, closest:() => null}});
+  await flush();
+  assert.equal(b.run('view.session'), 'd', '点击跳到对应会话');
+  b.run('dismissToasts(Date.now() + 7000)');
+  assert.equal(b.node('toasts').hidden, true, '到期后消失');
+  // 关掉提醒开关：已经显示的提示条立即消失
+  const again = {type:'turn_finished', session:'b', data:{id:'t9', last:'又完成', duration:120}};
+  b.run(`maybeNotify(${JSON.stringify(again)})`);
+  assert.equal(b.node('toasts').hidden, false);
+  b.node('notifybtn').dispatchEvent({type:'click'});
+  await flush();
+  assert.equal(b.run('toasts.length'), 0);
+  assert.equal(b.node('toasts').hidden, true);
+  assert.match(html, /<div id="toasts"[^>]*aria-live="polite"/);
+});
+
+test('提示条位置：会话视图里让出发送区高度，列表页用默认间距', () => {
+  const b = boot();
+  const style = {setProperty(k, v){this[k] = v;}};
+  b.context.document.documentElement = {style};
+  b.context.document.querySelector = () => ({getBoundingClientRect: () => ({height:132})});
+  b.run('updateToastOffset()');
+  assert.equal(style['--toast-bottom'], '140px');
+  b.context.document.querySelector = () => null;
+  b.run('updateToastOffset()');
+  assert.equal(style['--toast-bottom'], '16px');
+  assert.match(html, /#toasts\{position:fixed[^}]*bottom:var\(--toast-bottom,16px\)/);
+  assert.match(html, /#toasts\{[^}]*bottom:calc\(var\(--keyboard-height,0px\) \+ var\(--toast-bottom,16px\)\)/);
+});

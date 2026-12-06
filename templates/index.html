@@ -303,6 +303,25 @@ main.convview .composer{flex:none;margin:10px 18px 12px}
   background:var(--bg);border:1px solid var(--bd);border-radius:8px;padding:8px 12px;
   box-shadow:0 8px 24px rgba(0,0,0,.16);text-align:left}
 #queuepop[hidden]{display:none}
+/* 站内提示条：body 顶层、右下角固定定位，不随 main 的 overflow 裁剪，也不被侧栏遮挡；
+   纵向位置由 updateToastOffset 写入 --toast-bottom（会话视图里让出发送区高度） */
+#toasts{position:fixed;z-index:190;right:16px;bottom:var(--toast-bottom,16px);display:flex;
+  flex-direction:column;gap:8px;width:min(80vw,340px)}
+#toasts[hidden]{display:none}
+/* 入场只做一次过渡（仅新入场的条目带 data-enter），不做持续动画；正文由样式限成两行 */
+.toast{display:flex;gap:10px;align-items:flex-start;background:var(--bg);border:1px solid var(--bd);
+  border-left:3px solid var(--mut);border-radius:8px;padding:8px 12px;box-shadow:0 8px 24px rgba(0,0,0,.16);
+  font-size:13px;line-height:1.45;cursor:pointer}
+.toast[data-enter]{animation:toast-in .18s ease-out}
+.toast-icon{flex:none}
+.toast-body{min-width:0;flex:1;display:flex;flex-direction:column}
+.toast-body>b{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.toast-body>span{color:var(--mut);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;
+  overflow:hidden;overflow-wrap:anywhere}
+.toast.reply{border-left-color:var(--acc)}
+.toast.approval{border-left-color:#d97706}
+.toast.failed{border-left-color:#dc2626}
+@keyframes toast-in{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
 /* 系统面板浮层：同 #queuepop 挂 body 顶层固定定位，锚定 header 的系统按钮 */
 #syspop{position:fixed;z-index:200;width:min(90vw,340px);background:var(--bg);border:1px solid var(--bd);
   border-radius:8px;padding:10px 14px;box-shadow:0 8px 24px rgba(0,0,0,.16);text-align:left}
@@ -387,6 +406,9 @@ body.quiet .msg[data-qempty]{display:none}
   main.convview .composer{margin:6px 10px calc(6px + env(safe-area-inset-bottom,0px))}
   .composer.info-panel{padding:8px 10px}
   #bgstrip{margin:0 10px}
+  /* 站内提示条：窄屏横向撑满，位于发送区之上，键盘弹出时再让出键盘高度 */
+  #toasts{left:8px;right:8px;width:auto;
+    bottom:calc(var(--keyboard-height,0px) + var(--toast-bottom,16px))}
   .composer textarea{resize:none}
   .composer-cog{display:inline-block}
   .composer-extra{display:none}
@@ -453,6 +475,7 @@ body.quiet .msg[data-qempty]{display:none}
   <main id="main"></main>
 </div>
 <div id="mask"></div>
+<div id="toasts" hidden aria-live="polite"></div>
 <div id="queuepop" hidden></div>
 <div id="syspop" hidden></div>
 <div id="tplpop" hidden role="dialog" aria-label="提示词模板"></div>
@@ -1212,6 +1235,7 @@ function autosizeComposer(box){
   const max = Math.max(72, Math.round((window.innerHeight || 800) * (narrow ? 0.25 : 0.4)));
   const height = Math.min(box.scrollHeight || 0, max);
   if(height > 0) box.style.height = height + "px";
+  updateToastOffset();   // 发送区高度变了，提示条的纵向位置跟着让
 }
 function trackVisualViewport(){
   // iOS Safari 的键盘覆盖在 layout viewport 上；用 visualViewport 的差值
@@ -1649,9 +1673,44 @@ function notifyOn(){
 }
 // 站内提示条：内存数组，按时间顺序（最早到期在前），整段写入 body 顶层的 #toasts
 const toasts = [];                  // {key, kind: reply|approval|failed, sid, title, body, until}
+let toastTimer = 0;                 // 单个定时器，排到最早一条到期
+const TOAST_ICON = {reply: "💬", approval: "✋", failed: "⚠️"};
 function pushToast(kind, sid, title, body, key){
   toasts.push({key, kind, sid, title, body, until: Date.now() + 6000});
   while(toasts.length > 3) toasts.shift();   // 最多叠 3 条，超出移除最旧的
+  renderToasts(key);   // 只有新入场的这条做过渡，重写的旧条不再闪一次
+  dismissToasts();
+}
+// 整段重写 #toasts：条数很少，不做增量 DOM；点击由容器上的事件委托处理。
+// enterKey 是刚入场的条目：节点每次重建，靠 data-enter 保证只有它播放入场过渡
+function renderToasts(enterKey){
+  const box = document.getElementById("toasts");
+  if(!box) return;
+  box.innerHTML = toasts.map(t =>
+    `<div class="toast ${t.kind}" data-sid="${esc(t.sid)}"${enterKey && t.key === enterKey ? " data-enter" : ""} role="status">` +
+    `<span class="toast-icon" aria-hidden="true">${TOAST_ICON[t.kind] || "🔔"}</span>` +
+    `<span class="toast-body"><b>${esc(t.title)}</b><span>${esc(t.body)}</span></span></div>`).join("");
+  box.hidden = !toasts.length;
+}
+// 移除已到期的条目并重渲染，再把定时器排到最早一条的 until；没有剩余条目就不排
+function dismissToasts(now = Date.now()){
+  const kept = toasts.filter(t => t.until > now);
+  if(kept.length !== toasts.length){ toasts.splice(0, toasts.length, ...kept); renderToasts(); }
+  clearTimeout(toastTimer); toastTimer = 0;
+  if(toasts.length) toastTimer = setTimeout(() => dismissToasts(), Math.max(0, toasts[0].until - now));
+}
+// 提示条的纵向位置：会话视图里让出发送区高度（+8px），其余视图用默认间距 16px。
+// 写成 CSS 变量，窄屏再叠加键盘高度
+function updateToastOffset(){
+  const root = document.documentElement;
+  if(!root || !root.style || !root.style.setProperty) return;
+  let bottom = 16;   // 列表等视图：默认间距
+  try{
+    const composer = document.querySelector && document.querySelector("main.convview .composer");
+    if(composer && composer.getBoundingClientRect)
+      bottom = Math.round(Number(composer.getBoundingClientRect().height) || 0) + 8;
+  }catch(e){ /* 查询失败按默认间距 */ }
+  root.style.setProperty("--toast-bottom", bottom + "px");
 }
 function sessionDisplayName(sid){
   const s = sessions.find(x => x.id === sid);
@@ -4173,6 +4232,9 @@ function renderMain(){
     mainEl.classList.toggle("convview", !!(view.session && !view.pending && !view.hosted));
   applyZen();   // convview 切换后同步沉浸/会话视图标记（列表页自动退出沉浸）
   applyQuiet(); // 同理同步降噪（列表页解除 quiet 类，偏好保留）
+  // 提示条纵向位置跟着视图切换：此时列表等旧 DOM 还在，convview 已是新值，离开会话视图
+  // 即回到默认间距；进入会话视图的发送区稍后才渲染，由 autosizeComposer 再校正一次
+  updateToastOffset();
   const projects = groupByProject();
   resolveViewProject(projects);
   // 遗留错误 URL 兜底：项目路径形如 <已知项目>/s/<相对文件路径>（浏览器把消息里的
@@ -4506,6 +4568,7 @@ async function setSleepTimer(minutes){
 document.getElementById("notifybtn").addEventListener("click", async () => {
   if(alertOn()){
     localStorage.setItem("notify", "0");
+    toasts.length = 0; renderToasts();   // 关掉提醒：已经显示的提示条立即消失
   }else{
     // 开关先落盘：提醒不依赖浏览器通知权限，页面可见时的站内提示不需要权限
     localStorage.setItem("notify", "1");
@@ -4520,6 +4583,12 @@ document.getElementById("notifybtn").addEventListener("click", async () => {
     }
   }
   updateNotifyBtn();
+});
+// 提示条每次整段重写 innerHTML，点击用事件委托：点到哪条就跳到对应会话
+document.getElementById("toasts").addEventListener("click", e => {
+  const el = (e.target && e.target.closest && e.target.closest(".toast")) || e.target;
+  const sid = el && el.dataset && el.dataset.sid;
+  if(sid) openSessionFromAlert(sid);
 });
 updateNotifyBtn();
 
