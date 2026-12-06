@@ -299,6 +299,24 @@ class ScanCacheTests(unittest.TestCase):
         # 扫描完成后用有效内容覆盖损坏缓存
         self.assertIsInstance(json.loads(self.cache_path.read_text(encoding="utf-8")), dict)
 
+    def test_usage_seen_survives_restart_across_split_message(self):
+        u = {"input_tokens": 10, "output_tokens": 2,
+             "cache_read_input_tokens": 30, "cache_creation_input_tokens": 0}
+
+        def part(text, epoch):
+            return {"type": "assistant", "timestamp": _ts(epoch),
+                    "message": {"id": "m1", "content": [{"type": "text", "text": text}],
+                                "usage": u}}
+        self.write([self.user_line("hello"), part("part 1", 1_700_000_001)])
+        monitor.Monitor(600).scan_once()
+        self.append(part("part 2", 1_700_000_002))
+        second = monitor.Monitor(600)
+        second.scan_once()
+        sess = second.by_sid("sid-1")
+        self.assertEqual(sess.assistant_msgs, 1)
+        self.assertEqual(sess.tokens["input"], 10)
+        self.assertEqual(sess.usage_v, config.USAGE_VERSION)
+
 
 class ScanLockTests(unittest.TestCase):
     def setUp(self):

@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import monitor
-from claude_sessions import util
+from claude_sessions import config, util
 
 
 class SessionStateTests(unittest.TestCase):
@@ -20,12 +20,17 @@ class SessionStateTests(unittest.TestCase):
         self.addCleanup(self.clock.stop)
         self.addCleanup(self.temp.cleanup)
 
-    def line(self, typ, content, timestamp=None, stop_reason=None, usage=None, **fields):
+    def line(self, typ, content, timestamp=None, stop_reason=None, usage=None,
+             mid=None, model=None, **fields):
         message = {"content": content}
         if stop_reason is not None:
             message["stop_reason"] = stop_reason
         if usage is not None:
             message["usage"] = usage
+        if mid is not None:
+            message["id"] = mid
+        if model is not None:
+            message["model"] = model
         obj = {
             "type": typ,
             "timestamp": timestamp or self.timestamp(self.now),
@@ -391,6 +396,72 @@ class SessionStateTests(unittest.TestCase):
             "input_tokens": 5, "output_tokens": 1})
         self.assertEqual(self.sess.context_tokens, 6)
         self.assertEqual(self.sess.tokens["input"], 15)
+
+    def test_repeated_message_id_counts_once_and_only_tops_up(self):
+        u1 = {"input_tokens": 10, "output_tokens": 2,
+              "cache_read_input_tokens": 30, "cache_creation_input_tokens": 4}
+        self.line("assistant", [{"type": "text", "text": "a"}], usage=u1, mid="m1", model="m")
+        self.line("assistant", [{"type": "text", "text": "b"}], usage=u1, mid="m1", model="m")
+        self.assertEqual(self.sess.assistant_msgs, 1)
+        self.assertEqual(self.sess.tokens,
+                         {"input": 10, "output": 2, "cache_read": 30, "cache_creation": 4})
+        grown = dict(u1, input_tokens=15, output_tokens=5)
+        self.line("assistant", [{"type": "text", "text": "c"}], usage=grown, mid="m1", model="m")
+        self.assertEqual((self.sess.tokens["input"], self.sess.tokens["output"]), (15, 5))
+        self.line("assistant", [{"type": "text", "text": "d"}],
+                  usage=dict(u1, input_tokens=1), mid="m1", model="m")
+        self.assertEqual(self.sess.tokens["input"], 15, "数值变小不回退")
+        self.line("assistant", [{"type": "text", "text": "e"}], usage=u1, mid="m2", model="m")
+        self.assertEqual(self.sess.assistant_msgs, 2)
+        self.assertEqual(self.sess.tokens["input"], 25)
+
+    def test_synthetic_and_api_error_lines_are_not_counted(self):
+        u = {"input_tokens": 10, "output_tokens": 2}
+        self.line("assistant", [{"type": "text", "text": "x"}],
+                  usage=u, mid="s1", model="<synthetic>")
+        self.assertEqual((self.sess.tokens["input"], self.sess.assistant_msgs), (0, 0))
+        self.mon.first_scan_done = True
+        self.line("assistant", [{"type": "text", "text": "API Error: boom"}],
+                  usage=u, mid="s2", model="<synthetic>",
+                  isApiErrorMessage=True, error="server_error")
+        self.assertEqual((self.sess.tokens["input"], self.sess.assistant_msgs), (0, 0))
+
+    def test_sidechain_usage_goes_to_subagent_tokens(self):
+        u = {"input_tokens": 50, "output_tokens": 5, "cache_read_input_tokens": 7}
+        self.line("assistant", [{"type": "text", "text": "sub"}],
+                  usage=u, mid="s1", model="m", isSidechain=True)
+        self.assertEqual(self.sess.tokens["input"], 0)
+        self.assertEqual(self.sess.subagent_tokens,
+                         {"input": 50, "output": 5, "cache_read": 7, "cache_creation": 0})
+        self.assertEqual(self.sess.assistant_msgs, 0)
+        self.line("assistant", [{"type": "text", "text": "main"}],
+                  usage=u, mid="m1", model="m")
+        self.assertEqual(self.sess.tokens["input"], 50)
+        self.assertEqual(self.sess.summary(300)["subagent_tokens"]["output"], 5)
+        self.assertEqual(self.sess.detail(300)["subagent_tokens"]["input"], 50)
+
+    def test_subagent_session_counts_its_own_sidechain_lines_as_main(self):
+        self.sess.is_subagent = True
+        self.line("assistant", [{"type": "text", "text": "sub"}],
+                  usage={"input_tokens": 50, "output_tokens": 5}, mid="s1", model="m",
+                  isSidechain=True)
+        self.assertEqual(self.sess.tokens["input"], 50)
+        self.assertEqual(self.sess.subagent_tokens["input"], 0)
+
+    def test_lines_without_message_id_each_count(self):
+        u = {"input_tokens": 3, "output_tokens": 1}
+        self.line("assistant", [{"type": "text", "text": "a"}], usage=u)
+        self.line("assistant", [{"type": "text", "text": "b"}], usage=u)
+        self.assertEqual((self.sess.assistant_msgs, self.sess.tokens["input"]), (2, 6))
+
+    def test_usage_seen_keeps_only_most_recent_ids(self):
+        with patch.object(config, "USAGE_SEEN_LIMIT", 2):
+            for mid in ("a", "b", "c"):
+                self.line("assistant", [{"type": "text", "text": mid}],
+                          usage={"input_tokens": 1}, mid=mid, model="m")
+            self.line("assistant", [{"type": "text", "text": "a again"}],
+                      usage={"input_tokens": 1}, mid="a", model="m")
+        self.assertEqual(self.sess.assistant_msgs, 4, "a 已被淘汰，再次出现按新消息计")
 
     def test_meta_source_tool_is_not_user_input(self):
         self.line("user", [{"type": "text", "text": "skill body"}],

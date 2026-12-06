@@ -1,8 +1,9 @@
 """Session：单个转录文件的累计解析状态，以及列表/详情的对外投影。"""
 import copy
+import threading
 from collections import Counter, deque
 
-from . import config, util
+from . import config, usage, util
 from .util import project_root
 
 
@@ -26,6 +27,15 @@ class Session:
         self.active_agents = set()    # 尚未收到匹配 tool_result 的 Agent tool_use id
         self.tool_uses = Counter()   # 工具名 -> 次数
         self.tokens = {"input": 0, "output": 0, "cache_read": 0, "cache_creation": 0}
+        # 子代理（sidechain）行的用量单独记，tokens 只算主对话
+        self.subagent_tokens = {"input": 0, "output": 0, "cache_read": 0, "cache_creation": 0}
+        # 最近若干个 message.id 及其已计数值：同一消息的多个 content block 行只计一次
+        self.usage_seen = usage.UsageSeen()
+        # 用量字段版本：新会话直接是当前版本；从没有 usage_v 的旧缓存恢复时为 1，
+        # 表示 tokens/assistant_msgs 还是按行累计的旧值，等待后台重算校正
+        self.usage_v = config.USAGE_VERSION
+        # 轮询线程与重算线程都会写用量字段；锁序只能是 mon.lock -> usage_lock
+        self.usage_lock = threading.Lock()
         self.user_msgs = 0
         self.assistant_msgs = 0
         self.first_ts = None
@@ -58,6 +68,12 @@ class Session:
 
     def cache_state(self):
         """返回可 JSON 序列化的累计状态；offset/buf 由调用方单独保存。"""
+        with self.usage_lock:
+            usage_state = {"tokens": dict(self.tokens),
+                           "subagent_tokens": dict(self.subagent_tokens),
+                           "usage_seen": self.usage_seen.to_list(),
+                           "usage_v": self.usage_v,
+                           "assistant_msgs": self.assistant_msgs}
         return {
             "cwd": self.cwd, "title": self.title, "ai_title": self.ai_title,
             "custom_title": self.custom_title, "model": self.model,
@@ -67,8 +83,8 @@ class Session:
             "subagents": copy.deepcopy(self.subagents),
             "active_agents": sorted(self.active_agents),
             "tool_uses": dict(self.tool_uses),
-            "tokens": dict(self.tokens),
-            "user_msgs": self.user_msgs, "assistant_msgs": self.assistant_msgs,
+            "user_msgs": self.user_msgs,
+            **usage_state,
             "first_ts": self.first_ts, "first_user": self.first_user,
             "last_user": self.last_user, "last_assistant": self.last_assistant,
             "last_event_ts": self.last_event_ts, "last_input_ts": self.last_input_ts,
@@ -135,6 +151,15 @@ class Session:
         if isinstance(tokens, dict):
             self.tokens = {k: tokens.get(k, 0) if isinstance(tokens.get(k, 0), int) else 0
                            for k in ("input", "output", "cache_read", "cache_creation")}
+        subagent_tokens = data.get("subagent_tokens")
+        if isinstance(subagent_tokens, dict):
+            self.subagent_tokens = {
+                k: subagent_tokens.get(k, 0) if isinstance(subagent_tokens.get(k, 0), int) else 0
+                for k in usage.CHANNELS}
+        self.usage_seen = usage.UsageSeen.from_list(data.get("usage_seen"))
+        # 只有缓存里明确是当前版本才算新口径；旧条目（没有 usage_v）标记为 1，
+        # tokens/assistant_msgs 仍是按行累计的旧值，由后台重算校正
+        self.usage_v = config.USAGE_VERSION if data.get("usage_v") == config.USAGE_VERSION else 1
         error = data.get("last_api_error")
         self.last_api_error = error if isinstance(error, dict) else None
         activity = data.get("activity")
@@ -204,6 +229,7 @@ class Session:
             "user_msgs": self.user_msgs,
             "assistant_msgs": self.assistant_msgs,
             "tokens": dict(self.tokens),
+            "subagent_tokens": dict(self.subagent_tokens),
         }
 
     def detail(self, stale_after, project=None):
