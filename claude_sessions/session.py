@@ -36,6 +36,10 @@ class Session:
         self.usage_v = config.USAGE_VERSION
         # 轮询线程与重算线程都会写用量字段；锁序只能是 mon.lock -> usage_lock
         self.usage_lock = threading.Lock()
+        # 主转录的可计行按"本地日期|模型"的计数桶 -> [input, output, cache_read,
+        # cache_creation, messages]，供用量面板汇总；各桶之和恒等于 tokens + subagent_tokens
+        # 与 assistant_msgs，随 cache_state 落盘
+        self.usage_buckets = {}
         # 独立子代理转录（projects/<proj>/<sid>/subagents/agent-*.jsonl）的用量：
         # 文件名 -> AgentUsage，由父会话的扫描增量跟读；agent_pending 是已登记后台
         # 首读、尚未完成的文件名；agent_checked_at 是上次看子代理目录的时间
@@ -80,6 +84,7 @@ class Session:
                            "subagent_tokens": dict(self.subagent_tokens),
                            "usage_seen": self.usage_seen.to_list(),
                            "agent_usage": usage.AgentUsage.to_list(self.agent_usage),
+                           "usage_buckets": usage.buckets_to_list(self.usage_buckets),
                            "usage_v": self.usage_v,
                            "assistant_msgs": self.assistant_msgs}
         return {
@@ -166,9 +171,17 @@ class Session:
                 for k in usage.CHANNELS}
         self.usage_seen = usage.UsageSeen.from_list(data.get("usage_seen"))
         self.agent_usage = usage.AgentUsage.from_list(data.get("agent_usage"))
+        # 旧缓存条目没有桶：恢复成空的，等后台重算补出来
+        self.usage_buckets = usage.buckets_from_list(data.get("usage_buckets"))
         # 只有缓存里明确是当前版本才算新口径；旧条目（没有 usage_v）标记为 1，
         # tokens/assistant_msgs 仍是按行累计的旧值，由后台重算校正
         self.usage_v = config.USAGE_VERSION if data.get("usage_v") == config.USAGE_VERSION else 1
+        if self.usage_v != config.USAGE_VERSION:
+            # 旧版本的条目会被整份重算：落盘的 usage_seen 记的是重算区域末尾的消息，
+            # 不是重启后轮询线程新计的那一半。留着会被 merge_tail 当成跨缓存边界的
+            # 消息从重算值里扣掉；清空后与最旧的条目走同一条流程（跨边界的那条在
+            # 重启后被当成新消息计一次，再由 carried 扣回）
+            self.usage_seen = usage.UsageSeen()
         error = data.get("last_api_error")
         self.last_api_error = error if isinstance(error, dict) else None
         activity = data.get("activity")

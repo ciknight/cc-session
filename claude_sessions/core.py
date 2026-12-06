@@ -1107,7 +1107,7 @@ class Monitor:
                 if isinstance(model, str) and model and not model.startswith("<synthetic"):
                     sess.model = model
             # 上下文 token 沿用去重时清洗过的数值：类型异常的用量当 0，不让这一行中途抛错
-            values = self._count_usage(sess, obj, sidechain)
+            values = self._count_usage(sess, obj, sidechain, ts_epoch)
             ctx = sum(values) if values else 0
             if ctx > 0 and not sidechain:
                 sess.context_tokens = ctx
@@ -1129,12 +1129,15 @@ class Monitor:
                     and not sess.pending_tools:
                 self._set_idle(sess)
 
-    def _count_usage(self, sess, obj, sidechain):
+    def _count_usage(self, sess, obj, sidechain, ts_epoch=None):
         """按 message.id 去重后累计用量与 assistant 消息数（子代理行单独记）。
 
         同一消息的多个 content block 行各带一份相同 usage：第一次见到的 id 计一条
         消息，重复 id 只在数值变大时补差值。子代理自身的转录每行都是 sidechain，
         它的用量仍记在 tokens；其 assistant_msgs 维持旧口径（不计）。
+        本次应加的数值同时进"本地日期|模型"计数桶（ts_epoch 是行时间戳的秒数）：
+        新消息按这一行的日期与模型定桶，重复行沿用这条消息第一次登记的桶；旧缓存
+        恢复的记录没有键，它们的差值不进桶（随后的后台重算会补出整份桶）。
         返回清洗后的四通道数值（不可计的行返回 None），上下文 token 沿用同一份数值。
         """
         rec = usage.usage_record(obj)
@@ -1142,14 +1145,23 @@ class Monitor:
             return None
         mid, values, _ = rec
         side = sidechain and not sess.is_subagent
+        counted = 1 if not sidechain else 0    # 只有主对话的消息计 assistant_msgs
         with sess.usage_lock:
             new = sess.usage_seen.is_new(mid)
-            delta = sess.usage_seen.record(mid, values, side)
-            if new and not sidechain:
-                sess.assistant_msgs += 1
+            key = None
+            if new:
+                msg = obj.get("message")
+                key = usage.bucket_key(ts_epoch, msg.get("model") if isinstance(msg, dict) else None)
+            delta = sess.usage_seen.record(mid, values, side, key)
+            if not new:
+                known = sess.usage_seen.items.get(mid)
+                key = usage.UsageSeen.key_of(known) if known else None
+            if new:
+                sess.assistant_msgs += counted
             target = sess.subagent_tokens if side else sess.tokens
             for i, name in enumerate(usage.CHANNELS):
                 target[name] += delta[i]
+            usage.bucket_add(sess.usage_buckets, key, delta, counted if new else 0)
         return values
 
     def _on_tool_use(self, sess, b, sidechain=False):
@@ -1578,7 +1590,8 @@ class Monitor:
         with sess.usage_lock:
             base = {"tokens": dict(sess.tokens),
                     "subagent_tokens": dict(sess.subagent_tokens),
-                    "assistant_msgs": sess.assistant_msgs}
+                    "assistant_msgs": sess.assistant_msgs,
+                    "usage_buckets": {k: list(v) for k, v in sess.usage_buckets.items()}}
             # 登记到应用之间不淘汰：跨缓存边界的消息要留给 merge_tail 拆分
             sess.usage_seen.hold = True
         job = (sess, sess.path, limit, base)
@@ -1681,8 +1694,23 @@ class Monitor:
                 self.cache_dirty = True
                 return False
             with sess.usage_lock:
-                # 新值 = 重算值 + (当前值 - 基线) - 跨边界消息的计入量：
-                # 那条消息的前半在重算范围里、后半已被轮询线程当成新消息计过
+                # 桶与数字同一个口径：新桶 = 重算桶 + (当前桶 - 基线桶) - 跨边界消息在
+                # 轮询线程那一侧的桶计入量（那条消息的前半在重算范围里、后半已被轮询
+                # 线程当成新消息计过）。carried_buckets 读的是 merge_tail 之前的
+                # usage_seen 记录，必须先算
+                carried_b = usage.carried_buckets(sess.usage_seen, result["tail"])
+                merged_buckets = {}
+                for source, sign in ((usage.buckets_from_list(result.get("buckets")), 1),
+                                     (sess.usage_buckets, 1),
+                                     (base.get("usage_buckets"), -1),
+                                     (carried_b, -1)):
+                    for key, vals in source.items():
+                        bucket = merged_buckets.setdefault(key, [0, 0, 0, 0, 0])
+                        for i in range(5):
+                            bucket[i] += sign * vals[i]
+                # 裁到不小于 0，全 0 的键丢掉
+                merged_buckets = {key: [v if v > 0 else 0 for v in vals]
+                                  for key, vals in merged_buckets.items() if any(vals)}
                 carried, msgs = sess.usage_seen.merge_tail(result["tail"])
                 for i, name in enumerate(usage.CHANNELS):
                     sess.tokens[name] = max(0, result["tokens"][name]
@@ -1694,6 +1722,7 @@ class Monitor:
                                                      - carried["subagent_tokens"][i])
                 sess.assistant_msgs = max(0, result["assistant_msgs"]
                                           + sess.assistant_msgs - base["assistant_msgs"] - msgs)
+                sess.usage_buckets = merged_buckets
                 sess.usage_seen.hold = False
                 sess.usage_seen.trim()
             sess.usage_v = config.USAGE_VERSION
@@ -1726,6 +1755,7 @@ class Monitor:
 
         目录里新出现的文件登记后台首读（已登记的不重复）；已有状态的文件从 pos
         增量读；比 offset 短的按截断处理、丢掉状态重读；目录里没了的丢掉状态。
+        上一版落盘的状态没有桶（has_buckets 为假）时登记一次整份重读补出桶。
         目录枚举在锁外；状态改写与增量解析都在 sess.usage_lock 内。每轮的增量读取
         有总量上限（AGENT_USAGE_TICK_BYTES），读满即止并把 agent_more 置真。
         """
@@ -1742,6 +1772,7 @@ class Monitor:
             return False          # 暂时读不了的目录：状态不动，下次再看
         changed = False
         schedule = []
+        reread = []               # 没有桶的旧状态：(文件名, 待替换的旧对象)
         budget = config.AGENT_USAGE_TICK_BYTES     # 本轮还能读多少字节
         with sess.usage_lock:
             present = {name for name, _ in files}
@@ -1756,6 +1787,12 @@ class Monitor:
                 if au is None:
                     if name not in sess.agent_pending:
                         schedule.append(name)          # 新出现的文件
+                    continue
+                if not au.has_buckets:
+                    # 上一版落盘的状态只有 6 个数、没有桶：整份重读一次补出桶
+                    # （带着待替换的旧对象）。排在截断与增量读取之前：重读会换掉整份状态
+                    if name not in sess.agent_pending:
+                        reread.append((name, au))
                     continue
                 if size < au.offset:
                     # 被截断：丢掉状态，重新从头读
@@ -1790,16 +1827,21 @@ class Monitor:
                     trial.pos = end
                     sess.agent_usage[name] = trial
                     changed = True
-        # 首读要在 usage_lock 外登记：inline 模式下应用结果时会再进 mon.lock
+        # 首读与补桶的重读要在 usage_lock 外登记：inline 模式下应用结果时会再进 mon.lock
         for name in schedule:
             self._schedule_agent_backfill(sess, sub_dir / name, name)
+        for name, old in reread:
+            self._schedule_agent_backfill(sess, sub_dir / name, name, old)
         return changed
 
-    def _schedule_agent_backfill(self, sess, path, name):
-        """登记一份子代理转录的首读：名字进 agent_pending，由后台线程从头读完。"""
+    def _schedule_agent_backfill(self, sess, path, name, old=None):
+        """登记一份子代理转录的首读：名字进 agent_pending，由后台线程从头读完。
+
+        old 是要被替换掉的旧状态（没有桶、等着整份重读的那份）；首读时为 None。
+        """
         with sess.usage_lock:
             sess.agent_pending.add(name)
-        job = ("agent", sess, path, name)
+        job = ("agent", sess, path, name, old)
         if self.usage_recount_inline:
             self._run_agent_backfill(job)
             return
@@ -1807,12 +1849,12 @@ class Monitor:
         self._start_usage_recount_thread()
 
     def _run_agent_backfill(self, job):
-        """从头读完一份子代理转录并并回父会话。
+        """从头读完一份子代理转录并并回父会话（首读，或给没有桶的旧状态补桶）。
 
         读失败或服务关闭时名字留在 agent_pending：不再重试、只记一行日志
         （持续报错的文件不该每轮刷屏），重启后会重来。返回是否已并回。
         """
-        _, sess, path, name = job
+        _, sess, path, name, old = job
         au = usage.AgentUsage()
         result = usage.scan_usage_lines(path, 0, au.feed,
                                         should_stop=self.shutdown_event.is_set,
@@ -1827,13 +1869,21 @@ class Monitor:
 
     def _apply_agent_backfill(self, job, state):
         """把首读结果写回父会话；父会话被截断重置换过对象、或文件已不在
-        登记里（目录里没了）时丢弃结果。"""
-        _, sess, path, name = job
+        登记里（目录里没了）时丢弃结果。
+
+        给旧状态补桶的重读（old 不为 None）要求那份旧对象还在原位：登记之后它已被
+        增量更新换掉时，重读的结果基于更早的内容，丢弃；下一次看目录时它仍没有桶，
+        会再排一次。
+        """
+        _, sess, path, name, old = job
         with self.lock:
             if self.sessions.get(str(sess.path)) is not sess:
                 return False
             with sess.usage_lock:
                 if name not in sess.agent_pending:
+                    return False
+                if old is not None and sess.agent_usage.get(name) is not old:
+                    sess.agent_pending.discard(name)
                     return False
                 sess.agent_usage[name] = state
                 sess.agent_pending.discard(name)

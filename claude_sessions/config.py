@@ -30,7 +30,9 @@ SCAN_MAX_BYTES_PER_TICK = 4 * 1024 * 1024
 SCAN_CACHE_BUF_LIMIT = 8 * 1024 * 1024
 
 # token 用量按 message.id 去重：同一 assistant 消息的多个 content block 行各带一份相同 usage
-USAGE_VERSION = 2                             # 用量字段版本；旧缓存条目没有它，恢复后需后台重算
+# 用量字段版本：1 是按行累计的旧值，2 已去重但没有桶，3 带按日期与模型的用量桶；
+# 旧缓存条目（没有 usage_v 或版本更早）恢复后由后台重算补齐
+USAGE_VERSION = 3
 USAGE_SEEN_LIMIT = 32                         # 每个会话记住最近多少个 message.id（实测重现间隔最大 10 行）
 USAGE_RECOUNT_CHUNK_BYTES = 8 * 1024 * 1024   # 旧缓存重算每读多少字节让出一次 GIL
 # 独立子代理转录的用量并入父会话：父会话非 working 时每 30 秒看一次子代理目录

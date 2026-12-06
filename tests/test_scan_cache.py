@@ -2,8 +2,10 @@ import builtins
 import hashlib
 import io
 import json
+import shutil
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -719,6 +721,79 @@ class ScanCacheTests(unittest.TestCase):
         self.assertEqual((sub.agent_usage, sub.agent_pending, sub.agent_checked_at),
                          ({}, set(), 0.0))
         self.assertEqual(self.agent_input(mon), 10, "父会话照常并入这份转录的用量")
+
+    # ---- 用量桶：旧条目补桶、跨边界消息只算一次 ----
+    def test_old_entry_gets_buckets_from_recount(self):
+        self.legacy_setup()
+        with patch.object(usage.time, "localtime", time.gmtime):
+            mon = monitor.Monitor(600)
+            mon.usage_recount_inline = True
+            mon.scan_once()
+            sess = mon.by_sid("sid-1")
+            self.assertEqual(sess.usage_buckets, {"2023-11-14|?": [20, 4, 60, 0, 2]})
+            self.assertEqual(sess.usage_v, config.USAGE_VERSION)
+
+    def test_straddling_message_is_counted_once_in_buckets(self):
+        self.split_setup()
+        with patch.object(usage.time, "localtime", time.gmtime):
+            mon = monitor.Monitor(600)
+            with patch.object(monitor.Monitor, "_start_usage_recount_thread", lambda self: None):
+                mon.scan_once()
+                sess = mon.by_sid("sid-1")
+                self.assertEqual(sess.usage_buckets, {"2023-11-14|?": [20, 4, 60, 0, 2]},
+                                 "重算前：重启后的两行各算一条")
+                job = mon.usage_recount_queue.get_nowait()
+                self.assertTrue(mon._apply_usage_recount(job, usage.recount(self.transcript, job[2])))
+            self.assertEqual(sess.usage_buckets, {"2023-11-14|?": [30, 6, 90, 0, 3]},
+                             "被边界劈开的 m2 在桶里只算一次")
+
+    def test_deduped_entry_without_buckets_is_recounted_unchanged(self):
+        # 上一版的缓存：已经按消息去重、没有桶（usage_v == 2）。重算后总数一字不变，只多出桶
+        self.write([self.user_line("hello"), self.legacy_line("m1", "a", 1_700_000_001)])
+        mon = monitor.Monitor(600)
+        mon.usage_recount_inline = True
+        mon.scan_once()
+        mon.save_scan_cache()
+        data = json.loads(self.cache_path.read_text(encoding="utf-8"))
+        state = data["files"][str(self.transcript)]["session"]
+        state["usage_v"] = 2
+        state.pop("usage_buckets")
+        state["usage_seen"] = [item[:6] for item in state["usage_seen"]]
+        self.cache_path.write_text(json.dumps(data), encoding="utf-8")
+        with patch.object(usage.time, "localtime", time.gmtime):
+            again = monitor.Monitor(600)
+            again.usage_recount_inline = True
+            again.scan_once()
+        sess = again.by_sid("sid-1")
+        self.assertEqual((sess.tokens, sess.assistant_msgs, sess.usage_v),
+                         ({"input": 10, "output": 2, "cache_read": 30, "cache_creation": 0}, 1,
+                          config.USAGE_VERSION))
+        self.assertEqual(sess.usage_buckets, {"2023-11-14|?": [10, 2, 30, 0, 1]})
+
+    def test_agent_state_without_buckets_is_reread_once(self):
+        self.write([self.user_line("hello")])
+        self.write_agent("agent-a.jsonl", [self.agent_line("a1", "a1", 10, 1),
+                                           self.agent_line("a2", "a2", 20, 2, 1_700_000_002)])
+        mon = monitor.Monitor(600)
+        mon.usage_recount_inline = True
+        mon.scan_once()
+        mon.save_scan_cache()
+        data = json.loads(self.cache_path.read_text(encoding="utf-8"))
+        agents = data["files"][str(self.transcript)]["session"]["agent_usage"]
+        self.assertEqual(len(agents[0]), 8, "新写入的状态带桶")
+        data["files"][str(self.transcript)]["session"]["agent_usage"] = [item[:6] for item in agents]
+        self.cache_path.write_text(json.dumps(data), encoding="utf-8")
+        with patch.object(usage.time, "localtime", time.gmtime):
+            again = monitor.Monitor(600)
+            again.usage_recount_inline = True
+            again.scan_once()
+            sess = again.by_sid("sid-1")
+            state = sess.agent_usage["agent-a.jsonl"]
+            self.assertIs(state.has_buckets, True)
+            self.assertEqual((state.buckets, state.total()), ({"2023-11-14|?": [10, 1, 0, 0, 1]}, [30, 3, 0, 0]))
+            self.assertEqual(again.agent_usage_scanned, 1)
+            again.scan_once()
+            self.assertEqual(again.agent_usage_scanned, 1, "补过一次就不再重读")
 
     # ---- 旧缓存重算：读失败重试、hold、线程空闲退出 ----
     def test_recount_retries_transient_read_failure(self):

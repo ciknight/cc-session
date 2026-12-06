@@ -1,5 +1,6 @@
 import json
 import tempfile
+import time
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
@@ -484,7 +485,8 @@ class SessionStateTests(unittest.TestCase):
         self.sess.agent_usage = {"agent-a.jsonl": first, "agent-b.jsonl": second}
         saved = json.loads(json.dumps(self.sess.cache_state()))
         self.assertEqual(saved["agent_usage"],
-                         [["agent-a.jsonl", 100, 10, 2, 3, 4], ["agent-b.jsonl", 50, 1, 1, 1, 1]])
+                         [["agent-a.jsonl", 100, 10, 2, 3, 4, [], None],
+                          ["agent-b.jsonl", 50, 1, 1, 1, 1, [], None]])
         restored = monitor.Session("sid-1", self.sess.path)
         restored.restore_cache(dict(saved, agent_usage=saved["agent_usage"] + ["bad", ["x", 1, 2]]))
         self.assertEqual(set(restored.agent_usage), {"agent-a.jsonl", "agent-b.jsonl"})
@@ -512,6 +514,32 @@ class SessionStateTests(unittest.TestCase):
             self.line("assistant", [{"type": "text", "text": "a again"}],
                       usage={"input_tokens": 1}, mid="a", model="m")
         self.assertEqual(self.sess.assistant_msgs, 4, "a 已被淘汰，再次出现按新消息计")
+
+    def test_usage_buckets_split_by_day_and_model_and_sum_to_totals(self):
+        u = {"input_tokens": 10, "output_tokens": 2,
+             "cache_read_input_tokens": 30, "cache_creation_input_tokens": 4}
+        with patch.object(usage.time, "localtime", time.gmtime):
+            self.line("assistant", [{"type": "text", "text": "a"}], usage=u, mid="m1", model="gpt",
+                      timestamp=self.timestamp(1_700_000_001))
+            self.line("assistant", [{"type": "text", "text": "b"}], usage=u, mid="m1", model="gpt",
+                      timestamp=self.timestamp(1_700_000_002))      # 同一条消息的续行：不重复计
+            grown = dict(u, input_tokens=15)
+            self.line("assistant", [{"type": "text", "text": "c"}], usage=grown, mid="m1", model="gpt",
+                      timestamp=self.timestamp(1_700_000_003))      # 补的差值进同一个桶
+            self.line("assistant", [{"type": "text", "text": "d"}], usage=u, mid="m2", model="glm",
+                      timestamp=self.timestamp(1_700_090_001))      # 第二天、另一个模型
+            self.line("assistant", [{"type": "text", "text": "s"}], usage=u, mid="s1", model="haiku",
+                      timestamp=self.timestamp(1_700_090_002), isSidechain=True)   # 计用量、不计消息数
+        self.assertEqual(self.sess.usage_buckets, {
+            "2023-11-14|gpt": [15, 2, 30, 4, 1], "2023-11-15|glm": [10, 2, 30, 4, 1],
+            "2023-11-15|haiku": [10, 2, 30, 4, 0]})
+        for i, name in enumerate(usage.CHANNELS):
+            self.assertEqual(sum(b[i] for b in self.sess.usage_buckets.values()),
+                             self.sess.tokens[name] + self.sess.subagent_tokens[name])
+        self.assertEqual(sum(b[4] for b in self.sess.usage_buckets.values()), self.sess.assistant_msgs)
+        restored = monitor.Session("sid-1", self.sess.path)
+        restored.restore_cache(json.loads(json.dumps(self.sess.cache_state())))
+        self.assertEqual(restored.usage_buckets, self.sess.usage_buckets)
 
     def test_meta_source_tool_is_not_user_input(self):
         self.line("user", [{"type": "text", "text": "skill body"}],
