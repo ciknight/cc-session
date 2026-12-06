@@ -218,6 +218,16 @@ uv run monitor.py --webhook http://localhost:3000/hook
 - **双时钟**：`last_input_ts` 只由真实用户输入推进（排除 tool_result、isMeta、
   origin/promptSource 注入、中断标记），`last_event_ts` 是最后一条带时间戳的转录事件；
   列表按 `last_input_ts` 排序、回退 `last_event_ts`。
+- **用量按消息去重**：Claude Code 把同一条 assistant 消息按 content block 写成多行、每行带一份
+  相同的 `usage`，`handle_line` 按 `message.id` 只计一次（`claude_sessions/usage.py`；同一 id
+  数值变大时只补差值，`<synthetic>` 与 `isApiErrorMessage` 不计，没有 id 的行各算一次），每个会话
+  只记最近 `config.USAGE_SEEN_LIMIT` 个 id 并随扫描缓存落盘。sidechain 行进 `subagent_tokens`，
+  `tokens` 只算主对话（子代理自身转录仍记在 `tokens`）；`assistant_msgs` 同样按消息计。当前版本的 CLI 把
+  子代理对话存成独立转录（`<parent>/subagents/agent-*.jsonl`），主转录里没有 sidechain 行，所以
+  `subagent_tokens` 通常为 0（独立子代理转录的用量尚未并入父会话）。
+  旧缓存条目没有 `usage_v`：恢复后由后台线程把缓存 offset 之前的 usage 重算一遍一次性校正
+  （跨缓存边界的消息从增量里扣掉、尾部 id 并入 `usage_seen`），完成前 `save_scan_cache`
+  沿用旧条目，读取失败则直接标记版本以免条目被永久冻结；测试用 `usage_recount_inline` 同步执行。
 - **claude 进程启动**：Windows 上默认把 `claude` 解析到原生 `claude.exe`
   （shim 同目录 → PATH → `~/.local/bin/claude.exe`），显式 `--claude-bin` 保持原样并告警；
   `.cmd/.bat` 只能经 cmd.exe 执行、参数会被二次解析且超时只杀到 cmd.exe。子进程统一用
@@ -326,9 +336,14 @@ uv run monitor.py --webhook http://localhost:3000/hook
 - **通知与连接健康**：SSE 慢消费者队列满时标记 `overflowed` 并断开连接（不再静默丢事件），
   客户端重连走 `snapshot` 全量对账；keepalive 为无 id 事件帧（15 秒，游标粘性不受影响），
   前端看门狗 90 秒无帧重建连接、回前台 45 秒检查（系统睡眠/网络切换造成的假死无错误事件），
-  后台不做定时重连。浏览器通知（header 🔔 开关存 localStorage `notify`，权限在用户手势里申请）
-  只由实时 SSE 事件驱动、仅页面隐藏时发送（新回复 `turn_finished` / 待审批 `interaction_pending` /
-  失败 `hosted_turn_done`、`remote_message_done`，按 kind+sid+id 5 秒冷却去重，覆盖两路重复投递），
+  后台不做定时重连。提醒（header 🔔 开关存 localStorage `notify`；权限在用户手势里申请，被拒或浏览器不支持时开关仍可开）
+  只由实时 SSE 事件驱动，按页面是否可见分流：隐藏时发浏览器通知（需通知权限），可见时显示站内提示条
+  （body 顶层 `#toasts`，宽屏右下角，窄屏横向撑满；会话视图里让到发送区及其上方状态胶囊之上、距其顶边
+  8px——位置按坐标算并在每次显示前重算，窄屏再叠加键盘高度；最多 3 条、6 秒消失、点击跳到对应会话，
+  可用高度不够时从最旧的起整条移除、顶部始终给会话头留出一块；
+  正开着的会话不提示，关掉开关立即清空），两条通道共用短回合阈值与冷却（新回复 `turn_finished` /
+  待审批 `interaction_pending` / 失败 `hosted_turn_done`、`remote_message_done`，
+  按 kind+sid+id 5 秒冷却去重，覆盖两路重复投递），
   重连对账与轮询不补发，点击通知聚焦并 `navigate` 到对应会话；
   无 Service Worker/推送/唤醒锁，系统睡眠零干预，睡眠期间错过的事件只更新看板不补通知。
   短回合过滤：`turn_finished` 与 `hosted_turn_done` 带 `duration`（回合秒数），
@@ -397,7 +412,12 @@ cwd 与「对话 N/M」计数并入概览折叠 `overviewHtml`——summary 一�
 在 `renderMain` 切换 `convview` 后同步——仅会话视图生效，返回列表自动退出、重进自动恢复。
 偏好与视觉态解耦：点击 token chip 展开概览只是**临时退出**（`zenSessionOff`，不落盘，
 轮询刷新不翻回），离开会话视图或手动点 ⛶ 即失效，重进仍按偏好恢复；⛶ 按钮点亮与
-aria 状态绑定当前视觉态。`autosizeComposer` 的输入框增高上限窄屏降为
+aria 状态绑定当前视觉态。另有**降噪模式**：会话头 ≋ 按钮切换 `body.quiet`（偏好存 localStorage `quiet`，
+仅会话视图生效，与沉浸模式互相独立）。可隐藏元素在渲染时打好标记——"完成"的工具卡、全部完成的同名
+工具组、成功的独立工具结果与备注带 `data-q="hide"`，降噪后没有可见内容的消息块带 `data-qempty`——
+切换只改 body 类，不重新渲染、不重新解析 Markdown；运行中、失败、未完成、待结果的工具卡，
+以及 Agent 卡、提问与审批卡、错误、文本、图片、思考、压缩标记、命令气泡始终可见。
+`autosizeComposer` 的输入框增高上限窄屏降为
 视口 25%（桌面 40%），长草稿不再吞掉近半屏消息区。
 所有设备的会话页发送框均常驻底部，滚动消息时不隐藏、不回弹，也不因滚动停止强制顶底。
 发送状态（发送中/排队/处理中/已完成/失败）显示为输入区上方的浮动胶囊，不占布局高度；
@@ -423,7 +443,8 @@ detail 轮询的 `commands`，仅托管会话有），`<details>` 的展开状�
 Agent 等给出摘要、类别色、状态与 diff 统计），运行中的卡默认展开、结果到达后自动收回
 （`detailsOpen` 用 `:running` 后缀隔离两阶段记忆，历史卡仍折叠），连续同名工具折叠成一组；
 成功的 Read/Grep/Glob 结果默认不展开。消息头提供复制按钮，图片点击打开全屏灯箱；SSE 断开时 header 的
-`#connbadge` 显示重连提示。模型行内的 `#tokchip` 显示上下文 token，点击展开概览。
+`#connbadge` 显示重连提示。模型行内的 `#tokchip` 显示上下文 token（悬停提示与详情概览另列子代理用量），
+点击展开概览；会话卡、概览摘要与侧栏项目合计的「输出 X tok」都是主对话加子代理。
 移动端用 `visualViewport` 计算 `--keyboard-height` 收缩 body，输入框按内容自适应高度，
 避免 iOS 键盘遮住发送区。
 消息草稿按会话/新建项目隔离，仅存页面内存；发送响应只消费提交时版本，异步回调不能清空
