@@ -3783,13 +3783,16 @@ test('用量面板：切换时间范围会重新取数并记住', async () => {
   await flush();
   assert.deepEqual(calls, ['/usage/stats?days=30'], '沿用上次选的范围');
   assert.equal(b.node('usrange').value, '30');
+  const dropdown = b.node('usrange').onchange;
   b.node('usrange').value = 'all';
   b.node('usrange').onchange();
   await flush();
   assert.equal(calls[1], '/usage/stats', '全部不加参数');
   assert.equal(b.run('usageRange'), 'all');
   assert.equal(store.usage_range, 'all', '记住选择');
-  assert.match(b.node('main').innerHTML, /<option value="all" selected>/);
+  // 两个范围取回的是同一份数据：面板不重画，下拉还是用户刚选的那个节点，不会被旧范围的标记顶回去
+  assert.equal(b.node('usrange').value, 'all');
+  assert.equal(b.node('usrange').onchange, dropdown, '下拉不重建');
 });
 
 test('用量面板：样式遵循图表规范', () => {
@@ -3845,7 +3848,7 @@ test('用量面板：条形悬停与聚焦显示同一份提示，监听只挂�
   assert.equal(tip.hidden, true, '点别处收起（触屏点按后没有悬停）');
   panel.dispatchEvent({type:'click', target:bar});
   assert.equal(tip.hidden, false, '点条形显示');
-  b.run('paintUsage()');
+  b.run('usageData = {...usageData, pending: 1}; paintUsage()');   // 数据变了才会重画（换新对象，不动共享的夹具）
   assert.equal(tip.hidden, true, '重画后旧节点已不在，提示框随之收起');
 });
 
@@ -3865,6 +3868,119 @@ test('用量面板：离开后停掉 10 秒刷新，回来重新取数', async (
   await flush();
   assert.equal(calls.length, 2, '回到面板重新取数');
   assert.match(b.node('main').innerHTML, /id="usagestate">统计完成/);
+});
+
+// 定时刷新的桩：记下排进去的回调，测试自己触发“10 秒到点”
+function usageTicker(b){
+  const timers = [];
+  b.context.setTimeout = (fn, ms) => { timers.push([fn, ms]); return timers.length; };
+  b.context.clearTimeout = id => { timers[id - 1] = null; };
+  return () => { const [fn, ms] = timers.find(Boolean); assert.equal(ms, 10000); fn(); };
+}
+
+test('用量面板：数据没变时定时刷新不重画', async () => {
+  const calls = [];
+  const b = boot(usageFetch(calls, usageFixture));
+  const tick = usageTicker(b);
+  b.run('navigate({usage:true,project:null,session:null,new:false})');
+  await flush();
+  const markup = b.node('main').innerHTML, writes = b.node('main').htmlWrites;
+  assert.match(markup, /<div id="usagebody"><div class="utiles">/, '指标、图例与三张表都在数据区里');
+  tick(b);
+  await flush();
+  assert.equal(calls.length, 2, '10 秒到点重新取数');
+  assert.equal(b.node('main').htmlWrites, writes, '数据没变：不重写 main，条形还是原来那些节点');
+  assert.equal(b.node('main').innerHTML, markup);
+  assert.equal(b.node('usagebody').htmlWrites, 0);
+  assert.equal(b.node('usage').classList.contains('is-loading'), false, '取数结束后恢复不透明度');
+});
+
+test('用量面板：数据变了只换数据区', async () => {
+  const calls = [];
+  let data = usageFixture;
+  const b = boot(async url => { calls.push(url); return url.startsWith('/usage') ? response(data) : response([]); });
+  const tick = usageTicker(b);
+  b.run('navigate({usage:true,project:null,session:null,new:false})');
+  await flush();
+  const writes = b.node('main').htmlWrites, markup = b.node('main').innerHTML;
+  const dropdown = b.node('usrange').onchange, tips = b.node('usage').listeners.pointerover.length;
+  data = {...usageFixture, pending:2,
+    projects:[{project:'/p/b',input:100,output:10,cache_read:30,cache_creation:30,messages:6}]};
+  tick();
+  await flush();
+  assert.equal(calls.length, 2);
+  assert.equal(b.node('main').htmlWrites, writes, '标题与范围下拉留在原处');
+  assert.equal(b.node('usrange').onchange, dropdown, '下拉不重建、不重绑');
+  assert.equal(b.node('usage').listeners.pointerover.length, tips, '面板不重建，提示框监听不重绑');
+  assert.equal(b.node('usagebody').htmlWrites, 1, '只换数据区');
+  assert.match(b.node('usagebody').innerHTML, /<div class="utiles">[\s\S]*<h3>按项目<\/h3>[\s\S]*<th scope="row">b<\/th>/);
+  assert.equal(b.node('usagestate').textContent, '统计中：还有 2 个会话未补齐，数字会继续变化');
+  assert.equal(b.node('main').innerHTML, markup, '整块 HTML 没有重写');
+});
+
+test('用量面板：重新进入时即使数据相同也整块画出', async () => {
+  const calls = [];
+  const b = boot(usageFetch(calls, usageFixture));
+  b.context.setTimeout = () => 0;
+  b.context.clearTimeout = () => {};
+  b.run('navigate({usage:true,project:null,session:null,new:false})');
+  await flush();
+  const first = b.node('main').innerHTML, writes = b.node('main').htmlWrites;
+  b.run('navigate({usage:false,project:null,session:null,new:false})');   // 离开：main 换成项目列表
+  assert.equal(b.run('usageMounted()'), false);
+  b.run('navigate({usage:true,project:null,session:null,new:false})');
+  await flush();
+  assert.equal(calls.length, 2);
+  assert.ok(b.node('main').htmlWrites >= writes + 2, '空壳与整块面板都重新画出来');
+  assert.equal(b.node('main').innerHTML, first);
+});
+
+test('用量面板：重画后提示框锚到同一根条形', async () => {
+  let data = usageFixture;
+  const b = boot(async url => url.startsWith('/usage') ? response(data) : response([]));
+  const tick = usageTicker(b);
+  b.run('navigate({usage:true,project:null,session:null,new:false})');
+  await flush();
+  const tip = b.node('viztip'), panel = b.node('usage');
+  // 桩 DOM 没有真正的查询：按“数据区写过几次”给出重画前后各代的条形，第 4 代起只剩 1 根
+  const generations = new Map();
+  const barsFor = gen => {
+    if(!generations.has(gen)) generations.set(gen, Array.from({length: gen >= 4 ? 1 : 2}, (_, i) => ({
+      gen, i, dataset:{tip:`第 ${gen} 代第 ${i} 根`}, focusCount:0,
+      closest(sel){ return sel === '.utable' ? table : this; },
+      focus(){ this.focusCount++; b.context.document.activeElement = this; }})));
+    return generations.get(gen);
+  };
+  const table = {querySelectorAll(){ return barsFor(1 + b.node('usagebody').htmlWrites); }};
+  panel.querySelectorAll = sel => sel === '.utable' ? [table] : [];
+  panel.dispatchEvent({type:'pointerover', target:barsFor(1)[1]});
+  assert.equal(tip.hidden, false);
+  assert.equal(tip.textContent, '第 1 代第 1 根');
+  // 数据变了只换数据区：同一位置（第 0 张表第 1 根）换成新节点，提示框跟着锚过去
+  data = {...usageFixture, pending:1};
+  tick();
+  await flush();
+  assert.equal(b.node('usagebody').htmlWrites, 1);
+  assert.equal(tip.hidden, false, '重画后提示框仍然显示');
+  assert.equal(b.run('usageTipAnchor'), barsFor(2)[1], '锚到同一位置的新条形');
+  assert.equal(tip.textContent, '第 2 代第 1 根');
+  assert.equal(barsFor(2)[1].focusCount, 0, '原来只是悬停：不移焦点');
+  // 键盘聚焦的条形：焦点跟着移到新条形上
+  b.context.document.activeElement = barsFor(2)[1];
+  data = {...usageFixture, pending:3};
+  tick();
+  await flush();
+  assert.equal(b.run('usageTipAnchor'), barsFor(3)[1]);
+  assert.equal(barsFor(3)[1].focusCount, 1, '原来有键盘焦点：焦点移过去');
+  assert.equal(barsFor(3)[0].focusCount, 0);
+  assert.equal(tip.textContent, '第 3 代第 1 根');
+  // 那个位置没有条形了（行数变少）：保持收起，不乱锚
+  b.context.document.activeElement = undefined;
+  data = {...usageFixture, pending:4};
+  tick();
+  await flush();
+  assert.equal(tip.hidden, true, '同一位置找不到条形就收起');
+  assert.equal(b.run('usageTipAnchor'), null);
 });
 
 test('审批档位：下拉有五档；命令行改了模式时下拉跟着变', async () => {

@@ -4533,13 +4533,33 @@ function bindUsageRange(){
     loadUsage();
   };
 }
+// 画在页面上的数据的签名（JSON.stringify(usageData)）。空壳（正在统计/取数失败）之后为 null；
+// 签名只在数据区还挂在页面上时生效——离开后重新进入先画空壳，即使数据与上次相同也整块画出来
+let usageSig = null;
 function paintUsage(){
+  const main = document.getElementById("main");
+  const sig = JSON.stringify(usageData);
+  // 数据区还在页面上：签名相同就不重画——条形还是原来那些节点（指针不动也有悬停提示），
+  // 范围下拉的展开与键盘焦点不受影响
+  const body = usageSig != null && usageMounted() ? document.getElementById("usagebody") : null;
+  if(body && sig === usageSig) return;
+  const mark = body ? usageTipMark() : null;   // 重画前记下提示框锚定的条形位置
   hideUsageTip();
-  document.getElementById("main").innerHTML = usageHtml(usageData);
-  bindUsageRange();
-  bindUsageTips();
+  if(body){
+    // 数据变了只换数据区与状态位：标题、范围下拉留在原处
+    body.innerHTML = usageBodyHtml(usageData);
+    const state = document.getElementById("usagestate");
+    if(state) state.textContent = usageStateText(usageData);
+  }else{
+    main.innerHTML = usageHtml(usageData);
+    bindUsageRange();
+    bindUsageTips();
+  }
+  usageSig = sig;
+  reanchorUsageTip(mark);
 }
 function showUsageState(text){
+  usageSig = null;        // 空壳里没有数据区，下一份数据必须整块画
   document.getElementById("main").innerHTML = usageShellHtml(text);
   bindUsageRange();       // 还没有数据时下拉仍可切换范围，相当于换条件重试
 }
@@ -4631,22 +4651,31 @@ function usageRangeHtml(){
       .map(([v, label]) => `<option value="${v}"${v === range ? " selected" : ""}>${label}</option>`).join("") +
     "</select></label>";
 }
+function usageStateText(data){
+  const pending = Number(data && data.pending) || 0;
+  return pending > 0 ? `统计中：还有 ${pending} 个会话未补齐，数字会继续变化` : "统计完成";
+}
+// 标题行：标题、范围下拉与状态位。整块画与空壳共用，数据刷新时这一行留在原处
+function usageHeadHtml(state){
+  return `<section class="usage" id="usage"><div class="uhead"><h2>用量</h2>${usageRangeHtml()}` +
+    `<span class="mut" id="usagestate">${esc(state)}</span></div>`;
+}
 // 只有标题、范围下拉和状态位的空壳：首次进入先显示“正在统计…”，取数失败时显示原因
 function usageShellHtml(state){
-  return `<section class="usage" id="usage"><div class="uhead"><h2>用量</h2>${usageRangeHtml()}` +
-    `<span class="mut" id="usagestate">${esc(state)}</span></div></section>`;
+  return usageHeadHtml(state) + "</section>";
 }
 function usageHtml(data){
   data = data || {};
+  return usageHeadHtml(usageStateText(data)) + `<div id="usagebody">${usageBodyHtml(data)}</div></section>`;
+}
+// 数据区：指标、图例与三张表。数据变了只换这一块，标题行不重建
+function usageBodyHtml(data){
+  data = data || {};
   const days = Array.isArray(data.days) ? data.days : [];
   const totals = usageTotals(days);       // 三张表是同一批数据的不同分组，按天表求和即总计
-  const pending = Number(data.pending) || 0;
-  const state = pending > 0 ? `统计中：还有 ${pending} 个会话未补齐，数字会继续变化` : "统计完成";
   const tile = (label, value) => `<div class="utile"><span>${label}</span><b>${value}</b></div>`;
   // 三张表是同一种行：名称、条形、四个通道、命中率；按天最近的在最上面，模型与项目沿用接口的排序
-  return `<section class="usage" id="usage"><div class="uhead"><h2>用量</h2>${usageRangeHtml()}` +
-    `<span class="mut" id="usagestate">${esc(state)}</span></div>` +
-    `<div class="utiles">${tile("命中率", usagePct(usageHit(totals)))}${tile("输入", fmtTok(totals.input))}` +
+  return `<div class="utiles">${tile("命中率", usagePct(usageHit(totals)))}${tile("输入", fmtTok(totals.input))}` +
     `${tile("输出", fmtTok(totals.output))}${tile("缓存读", fmtTok(totals.cache_read))}` +
     `${tile("缓存写", fmtTok(totals.cache_creation))}${tile("消息", fmtTok(totals.messages))}</div>` +
     '<div class="ulegend"><span><i class="us1"></i>缓存读</span><span><i class="us2"></i>缓存写</span>' +
@@ -4654,7 +4683,7 @@ function usageHtml(data){
     '<span class="mut">条形长度 = 提示词总量（输入 + 缓存读 + 缓存写）</span></div>' +
     `<h3>按天</h3>${usageTableHtml(days.slice().reverse(), "日期", usageDayLabel)}` +
     `<h3>按模型</h3>${usageTableHtml(data.models, "模型", r => r.model || "?")}` +
-    `<h3>按项目</h3>${usageTableHtml(data.projects, "项目", r => projName(r.project))}</section>`;
+    `<h3>按项目</h3>${usageTableHtml(data.projects, "项目", r => projName(r.project))}`;
 }
 let usageTipAnchor = null;   // 提示框当前锚定的条形（悬停、聚焦或点按的）
 function hideUsageTip(){
@@ -4682,6 +4711,33 @@ function showUsageTip(el){
   tip.hidden = false;
   placeUsageTip(tip, el);
 }
+// 提示框锚定的条形在面板里的位置：第 t 张表里的第 i 根，以及它是否有键盘焦点。
+// 没有锚点、或量不到位置（锚点不在表里）时为 null
+function usageTipMark(){
+  const el = usageTipAnchor;
+  if(!el || !el.closest) return null;
+  const panel = document.getElementById("usage");
+  const tables = panel && panel.querySelectorAll ? panel.querySelectorAll(".utable") : [];
+  const table = el.closest(".utable");
+  const bars = table && table.querySelectorAll ? table.querySelectorAll(".ubar") : [];
+  const t = Array.prototype.indexOf.call(tables, table), i = Array.prototype.indexOf.call(bars, el);
+  if(t < 0 || i < 0) return null;
+  return {t, i, focused: document.activeElement === el};
+}
+// 换数据区后条形都是新节点，旧锚点已不在页面里：把提示框重新锚定到同一位置的条形
+// （指针不动不会再触发悬停，不补上提示就收起后不再出现），原来有键盘焦点的把焦点移过去；
+// 那个位置没有条形了（行数变少、表没了）就保持收起
+function reanchorUsageTip(mark){
+  if(!mark) return;
+  const panel = document.getElementById("usage");
+  const tables = panel && panel.querySelectorAll ? panel.querySelectorAll(".utable") : [];
+  const table = tables[mark.t];
+  const bars = table && table.querySelectorAll ? table.querySelectorAll(".ubar") : [];
+  const bar = bars[mark.i];
+  if(!bar) return;
+  showUsageTip(bar);
+  if(mark.focused && bar.focus) bar.focus();
+}
 // 滚动或视口变化后条形位置变了：提示框跟着条形重新定位，悬停与键盘聚焦一视同仁。
 // 悬停的提示若一滚就收起，指针不动就不会再有悬停事件，提示再也不出现；Tab 到视野外的
 // 条形时浏览器也会先滚动，聚焦的提示同样不能因此消失。指针确实已离开条形时，浏览器在
@@ -4693,7 +4749,8 @@ function reflowUsageTip(){
   else hideUsageTip();
 }
 // 条形提示框：悬停、键盘聚焦与触屏点按看到同一份内容。
-// 监听绑在面板自己的节点上（每次重画都是新节点，随之重绑），不挂在 main 上：
+// 监听绑在面板自己的节点上（整块重画都是新节点，随之重绑；只换数据区时面板节点不变，不用重绑），
+// 不挂在 main 上：
 // main 不再有 focusin 等监听是队列浮层「只在点击时展开」的回归前提
 function bindUsageTips(){
   const panel = document.getElementById("usage");
