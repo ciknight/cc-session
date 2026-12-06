@@ -3405,3 +3405,41 @@ test('降噪标记：只剩已完成工具调用的消息块整块隐藏', () =>
   assert.doesNotMatch(html([{type:"error",text:"boom"}]), /data-qempty/);
   assert.doesNotMatch(html([{type:"command",command:"/clear"}]), /data-qempty/, '命令气泡');
 });
+
+test('降噪开关：会话头按钮切换、仅会话视图生效、偏好跨视图保留、与沉浸独立', async () => {
+  const b = boot(async url => {
+    if(url === '/sessions/sid') return response({id:'sid',cwd:'/project',state:'idle',
+      tokens:{},tool_uses:{},subagents:[],tasks:[]});
+    if(url.startsWith('/sessions/sid/messages')) return response({messages:[],total:0,end:0,size:0});
+    return response({});
+  });
+  const store = {};
+  b.context.localStorage = {getItem:k => store[k] ?? null, setItem:(k,v) => {store[k] = String(v);}};
+  await b.run('view={project:"/project",session:"sid",new:false}; renderConversation("sid",true)');
+  assert.match(b.node('main').innerHTML, /id="quietbtn"[^>]*aria-pressed="false"/);
+  const btn = b.node('quietbtn');
+  b.node('main').classList.add('convview');
+  btn.click();
+  assert.equal(btn.dataset.attr_aria_pressed, 'true');
+  assert.ok(btn.classList.contains('on'));
+  assert.ok(b.context.document.body.classList.contains('quiet'), '会话视图开启降噪');
+  assert.equal(store.quiet, '1');
+  // 离开会话视图：降噪解除、偏好保留
+  b.node('main').classList.remove('convview');
+  b.run('applyQuiet()');
+  assert.equal(b.context.document.body.classList.contains('quiet'), false);
+  assert.equal(b.run('quietPref'), true);
+  // 再次进入会话视图：按偏好恢复
+  b.run('view={project:null,session:"sid",pending:false,hosted:false}; renderMain()');
+  await flush();
+  assert.ok(b.context.document.body.classList.contains('quiet'), '重回会话视图恢复降噪');
+  assert.equal(b.context.document.body.classList.contains('zen'), false, '降噪不牵动沉浸');
+  // 两者互相独立
+  b.run('setZen(true)');
+  assert.ok(b.context.document.body.classList.contains('quiet'));
+  assert.ok(b.context.document.body.classList.contains('zen'), '可以同时开');
+  b.node('quietbtn').click();
+  assert.equal(b.context.document.body.classList.contains('quiet'), false);
+  assert.equal(store.quiet, '0');
+  assert.ok(b.context.document.body.classList.contains('zen'), '关闭降噪不牵动沉浸');
+});
