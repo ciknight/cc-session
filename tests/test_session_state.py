@@ -397,6 +397,19 @@ class SessionStateTests(unittest.TestCase):
         self.assertEqual(self.sess.context_tokens, 6)
         self.assertEqual(self.sess.tokens["input"], 15)
 
+    def test_malformed_usage_numbers_are_zero_and_do_not_break_the_line(self):
+        # 数值类型异常：当 0 计入（有限浮点取整），同一行的其余处理照常完成，
+        # 不让这行每轮从同一位置报错重放
+        self.line("assistant", [{"type": "text", "text": "ok"}], stop_reason="end_turn",
+                  usage={"input_tokens": "12", "output_tokens": None,
+                         "cache_read_input_tokens": -5, "cache_creation_input_tokens": 7.0},
+                  mid="m1", model="m")
+        self.assertEqual(self.sess.tokens,
+                         {"input": 0, "output": 0, "cache_read": 0, "cache_creation": 7})
+        self.assertEqual(self.sess.assistant_msgs, 1)
+        self.assertEqual(self.sess.last_assistant, "ok")
+        self.assertEqual(self.sess.state, "idle")
+
     def test_repeated_message_id_counts_once_and_only_tops_up(self):
         u1 = {"input_tokens": 10, "output_tokens": 2,
               "cache_read_input_tokens": 30, "cache_creation_input_tokens": 4}

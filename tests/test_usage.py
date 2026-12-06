@@ -57,7 +57,8 @@ class UsageSeenTests(unittest.TestCase):
         self.assertIs(seen.is_new("a"), False)
         self.assertEqual(seen.record("a", (10, 2, 30, 4), False), (0, 0, 0, 0))
         self.assertEqual(seen.record("a", (15, 1, 30, 4), False), (5, 0, 0, 0))
-        self.assertEqual(seen.record("a", (20, 9, 30, 4), False), (5, 8, 0, 0))
+        # 记录取各通道出现过的最大值：输出此前最大是 2（中间降到 1 不影响），这里补 9 - 2
+        self.assertEqual(seen.record("a", (20, 9, 30, 4), False), (5, 7, 0, 0))
         self.assertEqual(seen.record("a", (0, 0, 0, 0), False), (0, 0, 0, 0))
 
     def test_without_id_every_line_counts(self):
@@ -90,6 +91,14 @@ class UsageSeenTests(unittest.TestCase):
         self.assertEqual(carried, {"tokens": (0, 0, 0, 0), "subagent_tokens": (5, 1, 0, 0)})
         self.assertEqual(msgs, 1)
         self.assertEqual([mid for mid, _ in seen.items.items()], ["m8", "m9", "m10"])
+        # 重启后那一半的数值更大：只扣掉两半里较小的部分，这条消息最终按较大值计
+        bigger = usage.UsageSeen(limit=8)
+        bigger.record("m9", (8, 2, 0, 0), False)
+        carried, msgs = bigger.merge_tail([["m9", 5, 1, 0, 0, 0]])
+        self.assertEqual(carried, {"tokens": (5, 1, 0, 0), "subagent_tokens": (0, 0, 0, 0)})
+        self.assertEqual(msgs, 1)
+        self.assertEqual(bigger.to_list(), [["m9", 8, 2, 0, 0, 0]])
+        self.assertEqual(bigger.record("m9", (8, 2, 0, 0), False), (0, 0, 0, 0))
 
 
 class RecountTests(unittest.TestCase):

@@ -87,8 +87,10 @@ class UsageSeen:
         for i in range(4):
             diff = values[i] - rec[i]
             delta.append(diff if diff > 0 else 0)
-        # 记录换成这一行的数值：数值变小不回退累计，但后续只与最新一行比较
-        rec[:] = [*values, rec[4]]
+            if diff > 0:
+                rec[i] = values[i]
+        # 记录保留各通道出现过的最大值：数值变小不回退累计，之后也只与最大值比较，
+        # 同一消息累计进来的正好是它最终（最大）的用量
         return tuple(delta)
 
     def to_list(self):
@@ -119,8 +121,9 @@ class UsageSeen:
     def merge_tail(self, tail):
         """把重算得到的尾部 id 并入，返回 (carried, msgs)。
 
-        carried 是"跨缓存边界的消息"已被轮询线程计入的数值（按主链/子代理分开），
-        调用方要从重算之后的增量里扣掉；msgs 是这类消息的条数。
+        carried 是"跨缓存边界的消息"已被轮询线程计入、要从重算之后的增量里扣掉的
+        数值（按主链/子代理分开，只扣两半里较小的部分，这条消息按较大值计一次）；
+        msgs 是这类消息的条数。
         """
         merged = OrderedDict()
         for item in tail:
@@ -131,7 +134,8 @@ class UsageSeen:
             if mid in merged:
                 bucket = "subagent_tokens" if rec[4] else "tokens"
                 for i in range(4):
-                    carried[bucket][i] += rec[i]
+                    # 只扣掉两半里较小的部分：这条消息最终按较大的数值计一次
+                    carried[bucket][i] += min(rec[i], merged[mid][i])
                     merged[mid][i] = max(merged[mid][i], rec[i])
                 msgs += 1
             else:

@@ -1103,10 +1103,9 @@ class Monitor:
                 # <synthetic> 是错误/占位消息的模型名，不能覆盖真实模型
                 if isinstance(model, str) and model and not model.startswith("<synthetic"):
                     sess.model = model
-            self._count_usage(sess, obj, sidechain)
-            usage = msg.get("usage") or {}
-            ctx = (usage.get("input_tokens", 0) + usage.get("cache_creation_input_tokens", 0)
-                   + usage.get("cache_read_input_tokens", 0) + usage.get("output_tokens", 0))
+            # 上下文 token 沿用去重时清洗过的数值：类型异常的用量当 0，不让这一行中途抛错
+            values = self._count_usage(sess, obj, sidechain)
+            ctx = sum(values) if values else 0
             if ctx > 0 and not sidechain:
                 sess.context_tokens = ctx
             blocks = content if isinstance(content, list) else []
@@ -1133,10 +1132,11 @@ class Monitor:
         同一消息的多个 content block 行各带一份相同 usage：第一次见到的 id 计一条
         消息，重复 id 只在数值变大时补差值。子代理自身的转录每行都是 sidechain，
         它的用量仍记在 tokens；其 assistant_msgs 维持旧口径（不计）。
+        返回清洗后的四通道数值（不可计的行返回 None），上下文 token 沿用同一份数值。
         """
         rec = usage.usage_record(obj)
         if rec is None:
-            return
+            return None
         mid, values, _ = rec
         side = sidechain and not sess.is_subagent
         with sess.usage_lock:
@@ -1147,6 +1147,7 @@ class Monitor:
             target = sess.subagent_tokens if side else sess.tokens
             for i, name in enumerate(usage.CHANNELS):
                 target[name] += delta[i]
+        return values
 
     def _on_tool_use(self, sess, b, sidechain=False):
         name, inp, tid = b.get("name"), b.get("input") or {}, b.get("id")
