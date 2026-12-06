@@ -105,6 +105,150 @@ class UsageSeenTests(unittest.TestCase):
         self.assertEqual(bigger.to_list(), [["m9", 8, 2, 0, 0, 0]])
         self.assertEqual(bigger.record("m9", (8, 2, 0, 0), False), (0, 0, 0, 0))
 
+    def test_usage_seen_hold_keeps_ids_until_released(self):
+        seen = usage.UsageSeen(limit=2)
+        self.assertIs(seen.hold, False)
+        seen.hold = True
+        for mid in "abcde":
+            seen.record(mid, (1, 1, 1, 1), False)
+        self.assertEqual([mid for mid, _ in seen.items.items()], list("abcde"))
+        self.assertEqual(seen.to_list(), [["d", 1, 1, 1, 1, 0], ["e", 1, 1, 1, 1, 0]],
+                         "落盘仍只带最近 limit 个")
+        seen.hold = False
+        seen.trim()
+        self.assertEqual([mid for mid, _ in seen.items.items()], ["d", "e"])
+        seen.record("f", (1, 1, 1, 1), False)
+        self.assertEqual([mid for mid, _ in seen.items.items()], ["e", "f"], "释放后恢复淘汰")
+
+
+class AgentUsageTests(unittest.TestCase):
+    def test_open_message_seals_when_next_message_starts(self):
+        au = usage.AgentUsage()
+        au.feed(0, 100, "X", (10, 1, 5, 0))
+        au.feed(100, 200, "X", (10, 1, 5, 0))
+        self.assertEqual(au.total(), [10, 1, 5, 0], "同一条消息的后续行不重复计")
+        au.feed(200, 300, "Y", (20, 2, 0, 0))
+        au.feed(300, 400, "Y", (25, 2, 0, 0))
+        au.feed(400, 450, None, (3, 3, 3, 3))
+        self.assertEqual(au.total(), [38, 6, 8, 3])
+        self.assertEqual(au.state(), [450, 38, 6, 8, 3])
+
+    def test_restart_rereads_open_message_exactly_once(self):
+        # (行起点, 行终点, 消息 id, 四通道)：X 的最大值在第一行、Y 与 Z 在后续行，
+        # 中间夹一条没有 id 的行
+        lines = [
+            (0, 100, "X", (12, 1, 5, 0)), (100, 200, "X", (10, 1, 5, 0)),
+            (200, 300, "Y", (20, 2, 0, 0)), (300, 400, "Y", (25, 2, 0, 0)),
+            (400, 450, None, (3, 3, 3, 3)),
+            (450, 600, "Z", (7, 8, 9, 10)), (600, 650, "Z", (7, 9, 9, 10)),
+        ]
+        starts = {line[0] for line in lines} | {lines[-1][1]}
+        whole = usage.AgentUsage()
+        for line in lines:
+            whole.feed(*line)
+        for cut in range(len(lines) + 1):
+            au = usage.AgentUsage()
+            for line in lines[:cut]:
+                au.feed(*line)
+            state = au.state()
+            nxt = lines[cut][0] if cut < len(lines) else lines[-1][1]
+            # 落盘位置永远停在一条消息的起点（无 id 的行越过去），且不越过下一条未读的行
+            self.assertIn(state[0], starts, cut)
+            self.assertLessEqual(state[0], nxt, cut)
+            restarted = usage.AgentUsage(state[0], state[1:])
+            for line in lines:
+                if line[0] >= state[0]:
+                    restarted.feed(*line)
+            self.assertEqual(restarted.total(), whole.total(), f"在第 {cut} 行之后落盘")
+            self.assertEqual(restarted.state(), whole.state(), cut)
+
+    def test_line_without_id_seals_immediately(self):
+        au = usage.AgentUsage()
+        au.feed(0, 10, None, (1, 1, 1, 1))
+        au.feed(10, 20, None, (2, 0, 0, 0))
+        self.assertEqual((au.total(), au.state()), ([3, 1, 1, 1], [20, 3, 1, 1, 1]))
+        # 没有可用 id 的行不占"未封口"的位置：之后的消息照常从自己的起点开始
+        au.feed(20, 30, "a", (5, 0, 0, 0))
+        au.feed(30, 40, "b", (4, 0, 0, 0))
+        self.assertEqual((au.total(), au.state()), ([12, 1, 1, 1], [30, 8, 1, 1, 1]))
+
+    def test_state_roundtrip_drops_malformed(self):
+        mapping = {"agent-b.jsonl": usage.AgentUsage(300, (1, 2, 3, 4)),
+                   "agent-a.jsonl": usage.AgentUsage(50, (5, 0, 0, 0))}
+        listed = usage.AgentUsage.to_list(mapping)
+        self.assertEqual(listed, [["agent-a.jsonl", 50, 5, 0, 0, 0],
+                                  ["agent-b.jsonl", 300, 1, 2, 3, 4]])
+        restored = usage.AgentUsage.from_list(listed + [
+            "bad", None, ["agent-c.jsonl", 1, 2], ["agent-c.jsonl", 1, 2, 3, 4, 5, 6],
+            ["agent-c.jsonl", -1, 0, 0, 0, 0], ["agent-c.jsonl", 1, -1, 0, 0, 0],
+            ["", 0, 0, 0, 0, 0], [7, 0, 0, 0, 0, 0], ["agent-c.jsonl", 1.5, 0, 0, 0, 0],
+            ["agent-c.jsonl", True, 0, 0, 0, 0]])
+        self.assertEqual(set(restored), {"agent-a.jsonl", "agent-b.jsonl"})
+        self.assertEqual(restored["agent-a.jsonl"].state(), [50, 5, 0, 0, 0])
+        self.assertEqual(restored["agent-b.jsonl"].state(), [300, 1, 2, 3, 4])
+        self.assertEqual((restored["agent-b.jsonl"].total(), restored["agent-b.jsonl"].pos),
+                         ([1, 2, 3, 4], 300))
+        self.assertEqual(usage.AgentUsage.from_list(None), {})
+        self.assertEqual(usage.AgentUsage.from_list("bad"), {})
+
+    def test_copy_feeds_independently(self):
+        au = usage.AgentUsage()
+        au.feed(0, 100, "X", (10, 1, 5, 0))
+        au.feed(100, 200, "X", (12, 1, 5, 0))
+        dup = au.copy()
+        dup.pos = 200
+        dup.feed(200, 300, "Y", (20, 2, 0, 0))
+        # pos 由调用方按 scan_usage_lines 的返回值推进，feed 不动它
+        self.assertEqual((dup.state(), dup.pos), ([200, 12, 1, 5, 0], 200))
+        self.assertEqual((au.state(), au.pos), ([0, 0, 0, 0, 0], 0))
+        self.assertEqual(au.total(), [12, 1, 5, 0])
+
+
+class ScanUsageLinesTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "agent-x.jsonl"
+
+    def test_scan_usage_lines_feeds_countable_lines_and_leaves_partial_line(self):
+        lines = [json.dumps({"type": "user", "message": {"content": "hi"}}) + "\n",
+                 json.dumps(assistant("m1", (10, 1, 0, 0))) + "\n",
+                 json.dumps(assistant("m2", (20, 2, 0, 0))) + "\n"]
+        data = "".join(lines).encode()
+        first_end = len(lines[0])
+        second_end = first_end + len(lines[1])
+        half = second_end + 5                        # 第三行只写到一半
+        self.path.write_bytes(data[:half])
+        got = []
+        ret = usage.scan_usage_lines(self.path, 0, lambda *a: got.append(a))
+        self.assertEqual(ret, second_end, "半行留置：返回它的起点")
+        self.assertEqual(got, [(first_end, second_end, "m1", (10, 1, 0, 0))])
+        # limit 切在行中间：这一行不交，返回它的起点
+        got.clear()
+        self.assertEqual(
+            usage.scan_usage_lines(self.path, 0, lambda *a: got.append(a), limit=half + 3),
+            second_end)
+        self.assertEqual(got, [(first_end, second_end, "m1", (10, 1, 0, 0))])
+        # 补全半行后从返回值接着扫：只收到第三行，读到文件末尾
+        with self.path.open("ab") as f:
+            f.write(data[half:])
+        got.clear()
+        end = usage.scan_usage_lines(self.path, ret, lambda *a: got.append(a))
+        self.assertEqual(end, len(data))
+        self.assertEqual(got, [(second_end, len(data), "m2", (20, 2, 0, 0))])
+        got.clear()
+        self.assertEqual(usage.scan_usage_lines(self.path, end, lambda *a: got.append(a)),
+                         len(data))
+        self.assertEqual(got, [])
+
+    def test_scan_usage_lines_missing_file_and_stop(self):
+        self.assertIsNone(usage.scan_usage_lines(self.path, 0, lambda *a: None))
+        self.path.write_bytes(
+            json.dumps(assistant("m1", (10, 1, 0, 0))).encode() + b"\n")
+        self.assertIs(usage.scan_usage_lines(
+            self.path, 0, lambda *a: self.fail("中止后不应再喂行"),
+            should_stop=lambda: True), usage.RECOUNT_ABORTED)
+
 
 class RecountTests(unittest.TestCase):
     def setUp(self):
