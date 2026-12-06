@@ -756,6 +756,20 @@ function fmtTok(n){
   if(n >= 1e3) return (n/1e3).toFixed(1) + "k";
   return String(n);
 }
+// 子代理用量：主对话之外、sidechain 行记到 subagent_tokens 的那部分；三个通道全为 0
+// （或旧服务端没有这个字段）时 has 为 false，悬停提示与概览不列出
+function agentTokens(d){
+  const t = (d && d.subagent_tokens) || {};
+  const input = Number(t.input) || 0, output = Number(t.output) || 0, cache = Number(t.cache_read) || 0;
+  return {has: input > 0 || output > 0 || cache > 0,
+          input: fmtTok(input), output: fmtTok(output), cache_read: fmtTok(cache)};
+}
+// 「输出 X tok」的统一口径：主对话 + 子代理（会话卡、概览摘要、项目输出合计），
+// 否则几处数字对不上；subagent_tokens 缺失时按 0 处理
+function sessionOutput(s){
+  return (Number(s && s.tokens && s.tokens.output) || 0)
+       + (Number(s && s.subagent_tokens && s.subagent_tokens.output) || 0);
+}
 const projName = cwd => (cwd || "?").replace(/[\\/]+$/, "").split(/[\\/]/).pop() || cwd;
 const sessTitle = s => s.alias || ((!s.title || s.title.includes("�")) ? (s.first_user_message || s.id.slice(0, 8)) : s.title);
 
@@ -1813,8 +1827,10 @@ function applySessionDetail(d){
     const ctx = Number(d.context_tokens) || 0, tokens = d.tokens || {};
     tok.hidden = !ctx;
     if(ctx){
+      const agent = agentTokens(d);
       tok.textContent = "上下文 " + fmtTok(ctx);
-      tok.title = `上下文 ${fmtTok(ctx)} · 输入 ${fmtTok(tokens.input)} · 输出 ${fmtTok(tokens.output)} · 缓存读 ${fmtTok(tokens.cache_read)}`;
+      tok.title = `上下文 ${fmtTok(ctx)} · 输入 ${fmtTok(tokens.input)} · 输出 ${fmtTok(tokens.output)} · 缓存读 ${fmtTok(tokens.cache_read)}`
+        + (agent.has ? ` · 子代理 输入 ${agent.input} 输出 ${agent.output} 缓存读 ${agent.cache_read}` : "");
     }
   }
   renderApiError(visibleApiError(d));
@@ -2156,7 +2172,7 @@ function groupByProject(){
       working: ss.filter(s => s.state === "working").length,
       unread: ss.filter(s => unreadSessions.has(s.id)).length,
       wt: ss.filter(s => s.cwd && s.cwd !== s.project).length,
-      out: ss.reduce((a, s) => a + ((s.tokens || {}).output || 0), 0),
+      out: ss.reduce((a, s) => a + sessionOutput(s), 0),
       last: Math.max(...ss.map(s => s.last_event_at || 0)),
     }))
     // 星标项目排最前，组内顺序固定按项目名排列（不随活跃时间跳动），
@@ -2338,7 +2354,7 @@ function renderSessionList(p){
           dur(s.first_event_at, s.last_event_at) && "时长 " + dur(s.first_event_at, s.last_event_at),
           s.tasks_total && `任务 ${s.tasks_completed}/${s.tasks_total}`,
           s.subagent_count && `${s.subagent_count} 子代理${s.subagents_running ? ` · ${s.subagents_running} 运行中` : ""}`,
-          s.tokens && s.tokens.output && `输出 ${fmtTok(s.tokens.output)} tok`,
+          sessionOutput(s) && `输出 ${fmtTok(sessionOutput(s))} tok`,
         ].filter(Boolean).map(esc).join(" · ")}</div>
         <div class="mut" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(s.last_user_message || "")}</div>
       </div>`).join("") || `<div class="empty">${p.sessions.length ? "没有匹配的会话，请调整或清除条件" : "此项目暂无会话"}</div>`;
@@ -2347,6 +2363,7 @@ function renderSessionList(p){
 /* ---------- 渲染：会话详情 + 对话 ---------- */
 function infoHtml(d){
   const t = d.tokens || {};
+  const agent = agentTokens(d);   // 全为 0（或旧服务端没有该字段）时不列出
   const sid = d.id || "";
   const tools = Object.entries(d.tool_uses || {}).map(([k, v]) => `<span class="chip">${esc(k)} ×${v}</span>`).join("");
   return `
@@ -2355,7 +2372,7 @@ function infoHtml(d){
       <span>分支 <b>${esc(d.git_branch || "?")}</b></span>
       <span>版本 <b>${esc(d.version || "?")}</b></span>
       <span>消息 <b>${d.user_msgs}/${d.assistant_msgs}</b></span>
-      <span>token 输入 <b>${fmtTok(t.input)}</b> 输出 <b>${fmtTok(t.output)}</b> 缓存 <b>${fmtTok(t.cache_read)}</b></span>
+      <span>token 输入 <b>${fmtTok(t.input)}</b> 输出 <b>${fmtTok(t.output)}</b> 缓存 <b>${fmtTok(t.cache_read)}</b>${agent.has ? ` 子代理 输入 <b>${agent.input}</b> 输出 <b>${agent.output}</b> 缓存读 <b>${agent.cache_read}</b>` : ""}</span>
       <span>上下文 <b>${fmtTok(d.context_tokens)}</b></span>
       <span>最近输入 <b>${d.last_input_at ? new Date(d.last_input_at*1000).toLocaleString() : "?"}</b></span>
       <span>开始 <b>${d.first_event_at ? new Date(d.first_event_at*1000).toLocaleString() : "?"}</b></span>
@@ -2375,7 +2392,6 @@ function infoHtml(d){
 }
 // 概览折叠：summary 一行摘要，展开是完整统计；key 带 sid，跨刷新保留展开状态
 function overviewSummary(d){
-  const t = d.tokens || {};
   const run = (d.subagents || []).filter(a => a.state === "running").length;
   // 每项带 key：窄屏按类名隐藏模型/分支/token，保留对话数与任务/子代理计数。
   // 分隔符放在各项内部，隐藏某项时不会留下悬空的“·”。
@@ -2383,7 +2399,7 @@ function overviewSummary(d){
     ["model", d.active_model || d.model || ""],
     ["branch", d.git_branch ? "⎇ " + d.git_branch : ""],
     ["msgs", `消息 ${d.user_msgs || 0}/${d.assistant_msgs || 0}`],
-    ["output", t.output ? `输出 ${fmtTok(t.output)} tok` : ""],
+    ["output", sessionOutput(d) ? `输出 ${fmtTok(sessionOutput(d))} tok` : ""],
     ["ctx", d.context_tokens ? `上下文 ${fmtTok(d.context_tokens)}` : ""],
     ["agents", (d.subagents || []).length ? `${d.subagents.length} 子代理${run ? ` · ${run} 运行中` : ""}` : ""],
     ["tasks", d.tasks_total ? `任务 ${d.tasks_completed || 0}/${d.tasks_total}` : ""],

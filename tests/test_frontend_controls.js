@@ -3547,3 +3547,29 @@ test('提示条位置：会话视图里让出发送区高度，列表页用默�
   assert.match(html, /#toasts\{position:fixed[^}]*bottom:var\(--toast-bottom,16px\)/);
   assert.match(html, /#toasts\{[^}]*bottom:calc\(var\(--keyboard-height,0px\) \+ var\(--toast-bottom,16px\)\)/);
 });
+
+test('子代理用量：上下文提示与概览列出子代理，全为 0 时不显示', () => {
+  const b = boot();
+  b.run('convState.detail={state:"idle",subagents:[]}');
+  b.run('applySessionDetail({id:"sid",state:"idle",context_tokens:12000,tokens:{input:100,output:200,cache_read:50},' +
+    'subagent_tokens:{input:1000,output:3000,cache_read:0},subagents:[],tasks:[]})');
+  assert.match(b.node('tokchip').title, /子代理 输入 1\.0k 输出 3\.0k 缓存读 0$/);
+  assert.match(b.node('overviewwrap').innerHTML, /子代理 输入 <b>1\.0k<\/b> 输出 <b>3\.0k<\/b> 缓存读 <b>0<\/b>/);
+  const none = boot();
+  none.run('convState.detail={state:"idle",subagents:[]}');
+  none.run('applySessionDetail({id:"sid",state:"idle",context_tokens:12000,tokens:{input:100,output:200,cache_read:50},' +
+    'subagent_tokens:{input:0,output:0,cache_read:0},subagents:[],tasks:[]})');
+  assert.doesNotMatch(none.node('tokchip').title, /子代理/);
+  assert.doesNotMatch(none.node('overviewwrap').innerHTML, /子代理 输入/);
+});
+
+test('输出口径：概览摘要与项目输出合计都是主对话加子代理', () => {
+  const b = boot();
+  assert.match(b.run('overviewSummary({tokens:{output:200},subagent_tokens:{output:3000}})'), /输出 3\.2k tok/);
+  assert.match(b.run('overviewSummary({tokens:{output:200}})'), /输出 200 tok/);
+  const list = boot(frontendFetch);
+  list.run('sessions=[{id:"a",title:"A",project:"/p",state:"idle",tokens:{output:10},subagent_tokens:{output:5}},' +
+    '{id:"b",title:"B",project:"/p",state:"idle",tokens:{output:20}}]; navigate({project:"/p",session:null})');
+  // listmeta 沿用现有格式“<项目路径> · <N> 会话 · 输出合计 X tok”，只核对合计
+  assert.match(list.node('listmeta').textContent, /输出合计 35 tok/);
+});
