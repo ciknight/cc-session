@@ -328,6 +328,40 @@ main.convview .composer{flex:none;margin:10px 18px 12px}
 #syspop{position:fixed;z-index:200;width:min(90vw,340px);background:var(--bg);border:1px solid var(--bd);
   border-radius:8px;padding:10px 14px;box-shadow:0 8px 24px rgba(0,0,0,.16);text-align:left}
 #syspop[hidden]{display:none}
+/* 用量面板：三段条与计量条的颜色（两组都在 #ffffff / #1b1b1a 上过了色盲与对比度校验） */
+.usage{--viz1:#257de0;--viz2:#f47230;--viz3:#00b894;--viz-track:#cce3fd;max-width:1100px}
+@media(prefers-color-scheme:dark){.usage{--viz1:#338ced;--viz2:#e76624;--viz3:#00a888;--viz-track:#0e3d7e}}
+.usage.is-loading{opacity:.6;transition:opacity .15s}
+.uhead{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.uhead h2{margin:0}
+.utiles{display:flex;gap:12px 28px;flex-wrap:wrap;margin:14px 0 16px}
+.utile>span{display:block;font-size:12px;color:var(--mut)}
+.utile>b{font-size:22px;font-weight:600;line-height:1.3}
+.ulegend{display:flex;gap:14px;flex-wrap:wrap;font-size:12px;color:var(--mut);margin:4px 0}
+.ulegend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:5px;vertical-align:-1px}
+.usage h3{margin:20px 0 6px;font-size:14px}
+.utable-wrap{overflow-x:auto}
+.utable{width:100%;border-collapse:collapse;font-size:13px}
+.utable th,.utable td{padding:6px 12px 6px 0;text-align:right;white-space:nowrap;font-weight:400;
+  font-variant-numeric:tabular-nums;border-bottom:1px solid var(--bd)}
+.utable th:first-child,.utable thead th{text-align:left}
+.utable thead th{color:var(--mut);font-size:12px;border-bottom:none}
+.ucell-bar{width:36%;min-width:120px}
+.ubar{display:inline-block;max-width:100%;padding:8px 0;cursor:default;outline:none}
+.ubar-in{display:flex;gap:2px;height:8px;border-radius:999px;overflow:hidden}
+.ubar:focus-visible .ubar-in,.ubar:hover .ubar-in{filter:brightness(1.12)}
+.ubar:focus-visible{outline:2px solid var(--acc);outline-offset:0}
+.us1{background:var(--viz1)}.us2{background:var(--viz2)}.us3{background:var(--viz3)}
+/* 各段宽度是占比（合计 100%），段间另有 2px 间隔：允许等比收缩，右端圆角不被 overflow 裁掉 */
+.ubar i{display:block;height:100%;flex:1 1 auto}
+.umeter{display:inline-block;width:64px;height:6px;border-radius:3px;background:var(--viz-track);
+  overflow:hidden;vertical-align:middle;margin-right:6px}
+.umeter>i{display:block;height:100%;background:var(--viz1);border-radius:0 3px 3px 0}
+#viztip{position:fixed;z-index:210;max-width:280px;padding:6px 10px;border-radius:6px;background:var(--fg);
+  color:var(--bg);font-size:12px;line-height:1.5;white-space:pre;pointer-events:none;
+  box-shadow:0 4px 14px rgba(0,0,0,.18)}
+#viztip[hidden]{display:none}
+@media(max-width:768px){.u-opt{display:none}.ucell-bar{width:28%}}
 /* 提示词模板浮层：同 #queuepop/#syspop 挂 body 顶层，锚定发送框的「模板」按钮 */
 #tplpop{position:fixed;z-index:200;width:min(92vw,460px);max-height:min(70vh,520px);
   overflow-y:auto;background:var(--bg);border:1px solid var(--bd);border-radius:8px;
@@ -373,10 +407,10 @@ body.quiet .msg[data-qempty]{display:none}
 #mask{display:none}
 @media(max-width:768px){
   #zenbtn{display:inline-block}
-  /* 会话视图里全局徽章与低频控件（通知/系统）让位（列表页均可达），顶栏回到一行；
+  /* 会话视图里全局徽章与低频控件（通知/用量/系统）让位（列表页均可达），顶栏回到一行；
      沉浸时整个 header 与概览折叠行隐藏，消息区最大化 */
   body.insession #pendingbadge,body.insession #hostedbadge,
-  body.insession #notifybtn,body.insession #sysbtn{display:none!important}
+  body.insession #notifybtn,body.insession #sysbtn,body.insession #usagebtn{display:none!important}
   body.zen header{display:none}
   body.zen .conv-overview{display:none}
   #app{grid-template-columns:1fr}
@@ -470,6 +504,7 @@ body.quiet .msg[data-qempty]{display:none}
           title="有权限请求等待审批，点击跳转">待审批 0</button>
   <span id="connbadge" class="chip pending" role="status" aria-live="polite" hidden>连接断开，重连中…</span>
   <span id="err"></span>
+  <button id="usagebtn" class="back" aria-label="用量" title="按天、模型、项目汇总用量与缓存命中率">📊<span class="hdr-label"> 用量</span></button>
   <button id="notifybtn" class="back" title="开启提醒（页面可见时显示站内提示，隐藏时发浏览器通知）">🔕</button>
   <button id="sysbtn" class="back" style="margin-left:auto" aria-label="系统状态与电源操作"
           title="系统状态与电源操作">🖥<span class="hdr-label"> 系统</span></button>
@@ -479,6 +514,7 @@ body.quiet .msg[data-qempty]{display:none}
   <main id="main"></main>
 </div>
 <div id="mask"></div>
+<div id="viztip" role="tooltip" hidden></div>
 <div id="toasts" hidden aria-live="polite"></div>
 <div id="queuepop" hidden></div>
 <div id="syspop" hidden></div>
@@ -1052,6 +1088,7 @@ function projectUrlPath(cwd){
 function routePath(v){
   if(v?.pending) return "/pending";
   if(v?.hosted) return "/hosted";
+  if(v?.usage) return "/usage";
   if(!v || !v.project) return "/";
   const base = "/p/" + projectUrlPath(v.project);
   if(v.session) return base + "/s/" + encSeg(v.session);
@@ -1061,6 +1098,7 @@ function routePath(v){
 function parseRoute(pathname){
   if(pathname === "/pending") return {pending: true, project: null, session: null, new: false};
   if(pathname === "/hosted") return {hosted: true, project: null, session: null, new: false};
+  if(pathname === "/usage") return {usage: true, project: null, session: null, new: false};
   if(!pathname) return null;
   const parts = pathname.split("/").filter(Boolean);
   if(parts.length < 2 || parts[0] !== "p") return null;
@@ -4223,6 +4261,225 @@ function onPopState(){
   navigate(readRoute() || {project: null, session: null, new: false}, {replace: true});
 }
 
+/* ---------- 用量面板（/usage）：按天、模型、项目汇总四个通道与缓存命中率 ---------- */
+const USAGE_RANGES = ["7", "14", "30", "all"];
+// usageRange 为 null 表示本页还没用过：首次取数时才读 localStorage 里上次的选择。
+// 不在脚本顶层读，否则顶层那一刻读不到的存储会把默认值固化下来
+let usageRange = null, usageData = null, usageLoading = false, usageTimer = 0, usageSeq = 0;
+function currentUsageRange(){
+  if(USAGE_RANGES.includes(usageRange)) return usageRange;
+  let saved = null;
+  try{ saved = localStorage.getItem("usage_range"); }catch(e){}
+  return usageRange = USAGE_RANGES.includes(saved) ? saved : "14";
+}
+function scheduleUsage(){
+  if(usageTimer) return;                       // 列表刷新会反复走到这里，不重置已在倒计时的那一次
+  usageTimer = setTimeout(() => { usageTimer = 0; loadUsage(); }, 10000);
+}
+// 面板是否已经在 main 里：已渲染就保留内容，不重画也不重复取数
+function usageMounted(){
+  const main = document.getElementById("main");
+  if(!main) return false;
+  return main.querySelector ? !!main.querySelector("#usage")
+    : String(main.innerHTML).includes('id="usage"');   // 没有 querySelector 的假 DOM：查标记字符串
+}
+function renderUsage(){
+  const keep = usageMounted();
+  curPanel = {type: "usage", key: "usage"};
+  if(keep){ scheduleUsage(); return; }   // 已在页面上：保留内容
+  showUsageState("正在统计…");
+  loadUsage();
+}
+function bindUsageRange(){
+  const sel = document.getElementById("usrange");
+  if(!sel) return;
+  sel.value = currentUsageRange();
+  sel.onchange = () => {
+    usageRange = sel.value;
+    try{ localStorage.setItem("usage_range", usageRange); }catch(e){}
+    usageSeq++;            // 在途那次请求带的是旧范围，结果作废；它收尾时会立刻按新范围重取
+    loadUsage();
+  };
+}
+function paintUsage(){
+  hideUsageTip();
+  document.getElementById("main").innerHTML = usageHtml(usageData);
+  bindUsageRange();
+  bindUsageTips();
+}
+function showUsageState(text){
+  document.getElementById("main").innerHTML = usageShellHtml(text);
+  bindUsageRange();       // 还没有数据时下拉仍可切换范围，相当于换条件重试
+}
+async function loadUsage(){
+  if(usageLoading) return;
+  usageLoading = true;
+  const seq = ++usageSeq;
+  const range = currentUsageRange();
+  const box = document.getElementById("usage");
+  if(box && box.classList) box.classList.add("is-loading");   // 重新取数时保留内容、降低不透明度
+  try{
+    const r = await fetchT("/usage" + (range === "all" ? "" : "?days=" + range));
+    let data = null;
+    try{ data = await r.json(); }catch(e){}
+    if(!r.ok || !data || data.error)
+      throw Error((data && data.error) || (r.ok ? "响应格式异常" : "HTTP " + r.status));
+    if(seq !== usageSeq || !view.usage) return;       // 期间换了范围或离开了面板
+    usageData = data;
+    paintUsage();
+  }catch(e){
+    if(seq === usageSeq && view.usage) showUsageState("用量数据取不到：" + esc(e.message));
+  }finally{
+    usageLoading = false;
+    if(box && box.classList) box.classList.remove("is-loading");
+    // 期间离开过或换了范围：这次结果已作废，立刻按当前状态重取；否则排下一次 10 秒刷新
+    if(view.usage && seq !== usageSeq) loadUsage();
+    else if(view.usage) scheduleUsage();
+  }
+}
+
+const usageNum = v => Math.max(0, Number(v) || 0);
+function usageHit(r){
+  const input = usageNum(r && r.input), read = usageNum(r && r.cache_read), write = usageNum(r && r.cache_creation);
+  const total = input + read + write;
+  return total > 0 ? read / total : null;      // 没有提示词就没有命中率
+}
+function usageTotals(rows){
+  const t = {input: 0, output: 0, cache_read: 0, cache_creation: 0, messages: 0};
+  for(const r of rows || []) for(const k in t) t[k] += usageNum(r && r[k]);
+  return t;
+}
+function usagePct(rate){ return rate == null ? "–" : Math.round(rate * 100) + "%"; }
+// 条形的长度口径：提示词总量 = 输入 + 缓存读 + 缓存写
+function usagePromptTotal(r){
+  return usageNum(r && r.input) + usageNum(r && r.cache_read) + usageNum(r && r.cache_creation);
+}
+function usageBarHtml(r, maxTotal){
+  const input = usageNum(r.input), read = usageNum(r.cache_read), write = usageNum(r.cache_creation);
+  const total = input + read + write;
+  const share = v => total > 0 ? Math.round(v / total * 100) : 0;
+  // 提示框三行，数值在前、占比在后；没有提示词时只有一句说明
+  const tip = total > 0
+    ? `${fmtTok(read)} 缓存读 · ${share(read)}%\n${fmtTok(write)} 缓存写 · ${share(write)}%\n` +
+      `${fmtTok(input)} 未命中输入 · ${share(input)}%`
+    : "暂无用量";
+  const seg = (cls, v) => v > 0 ? `<i class="${cls}" style="width:${(v / total * 100).toFixed(2)}%"></i>` : "";
+  // 条形长度是本行总量相对本表最大值的比例；三段是各通道在总量里的占比，为 0 的段不画
+  return `<span class="ubar" tabindex="0" role="img" aria-label="${esc(tip)}" data-tip="${esc(tip)}" ` +
+    `style="width:${(total / maxTotal * 100).toFixed(2)}%">` +
+    `<span class="ubar-in">${seg("us1", read)}${seg("us2", write)}${seg("us3", input)}</span></span>`;
+}
+function usageRowHtml(name, r, maxTotal){
+  const rate = usageHit(r), pct = rate == null ? 0 : Math.round(rate * 100);
+  return `<tr><th scope="row">${esc(name)}</th><td class="ucell-bar">${usageBarHtml(r, maxTotal)}</td>` +
+    `<td class="unum">${fmtTok(usageNum(r.input))}</td><td class="unum u-opt">${fmtTok(usageNum(r.output))}</td>` +
+    `<td class="unum">${fmtTok(usageNum(r.cache_read))}</td><td class="unum u-opt">${fmtTok(usageNum(r.cache_creation))}</td>` +
+    `<td class="unum"><span class="umeter"><i style="width:${pct}%"></i></span>${usagePct(rate)}</td></tr>`;
+}
+function usageTableHtml(rows, head, nameOf){
+  rows = (Array.isArray(rows) ? rows : []).filter(Boolean);
+  if(!rows.length) return '<div class="empty">暂无数据</div>';
+  // 全为 0 时按 1 算，避免除 0（各行条宽都是 0%）
+  const maxTotal = Math.max(1, ...rows.map(usagePromptTotal));
+  return '<div class="utable-wrap"><table class="utable"><thead><tr>' +
+    `<th scope="col">${esc(head)}</th><th scope="col">提示词</th><th scope="col">输入</th>` +
+    '<th scope="col" class="u-opt">输出</th><th scope="col">缓存读</th><th scope="col" class="u-opt">缓存写</th>' +
+    '<th scope="col">命中率</th></tr></thead><tbody>' +
+    rows.map(r => usageRowHtml(nameOf(r), r, maxTotal)).join("") + "</tbody></table></div>";
+}
+function usageDayLabel(r){
+  const d = String((r && r.day) || "?");     // 日期未知（?）的行原样显示
+  return d.length > 5 ? d.slice(5) : d;
+}
+function usageRangeHtml(){
+  const range = currentUsageRange();
+  return '<label class="ctl">最近 <select id="usrange" aria-label="时间范围">' +
+    [["7", "7 天"], ["14", "14 天"], ["30", "30 天"], ["all", "全部"]]
+      .map(([v, label]) => `<option value="${v}"${v === range ? " selected" : ""}>${label}</option>`).join("") +
+    "</select></label>";
+}
+// 只有标题、范围下拉和状态位的空壳：首次进入先显示“正在统计…”，取数失败时显示原因
+function usageShellHtml(state){
+  return `<section class="usage" id="usage"><div class="uhead"><h2>用量</h2>${usageRangeHtml()}` +
+    `<span class="mut" id="usagestate">${esc(state)}</span></div></section>`;
+}
+function usageHtml(data){
+  data = data || {};
+  const days = Array.isArray(data.days) ? data.days : [];
+  const totals = usageTotals(days);       // 三张表是同一批数据的不同分组，按天表求和即总计
+  const pending = Number(data.pending) || 0;
+  const state = pending > 0 ? `统计中：还有 ${pending} 个会话未补齐，数字会继续变化` : "统计完成";
+  const tile = (label, value) => `<div class="utile"><span>${label}</span><b>${value}</b></div>`;
+  // 三张表是同一种行：名称、条形、四个通道、命中率；按天最近的在最上面，模型与项目沿用接口的排序
+  return `<section class="usage" id="usage"><div class="uhead"><h2>用量</h2>${usageRangeHtml()}` +
+    `<span class="mut" id="usagestate">${esc(state)}</span></div>` +
+    `<div class="utiles">${tile("命中率", usagePct(usageHit(totals)))}${tile("输入", fmtTok(totals.input))}` +
+    `${tile("输出", fmtTok(totals.output))}${tile("缓存读", fmtTok(totals.cache_read))}` +
+    `${tile("缓存写", fmtTok(totals.cache_creation))}${tile("消息", fmtTok(totals.messages))}</div>` +
+    '<div class="ulegend"><span><i class="us1"></i>缓存读</span><span><i class="us2"></i>缓存写</span>' +
+    '<span><i class="us3"></i>未命中输入</span>' +
+    '<span class="mut">条形长度 = 提示词总量（输入 + 缓存读 + 缓存写）</span></div>' +
+    `<h3>按天</h3>${usageTableHtml(days.slice().reverse(), "日期", usageDayLabel)}` +
+    `<h3>按模型</h3>${usageTableHtml(data.models, "模型", r => r.model || "?")}` +
+    `<h3>按项目</h3>${usageTableHtml(data.projects, "项目", r => projName(r.project))}</section>`;
+}
+let usageTipAnchor = null, usageTipByFocus = false;   // 提示框当前锚定的条形，以及是否由键盘聚焦触发
+function hideUsageTip(){
+  usageTipAnchor = null; usageTipByFocus = false;
+  const tip = document.getElementById("viztip");
+  if(tip) tip.hidden = true;
+}
+function placeUsageTip(tip, el){
+  const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+  const root = document.documentElement;
+  if(!rect || !root || !root.clientWidth || !tip.style) return;   // 量不到位置：只显示不定位
+  const w = tip.offsetWidth || 0, h = tip.offsetHeight || 0;
+  // 水平居中对准条形并夹在视口内；优先放条形上方（命中区含上下各 8px），放不下再放下方
+  const left = Math.max(8, Math.min(rect.left + rect.width / 2 - w / 2, root.clientWidth - w - 8));
+  let top = rect.top - h - 8;
+  if(top < 8) top = rect.bottom + 8;
+  tip.style.left = Math.round(left) + "px";
+  tip.style.top = Math.round(top) + "px";
+}
+function showUsageTip(el, byFocus){
+  const tip = document.getElementById("viztip");
+  if(!tip || !el || !el.dataset || !el.dataset.tip) return;
+  usageTipAnchor = el; usageTipByFocus = !!byFocus;
+  tip.textContent = el.dataset.tip;     // 纯文本写入，不解析 HTML
+  tip.hidden = false;
+  placeUsageTip(tip, el);
+}
+// 滚动或视口变化后条形位置变了：悬停/点按的提示直接收起（指针多半已不在条形上）；
+// 键盘聚焦的提示跟着条形重新定位——Tab 到视野外的条形时浏览器会滚动，聚焦的提示不能因此消失
+function reflowUsageTip(){
+  const tip = document.getElementById("viztip");
+  if(!tip || tip.hidden) return;
+  if(usageTipByFocus && usageTipAnchor && usageTipAnchor.isConnected !== false)
+    placeUsageTip(tip, usageTipAnchor);
+  else hideUsageTip();
+}
+// 条形提示框：悬停、键盘聚焦与触屏点按看到同一份内容。
+// 监听绑在面板自己的节点上（每次重画都是新节点，随之重绑），不挂在 main 上：
+// main 不再有 focusin 等监听是队列浮层「只在点击时展开」的回归前提
+function bindUsageTips(){
+  const panel = document.getElementById("usage");
+  if(!panel || !panel.addEventListener) return;
+  const barFrom = t => (t && t.closest) ? t.closest("[data-tip]") : null;
+  panel.addEventListener("pointerover", e => { const el = barFrom(e.target); if(el) showUsageTip(el); });
+  panel.addEventListener("pointerout", e => {
+    const el = barFrom(e.target);
+    // 在条形内部的各段之间移动不算离开
+    if(el && !(e.relatedTarget && el.contains && el.contains(e.relatedTarget))) hideUsageTip();
+  });
+  // 触屏没有悬停（点按后 pointerout 立刻触发）：点条形显示，点别处收起
+  panel.addEventListener("click", e => { const el = barFrom(e.target); if(el) showUsageTip(el); else hideUsageTip(); });
+  panel.addEventListener("focusin", e => { const el = barFrom(e.target); if(el) showUsageTip(el, true); });
+  panel.addEventListener("focusout", e => { if(barFrom(e.target)) hideUsageTip(); });
+}
+// 条形随页面滚动或视口变化后位置变了
+document.addEventListener("scroll", reflowUsageTip, true);
+if(typeof window !== "undefined" && window.addEventListener) window.addEventListener("resize", reflowUsageTip);
+
 /* ---------- 主渲染 ---------- */
 /* 沉浸模式：zenPref 是持久化偏好（进入会话视图时是否沉浸），只在会话视图生效；
    zenSessionOff 记录本视图内的临时退出（点击 token chip 看概览）——不落盘、
@@ -4293,10 +4550,12 @@ function renderHostedBadge(){
   el.textContent = "托管 " + total;
 }
 function renderMain(){
+  // 离开用量面板：停掉它的 10 秒刷新，在途请求的结果作废（loadUsage 按 seq 判断）
+  if(!view.usage && usageTimer){ clearTimeout(usageTimer); usageTimer = 0; usageSeq++; }
   // 会话视图的聊天窗口布局类：显式切换，替代 main:has(>#conv)（旧引擎也可靠生效）
   const mainEl = document.getElementById("main");
   if(mainEl && mainEl.classList && mainEl.classList.toggle)
-    mainEl.classList.toggle("convview", !!(view.session && !view.pending && !view.hosted));
+    mainEl.classList.toggle("convview", !!(view.session && !view.pending && !view.hosted && !view.usage));
   applyZen();   // convview 切换后同步沉浸/会话视图标记（列表页自动退出沉浸）
   applyQuiet(); // 同理同步降噪（列表页解除 quiet 类，偏好保留）
   // 提示条纵向位置跟着视图切换：此时列表等旧 DOM 还在，convview 已是新值，离开会话视图
@@ -4306,7 +4565,7 @@ function renderMain(){
   resolveViewProject(projects);
   // 遗留错误 URL 兜底：项目路径形如 <已知项目>/s/<相对文件路径>（浏览器把消息里的
   // 相对链接错误解析成的地址）时直接跳预览，不再当成项目渲染
-  if(!view.session && !view.pending && !view.hosted){
+  if(!view.session && !view.pending && !view.hosted && !view.usage){
     const vu = routeFileUrl(projects, view.fullProject || view.project);
     if(vu && location.replace) return location.replace(vu);
   }
@@ -4316,6 +4575,7 @@ function renderMain(){
   renderHostedBadge();
   if(view.pending){ renderPendingList(); return; }
   if(view.hosted){ renderHostedList(); return; }
+  if(view.usage){ renderUsage(); return; }
   if(view.session){
     // 切换会话时先清掉上一个会话的错误横幅残留：新详情到达前，
     // 1 秒 ticker 不能把旧错误画进新页面
@@ -4662,6 +4922,7 @@ updateNotifyBtn();
 document.getElementById("sysbtn").addEventListener("click", e => {
   toggleSysPop(sysPop.timer == null);
 });
+document.getElementById("usagebtn").onclick = () => navigate({usage: true, project: null, session: null, new: false});
 document.getElementById("syspop").addEventListener("change", e => {
   if(!e.target) return;
   if(e.target.id === "keepawake") setKeepAwake(e.target.checked);

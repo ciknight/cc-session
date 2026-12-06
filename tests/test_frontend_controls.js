@@ -3682,3 +3682,177 @@ test('fmtTok：十亿以上用 B', () => {
   assert.equal(b.run('fmtTok(999e6)'), '999.0M');
   assert.equal(b.run('fmtTok(0)'), '0');
 });
+
+const usageFixture = {today:'2026-12-06', first_day:'2026-12-04', pending:0,
+  days:[{day:'2026-12-04',input:10,output:1,cache_read:30,cache_creation:10,messages:2},
+        {day:'2026-12-05',input:20,output:2,cache_read:0,cache_creation:20,messages:1},
+        {day:'2026-12-06',input:70,output:7,cache_read:0,cache_creation:0,messages:3}],
+  // 三张表是同一批数据的不同分组，合计必须一致：(100, 10, 30, 30, 6)
+  models:[{model:'gpt-6.2-sol',input:90,output:9,cache_read:0,cache_creation:0,messages:4},
+          {model:'glm-5.4',input:10,output:1,cache_read:30,cache_creation:30,messages:2}],
+  projects:[{project:'/p/a',input:100,output:10,cache_read:30,cache_creation:30,messages:6}]};
+const usageFetch = (calls, data) => async url => {
+  calls.push(url);
+  if(url.startsWith('/usage')) return response(data);
+  if(url === '/sessions') return response([]);
+  return response({});
+};
+
+test('用量面板：命中率与合计', () => {
+  const b = boot();
+  assert.equal(b.run('usageHit({input:25,cache_read:75,cache_creation:0})'), 0.75);
+  assert.equal(b.run('usageHit({input:0,cache_read:0,cache_creation:0})'), null, '没有提示词就没有命中率');
+  assert.deepEqual({...b.run('usageTotals([{input:1,output:2,cache_read:3,cache_creation:4,messages:5},' +
+    '{input:10,output:20,cache_read:30,cache_creation:40,messages:50}])')},
+    {input:11,output:22,cache_read:33,cache_creation:44,messages:55});
+  assert.equal(b.run('usagePct(null)'), '–');
+  assert.equal(b.run('usagePct(0.784)'), '78%');
+});
+
+test('用量面板：路由与入口', () => {
+  const b = boot();
+  b.context.setTimeout = () => 0;   // 默认 fetch 失败后每 10 秒重试，真实定时器会让进程无法退出
+  b.context.clearTimeout = () => {};
+  assert.equal(b.run('routePath({usage:true,project:null,session:null,new:false})'), '/usage');
+  assert.equal(b.run('parseRoute("/usage").usage'), true);
+  assert.equal(b.run('parseRoute("/usage/x")'), null);
+  b.node('usagebtn').click();
+  assert.equal(b.run('view.usage'), true);
+  assert.equal(b.location.pathname, '/usage');
+  assert.equal(b.node('main').classList.contains('convview'), false);
+});
+
+test('用量面板：概览、图例与三张表', async () => {
+  const calls = [];
+  const b = boot(usageFetch(calls, usageFixture));
+  b.context.setTimeout = () => 0;
+  b.context.clearTimeout = () => {};
+  b.run('navigate({usage:true,project:null,session:null,new:false})');
+  await flush();
+  assert.deepEqual(calls, ['/usage?days=14'], '默认取最近 14 天');
+  const markup = b.node('main').innerHTML;
+  assert.match(markup, /<section class="usage" id="usage">/);
+  assert.match(markup, /<span>命中率<\/span><b>19%<\/b>/, '30 ÷ (100 + 30 + 30)');
+  for(const [label, value] of [['输入', '100'], ['输出', '10'], ['缓存读', '30'], ['缓存写', '30'], ['消息', '6']])
+    assert.ok(markup.includes(`<span>${label}</span><b>${value}</b>`), label);
+  assert.match(markup, /<i class="us1"><\/i>缓存读<\/span><span><i class="us2"><\/i>缓存写<\/span><span><i class="us3"><\/i>未命中输入/);
+  assert.match(markup, /id="usagestate">统计完成</);
+  assert.match(markup, /<h3>按天<\/h3>[\s\S]*<h3>按模型<\/h3>[\s\S]*<h3>按项目<\/h3>/);
+  assert.match(markup, /<th scope="row">12-04<\/th><td class="ucell-bar"><span class="ubar" tabindex="0" role="img" aria-label="[^"]*" data-tip="30 缓存读 · 60%\n10 缓存写 · 20%\n10 未命中输入 · 20%" style="width:71\.43%"><span class="ubar-in"><i class="us1" style="width:60\.00%"><\/i><i class="us2" style="width:20\.00%"><\/i><i class="us3" style="width:20\.00%"><\/i><\/span><\/span><\/td><td class="unum">10<\/td><td class="unum u-opt">1<\/td><td class="unum">30<\/td><td class="unum u-opt">10<\/td><td class="unum"><span class="umeter"><i style="width:60%"><\/i><\/span>60%<\/td>/,
+    '条形长度是相对本表最大值的比例、三段是占比，数值为 0 的段不画；悬停提示数值在前');
+  assert.match(markup, /<th scope="row">12-05<\/th>[\s\S]*?<i class="us2" style="width:50\.00%"><\/i><i class="us3" style="width:50\.00%"><\/i>/);
+  assert.doesNotMatch(markup.match(/<th scope="row">12-05<\/th>[\s\S]*?<\/tr>/)[0], /us1/, '缓存读为 0 不画');
+  assert.match(markup, /<th scope="row">12-06<\/th>[\s\S]*?style="width:100\.00%"/, '最大的一天占满');
+  assert.match(markup, /<span class="umeter"><i style="width:60%"><\/i><\/span>60%/);
+  assert.match(markup, /<span class="umeter"><i style="width:0%"><\/i><\/span>0%/);
+  assert.ok(markup.indexOf('12-06') < markup.indexOf('12-05') && markup.indexOf('12-05') < markup.indexOf('12-04'),
+    '按天最近的在最上面');
+  assert.ok(markup.indexOf('gpt-6.2-sol') < markup.indexOf('glm-5.4'), '按模型按输入量降序');
+  assert.match(markup, /<th scope="col" class="u-opt">输出<\/th>/, '手机上隐藏次要列');
+  // 定时刷新会再次走到 renderMain：保留现有内容，不重复取数
+  b.run('renderMain()');
+  await flush();
+  assert.equal(calls.length, 1);
+  assert.equal(b.node('main').innerHTML, markup);
+});
+
+test('用量面板：统计中与取数失败都有提示', async () => {
+  const busy = boot(usageFetch([], {...usageFixture, pending:3}));
+  busy.context.setTimeout = () => 0;
+  busy.context.clearTimeout = () => {};
+  busy.run('navigate({usage:true,project:null,session:null,new:false})');
+  await flush();
+  assert.match(busy.node('main').innerHTML, /统计中：还有 3 个会话未补齐/);
+  const broken = boot(async () => ({ok:false, status:503, json:async () => ({})}));
+  broken.context.setTimeout = () => 0;
+  broken.context.clearTimeout = () => {};
+  broken.run('navigate({usage:true,project:null,session:null,new:false})');
+  await flush();
+  assert.match(broken.node('main').innerHTML, /用量数据取不到：HTTP 503/);
+});
+
+test('用量面板：切换时间范围会重新取数并记住', async () => {
+  const calls = [], store = {usage_range:'30'};
+  const b = boot(usageFetch(calls, usageFixture));
+  b.context.localStorage = {getItem:k => store[k] ?? null, setItem:(k,v) => {store[k] = String(v);}};
+  b.context.setTimeout = () => 0;
+  b.context.clearTimeout = () => {};
+  b.run('navigate({usage:true,project:null,session:null,new:false})');
+  await flush();
+  assert.deepEqual(calls, ['/usage?days=30'], '沿用上次选的范围');
+  assert.equal(b.node('usrange').value, '30');
+  b.node('usrange').value = 'all';
+  b.node('usrange').onchange();
+  await flush();
+  assert.equal(calls[1], '/usage', '全部不加参数');
+  assert.equal(b.run('usageRange'), 'all');
+  assert.equal(store.usage_range, 'all', '记住选择');
+  assert.match(b.node('main').innerHTML, /<option value="all" selected>/);
+});
+
+test('用量面板：样式遵循图表规范', () => {
+  assert.match(html, /\.usage\{[^}]*--viz1:#257de0;--viz2:#f47230;--viz3:#00b894/);
+  assert.match(html, /--viz1:#338ced;--viz2:#e76624;--viz3:#00a888/, '深色背景另选一组');
+  assert.match(html, /\.ubar-in\{[^}]*height:8px[^}]*gap:2px|\.ubar-in\{[^}]*gap:2px[^}]*height:8px/);
+  assert.match(html, /\.utable (th|td),\.utable (th|td)\{[^}]*tabular-nums/);
+  assert.match(html, /<div id="viztip" role="tooltip" hidden><\/div>/);
+  assert.match(html, /body\.insession #notifybtn,body\.insession #sysbtn,body\.insession #usagebtn\{display:none!important\}/);
+});
+
+test('用量面板：条形悬停与聚焦显示同一份提示，监听只挂在面板节点上', async () => {
+  const b = boot(usageFetch([], usageFixture));
+  b.context.setTimeout = () => 0;
+  b.context.clearTimeout = () => {};
+  b.run('navigate({usage:true,project:null,session:null,new:false})');
+  await flush();
+  const panel = b.node('usage'), tip = b.node('viztip');
+  // main 上不挂 focusin 是队列浮层「只在点击时展开」的回归前提，提示框的监听挂在面板自己身上
+  assert.equal((b.node('main').listeners.focusin || []).length, 0);
+  assert.equal((panel.listeners.pointerover || []).length, 1);
+  assert.equal((panel.listeners.focusin || []).length, 1);
+  const text = '30 缓存读 · 60%\n10 缓存写 · 20%';
+  const bar = {dataset:{tip:text}, closest(){ return this; }, contains(){ return false; }};
+  const elsewhere = {closest(){ return null; }};
+  panel.dispatchEvent({type:'pointerover', target:bar});
+  assert.equal(tip.hidden, false);
+  assert.equal(tip.textContent, text, '提示内容用纯文本写入，数值在前');
+  panel.dispatchEvent({type:'pointerout', target:bar, relatedTarget:{}, });
+  assert.equal(tip.hidden, true, '离开条形收起');
+  panel.dispatchEvent({type:'focusin', target:bar});
+  assert.equal(tip.hidden, false, '键盘聚焦看到同一份提示');
+  assert.equal(tip.textContent, text);
+  // 用量面板的 scroll 监听在源码里先于系统/模板浮层注册，是 document 上的第 0 条
+  const onScroll = b.documentListeners.scroll[0];
+  onScroll();
+  assert.equal(tip.hidden, false, 'Tab 到视野外的条形时浏览器会滚动，聚焦的提示不能因此消失');
+  panel.dispatchEvent({type:'focusout', target:bar});
+  assert.equal(tip.hidden, true);
+  panel.dispatchEvent({type:'pointerover', target:bar});
+  onScroll();
+  assert.equal(tip.hidden, true, '悬停提示在滚动后收起（指针多半已不在条形上）');
+  panel.dispatchEvent({type:'pointerover', target:bar});
+  panel.dispatchEvent({type:'click', target:elsewhere});
+  assert.equal(tip.hidden, true, '点别处收起（触屏点按后没有悬停）');
+  panel.dispatchEvent({type:'click', target:bar});
+  assert.equal(tip.hidden, false, '点条形显示');
+  b.run('paintUsage()');
+  assert.equal(tip.hidden, true, '重画后旧节点已不在，提示框随之收起');
+});
+
+test('用量面板：离开后停掉 10 秒刷新，回来重新取数', async () => {
+  const calls = [], timers = [];
+  const b = boot(usageFetch(calls, usageFixture));
+  b.context.setTimeout = (fn, ms) => { timers.push([fn, ms]); return timers.length; };
+  b.context.clearTimeout = id => { timers[id - 1] = null; };
+  b.run('navigate({usage:true,project:null,session:null,new:false})');
+  await flush();
+  assert.equal(calls.length, 1);
+  assert.deepEqual(timers.filter(Boolean).map(([, ms]) => ms), [10000], '取数完成后排一次 10 秒刷新');
+  b.run('navigate({usage:false,project:null,session:null,new:false})');
+  assert.equal(b.run('usageTimer'), 0, '离开面板即清掉定时器');
+  assert.ok(timers.every(t => !t), '没有残留定时器');
+  b.run('navigate({usage:true,project:null,session:null,new:false})');
+  await flush();
+  assert.equal(calls.length, 2, '回到面板重新取数');
+  assert.match(b.node('main').innerHTML, /id="usagestate">统计完成/);
+});
