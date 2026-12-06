@@ -2997,7 +2997,8 @@ async function interruptedPost(id, path, okText, failText){
   if(resume) resume.disabled = true;
   if(dismiss) dismiss.disabled = true;
   try{
-    const r = await fetchT("/sessions/" + encodeURIComponent(id) + path, {method: "POST"});
+    const r = await fetchT("/sessions/" + encodeURIComponent(id) + path, {
+      method: "POST", headers: {"Content-Type": "application/json"}, body: "{}"});
     const j = await r.json().catch(() => ({})) || {};
     if(!r.ok) throw Error(j.error || ("HTTP " + r.status));
   }catch(e){
@@ -3954,11 +3955,15 @@ function updateSendSt(id){
   const st = document.getElementById("sendst");
   const images = imageDraft(id);
   if(st){
-    const activity = id === convState.id ? activityText(convState.detail) : "";
+    const jobText = sendJobText(id);
     const next = images.pending ? "图片读取中…"
-      : (images.error || sendJobText(id) || activity);
+      : (images.error || jobText || (id === convState.id ? activityText(convState.detail) : ""));
     // 每秒 ticker 会调用；文案没变就不写 DOM，避免无谓重排
-    if(st.textContent !== next) st.textContent = next;
+    // 瞬时提示（审批/续跑结果…）还在显示、而例行状态只是任务活动时不去覆盖它，
+    // 否则提示不到一秒就被冲掉；发送状态与图片错误照常优先
+    const flashing = sendStFlash && sendStFlash.until > Date.now()
+      && st.textContent === sendStFlash.text && !images.pending && !images.error && !jobText;
+    if(!flashing && st.textContent !== next) st.textContent = next;
   }
   const btn = document.getElementById("sendbtn");
   const j = sendJobs[id];
@@ -3968,15 +3973,18 @@ function updateSendSt(id){
   if(btn) btn.disabled = images.pending > 0 || !!j && (j.status === "sending"
     || (newPanel && ["queued", "running"].includes(j.status)));
 }
-let sendStFlashTimer = null;
+let sendStFlashTimer = null, sendStFlash = null;
 function flashSendSt(id, text, ms = 4000){
-  // 配置类瞬时提示（审批/思考档位已保存）也走浮动胶囊，几秒后回落任务状态，
+  // 配置类瞬时提示（审批/思考档位已保存、续跑结果）也走浮动胶囊，几秒后回落任务状态，
   // 避免提示一直悬在对话底部；只清理自己写入的文本，不覆盖后续发送状态。
   const st = document.getElementById("sendst");
   if(!st) return;
+  const flash = {text, until: Date.now() + ms};
+  sendStFlash = flash;
   st.textContent = text;
   clearTimeout(sendStFlashTimer);
   sendStFlashTimer = setTimeout(() => {
+    if(sendStFlash === flash) sendStFlash = null;
     const el = document.getElementById("sendst");
     if(!el || el.textContent !== text) return;
     const images = imageDraft(id);

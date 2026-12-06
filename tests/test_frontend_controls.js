@@ -3961,3 +3961,25 @@ test('续跑：请求进行中按钮禁用且跨重画保留，失败时横幅�
   assert.equal(b.node('interruptedbox').innerHTML, '', '忽略成功后横幅消失');
   assert.equal(b.run('interruptedBusy.size + interruptedErrors.size'), 0, '不残留进行中标记与旧错误');
 });
+
+test('状态行：瞬时提示显示期间例行刷新不覆盖；发送状态优先；到期后回落任务状态', async () => {
+  const b = boot();
+  b.context.setTimeout = () => 0;
+  b.context.clearTimeout = () => {};
+  b.run('curPanel={type:"conv",key:"sid"}; convState.id="sid"; convState.detail={id:"sid",state:"idle"}');
+  b.run('flashSendSt("sid", "已重新托管并发送续跑提示")');
+  b.run('updateSendSt("sid")');
+  assert.equal(b.node('sendst').textContent, '已重新托管并发送续跑提示', '例行刷新不冲掉瞬时提示');
+  b.run('convState.detail={id:"sid",state:"working",activity:{kind:"tool",tool:"Bash",label:"执行 Bash",since:1}}; updateSendSt("sid")');
+  assert.equal(b.node('sendst').textContent, '已重新托管并发送续跑提示', '回合开始后的任务活动文案也不冲掉它');
+  b.run('sendJobs.sid={status:"sending",text:"hi"}; updateSendSt("sid")');
+  assert.equal(b.node('sendst').textContent, '发送中…', '发送状态优先于瞬时提示');
+  // 真实计时器：提示到期后回落任务状态
+  const real = boot();
+  real.run('curPanel={type:"conv",key:"sid"}; convState.id="sid"; convState.detail={id:"sid",state:"idle"}');
+  real.run('flashSendSt("sid", "审批模式已更新", 15)');
+  assert.equal(real.node('sendst').textContent, '审批模式已更新');
+  await new Promise(resolve => setTimeout(resolve, 40));
+  real.run('updateSendSt("sid")');
+  assert.equal(real.node('sendst').textContent, '', '到期后回落任务状态');
+});
