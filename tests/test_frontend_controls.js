@@ -3534,6 +3534,25 @@ test('提示条：渲染到 body 顶层、最多 3 条、到期消失、点击�
   assert.match(html, /<div id="toasts"[^>]*aria-live="polite"/);
 });
 
+test('提示条：可用高度不够时从最旧的起整条移除，不遮会话头', () => {
+  const b = boot();
+  b.context.localStorage = {getItem:k => k === 'notify' ? '1' : null};
+  const box = b.node('toasts');
+  box.clientHeight = 100;   // 放不下两条（每条 60px）
+  Object.defineProperty(box, 'scrollHeight',
+    {get:() => 60 * (box.innerHTML.match(/class="toast /g) || []).length});
+  b.run('sessions=[{id:"a",title:"甲",project:"/p"},{id:"b",title:"乙",project:"/p"},{id:"c",title:"丙",project:"/p"}]; ' +
+    'view={project:null,session:null,new:false}');
+  b.context.document.hidden = false;
+  for(const sid of ['a','b','c'])
+    b.run(`maybeNotify(${JSON.stringify({type:'turn_finished', session:sid, data:{id:'t'+sid, last:'完成', duration:120}})})`);
+  assert.equal(b.run('toasts.length'), 1, '只放得下一条');
+  assert.equal(b.run('toasts[0].sid'), 'c', '留下最新的');
+  // 顶部的会话头始终留出来，但至少容得下一条：宽屏按默认间距，窄屏再扣掉键盘高度
+  assert.match(html, /#toasts\{[^}]*max-height:max\(76px, calc\(100% - var\(--toast-bottom,16px\) - var\(--toast-reserve,120px\)\)\)/);
+  assert.match(html, /#toasts\{[^}]*max-height:max\(76px, calc\(100% - var\(--keyboard-height,0px\) - var\(--toast-bottom,16px\)/);
+});
+
 test('提示条位置：会话视图里让出发送区高度，列表页用默认间距', () => {
   const b = boot();
   const style = {setProperty(k, v){this[k] = v;}};
@@ -3541,6 +3560,20 @@ test('提示条位置：会话视图里让出发送区高度，列表页用默�
   b.context.document.querySelector = () => ({getBoundingClientRect: () => ({height:132})});
   b.run('updateToastOffset()');
   assert.equal(style['--toast-bottom'], '140px');
+  // 量得到坐标时按"键盘之上那条边到发送区顶边"算，发送区上方浮着的状态胶囊一并让开
+  b.context.window.innerHeight = 800;
+  b.context.document.querySelector = sel => ({getBoundingClientRect: () => sel.endsWith('.composer-status')
+    ? {top:640, height:26} : {top:686, height:88}});
+  b.run('updateToastOffset()');
+  assert.equal(style['--toast-bottom'], '168px');   // 800 - 0 - 640 + 8
+  b.context.document.querySelector = () => ({getBoundingClientRect: () => ({top:686, height:88})});
+  b.run('updateToastOffset()');
+  assert.equal(style['--toast-bottom'], '122px');   // 胶囊收起：800 - 0 - 686 + 8
+  b.context.window.getComputedStyle = () => ({getPropertyValue: () => '300px'});
+  b.context.document.querySelector = () => ({getBoundingClientRect: () => ({top:191, height:88})});
+  b.run('updateToastOffset()');
+  assert.equal(style['--toast-bottom'], '317px');   // 键盘 300px：800 - 300 - 191 + 8
+  delete b.context.window.getComputedStyle;
   b.context.document.querySelector = () => null;
   b.run('updateToastOffset()');
   assert.equal(style['--toast-bottom'], '16px');

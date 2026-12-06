@@ -304,9 +304,11 @@ main.convview .composer{flex:none;margin:10px 18px 12px}
   box-shadow:0 8px 24px rgba(0,0,0,.16);text-align:left}
 #queuepop[hidden]{display:none}
 /* 站内提示条：body 顶层、右下角固定定位，不随 main 的 overflow 裁剪，也不被侧栏遮挡；
-   纵向位置由 updateToastOffset 写入 --toast-bottom（会话视图里让出发送区高度） */
+   纵向位置由 updateToastOffset 写入 --toast-bottom（会话视图里让出发送区与状态胶囊）。
+   顶部给会话头留出一块，但至少容得下一条：放不下时由 renderToasts 从最旧的起整条移除 */
 #toasts{position:fixed;z-index:190;right:16px;bottom:var(--toast-bottom,16px);display:flex;
-  flex-direction:column;gap:8px;width:min(80vw,340px)}
+  flex-direction:column;justify-content:flex-end;gap:8px;width:min(80vw,340px);overflow:hidden;
+  max-height:max(76px, calc(100% - var(--toast-bottom,16px) - var(--toast-reserve,120px)))}
 #toasts[hidden]{display:none}
 /* 入场只做一次过渡（仅新入场的条目带 data-enter），不做持续动画；正文由样式限成两行 */
 .toast{display:flex;gap:10px;align-items:flex-start;background:var(--bg);border:1px solid var(--bd);
@@ -408,7 +410,9 @@ body.quiet .msg[data-qempty]{display:none}
   #bgstrip{margin:0 10px}
   /* 站内提示条：窄屏横向撑满，位于发送区之上，键盘弹出时再让出键盘高度 */
   #toasts{left:8px;right:8px;width:auto;
-    bottom:calc(var(--keyboard-height,0px) + var(--toast-bottom,16px))}
+    bottom:calc(var(--keyboard-height,0px) + var(--toast-bottom,16px));
+    max-height:max(76px, calc(100% - var(--keyboard-height,0px) - var(--toast-bottom,16px)
+      - var(--toast-reserve,120px)))}
   .composer textarea{resize:none}
   .composer-cog{display:inline-block}
   .composer-extra{display:none}
@@ -1700,11 +1704,18 @@ function pushToast(kind, sid, title, body, key){
 function renderToasts(enterKey){
   const box = document.getElementById("toasts");
   if(!box) return;
-  box.innerHTML = toasts.map(t =>
-    `<div class="toast ${t.kind}" data-sid="${esc(t.sid)}"${enterKey && t.key === enterKey ? " data-enter" : ""} role="status">` +
-    `<span class="toast-icon" aria-hidden="true">${TOAST_ICON[t.kind] || "🔔"}</span>` +
-    `<span class="toast-body"><b>${esc(t.title)}</b><span>${esc(t.body)}</span></span></div>`).join("");
-  box.hidden = !toasts.length;
+  updateToastOffset();   // 每次显示前按当前布局重算：发送区高度与状态胶囊都可能刚变过
+  for(;;){
+    box.innerHTML = toasts.map(t =>
+      `<div class="toast ${t.kind}" data-sid="${esc(t.sid)}"${enterKey && t.key === enterKey ? " data-enter" : ""} role="status">` +
+      `<span class="toast-icon" aria-hidden="true">${TOAST_ICON[t.kind] || "🔔"}</span>` +
+      `<span class="toast-body"><b>${esc(t.title)}</b><span>${esc(t.body)}</span></span></div>`).join("");
+    box.hidden = !toasts.length;
+    // 可用高度不够（键盘弹出的小屏）：从最旧的起整条移除，不遮会话头、也不露出半条；
+    // 至少保留最新的一条
+    if(toasts.length <= 1 || !(box.scrollHeight > box.clientHeight + 1)) break;
+    toasts.shift();
+  }
 }
 // 移除已到期的条目并重渲染，再把定时器排到最早一条的 until；没有剩余条目就不排
 function dismissToasts(now = Date.now()){
@@ -1713,17 +1724,30 @@ function dismissToasts(now = Date.now()){
   clearTimeout(toastTimer); toastTimer = 0;
   if(toasts.length) toastTimer = setTimeout(() => dismissToasts(), Math.max(0, toasts[0].until - now));
 }
-// 提示条的纵向位置：会话视图里让出发送区高度（+8px），其余视图用默认间距 16px。
-// 写成 CSS 变量，窄屏再叠加键盘高度
+// 提示条的纵向位置：会话视图里让出发送区（连同它上方浮着的状态胶囊），距其顶边 8px；
+// 其余视图用默认间距 16px。写成 CSS 变量，窄屏再叠加键盘高度
 function updateToastOffset(){
   const root = document.documentElement;
   if(!root || !root.style || !root.style.setProperty) return;
   let bottom = 16;   // 列表等视图：默认间距
   try{
-    const composer = document.querySelector && document.querySelector("main.convview .composer");
-    if(composer && composer.getBoundingClientRect)
-      bottom = Math.round(Number(composer.getBoundingClientRect().height) || 0) + 8;
-  }catch(e){ /* 查询失败按默认间距 */ }
+    const boxOf = el => (el && el.getBoundingClientRect) ? el.getBoundingClientRect() : null;
+    const composer = boxOf(document.querySelector && document.querySelector("main.convview .composer"));
+    if(composer){
+      // 按坐标算：键盘之上那条边（与 CSS 用同一个变量）到发送区顶边的距离 + 8px。
+      // 这样不依赖发送区的外边距与 iPhone 的底部安全区，也不会压到发送区的上边框
+      let keyboard = 0;
+      if(window.getComputedStyle)
+        keyboard = parseFloat(window.getComputedStyle(root).getPropertyValue("--keyboard-height")) || 0;
+      const pill = boxOf(document.querySelector && document.querySelector("main.convview .composer-status"));
+      let top = composer.top;
+      if(pill && pill.height > 0 && typeof pill.top === "number") top = Math.min(top, pill.top);
+      bottom = typeof top === "number" && Number.isFinite(top)
+        ? Math.round(window.innerHeight - keyboard - top) + 8
+        : Math.round(Number(composer.height) || 0) + 8;   // 量不到坐标：退回按高度算
+      if(!(bottom >= 16)) bottom = Math.round(Number(composer.height) || 0) + 8;
+    }
+  }catch(e){ /* 测量失败按发送区高度或默认间距 */ }
   root.style.setProperty("--toast-bottom", bottom + "px");
 }
 function sessionDisplayName(sid){
