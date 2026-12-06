@@ -14,6 +14,7 @@ import shlex
 import subprocess
 import sys
 import threading
+import time
 import urllib.request
 from collections import Counter, OrderedDict, deque
 from pathlib import Path
@@ -97,12 +98,14 @@ class Monitor:
         self.last_cache_save = 0.0
         # 旧扫描缓存的用量重算：没有 usage_v 的条目恢复后登记一个任务，由单条守护
         # 线程按登记顺序把缓存 offset 之前的用量重算一遍再并回会话；
+        # 独立子代理转录的首读（任务带 "agent" 标签）共用这条线程和队列；
         # usage_recount_inline 供测试在登记时同步执行，不依赖线程时序
         self.usage_recount_inline = False
         self.usage_recount_queue = queue.Queue()
         self.usage_recount_thread = None
         self.usage_recount_thread_lock = threading.Lock()
         self.usage_recounted = 0
+        self.agent_usage_scanned = 0      # 本次运行已首读并入的子代理转录份数
         self.shutdown_event = threading.Event()
         # 定时睡眠：内存态 threading.Timer，服务重启不恢复
         self.sleep_timer_lock = threading.Lock()
@@ -1341,10 +1344,13 @@ class Monitor:
                     sid, path, parent_id, is_subagent)
                 self.cache_dirty = True
             # buf 里可能还有上一轮因行数预算未解析的整行：文件没有增长时也要继续消化
-            if size == sess.offset and not sess.buf:
-                return
+            unchanged = size == sess.offset and not sess.buf
             offset = sess.offset
             buffered = len(sess.buf)
+        if unchanged:
+            # 父转录没有新增：子代理目录按节奏看一次
+            self._follow_agent_usage(sess, path, force=False)
+            return
         if buffered >= config.SCAN_MAX_BYTES_PER_TICK and b"\n" in sess.buf:
             # 积压的完整行已经够下一轮解析的量：先消化缓冲，暂不读新字节，
             # 否则“读得多、解析得少”会让 buf 无限增长。含未完成长行时仍要继续读。
@@ -1410,6 +1416,8 @@ class Monitor:
                     sess.tail_sample = (sess.tail_sample + chunk)[-config.SCAN_TAIL_SAMPLE_BYTES:]
             sess.scan_baseline = None
             self.cache_dirty = True
+        # 父转录本轮有新增：子代理转录跟读一次
+        self._follow_agent_usage(sess, path, force=True)
 
     def scan_once(self, include_subagents=None):
         self._scan_cache_obj()
@@ -1571,6 +1579,8 @@ class Monitor:
             base = {"tokens": dict(sess.tokens),
                     "subagent_tokens": dict(sess.subagent_tokens),
                     "assistant_msgs": sess.assistant_msgs}
+            # 登记到应用之间不淘汰：跨缓存边界的消息要留给 merge_tail 拆分
+            sess.usage_seen.hold = True
         job = (sess, sess.path, limit, base)
         if self.usage_recount_inline:
             self._run_usage_recount(job)
@@ -1589,35 +1599,59 @@ class Monitor:
             self.usage_recount_thread.start()
 
     def _usage_recount_worker(self):
-        """按登记顺序逐个处理。队列连续约 10 秒为空才退出（首轮扫描会跨多个
-        轮次登记任务，不能一空就退）；退出前报告本次运行校正的会话数。"""
-        empty = 0
+        """按登记顺序逐个处理，旧缓存重算与子代理转录首读共用。队列连续
+        USAGE_RECOUNT_IDLE_SECONDS 秒为空才退出（首轮扫描会跨多个轮次登记任务，
+        不能一空就退）；退出前报告本次运行校正的会话数与首读的子代理转录份数。"""
+        idle_since = None
         while True:
             try:
-                job = self.usage_recount_queue.get(timeout=1)
+                job = self.usage_recount_queue.get(
+                    timeout=min(1.0, config.USAGE_RECOUNT_IDLE_SECONDS))
             except queue.Empty:
                 if self.shutdown_event.is_set():
                     break
-                empty += 1
-                if empty >= 10:
+                now = time.monotonic()       # 空闲计时用单调时钟，不受 now_ts 替换影响
+                if idle_since is None:
+                    idle_since = now
+                elif now - idle_since >= config.USAGE_RECOUNT_IDLE_SECONDS:
                     break
                 continue
-            empty = 0
+            idle_since = None
+            is_agent = job[:1] == ("agent",)
             try:
-                self._run_usage_recount(job)
+                if is_agent:
+                    self._run_agent_backfill(job)
+                else:
+                    self._run_usage_recount(job)
             except Exception as e:
-                print(f"[usage] 重算失败 ({job[1]}): {e.__class__.__name__}: {e}", flush=True)
+                where = job[2] if is_agent else job[1]
+                print(f"[usage] 重算失败 ({where}): {e.__class__.__name__}: {e}", flush=True)
             finally:
                 self.usage_recount_queue.task_done()
         if self.usage_recounted:
             print(f"[usage] 已校正 {self.usage_recounted} 个旧会话的用量", flush=True)
+        if self.agent_usage_scanned:
+            print(f"[usage] 已统计 {self.agent_usage_scanned} 份子代理转录的用量", flush=True)
 
     def _run_usage_recount(self, job):
-        """重算缓存 offset 之前的文件前缀并并回会话；服务关闭时中止、不改动会话。"""
+        """重算缓存 offset 之前的文件前缀并并回会话；服务关闭时中止、不改动会话。
+
+        读失败且文件还在时重试（最多 USAGE_RECOUNT_ATTEMPTS 次、间隔
+        USAGE_RECOUNT_RETRY_SECONDS）；被中止立即停。
+        """
         sess, path, limit, base = job
-        result = usage.recount(path, limit, is_subagent=sess.is_subagent,
-                               should_stop=self.shutdown_event.is_set,
-                               pause=self.shutdown_event.wait)
+        attempts = max(1, config.USAGE_RECOUNT_ATTEMPTS)
+        for attempt in range(attempts):
+            result = usage.recount(path, limit, is_subagent=sess.is_subagent,
+                                   should_stop=self.shutdown_event.is_set,
+                                   pause=self.shutdown_event.wait)
+            if result is not None and result is not usage.RECOUNT_ABORTED:
+                break
+            # 文件已不存在或重试耗尽：放弃校正，交给 _apply_usage_recount 推进版本
+            if result is usage.RECOUNT_ABORTED or attempt + 1 >= attempts \
+                    or not path.exists():
+                break
+            self.shutdown_event.wait(config.USAGE_RECOUNT_RETRY_SECONDS)
         return self._apply_usage_recount(job, result)
 
     def _apply_usage_recount(self, job, result):
@@ -1632,9 +1666,12 @@ class Monitor:
             if self.sessions.get(key) is not sess or sess.usage_v == config.USAGE_VERSION:
                 return False
             if result is None:
-                # 读取失败（文件已删除/无权限）：放弃校正但推进版本，
+                # 读取失败（文件已删除/无权限/重试耗尽）：放弃校正但推进版本，
                 # 避免该条目的缓存被永久冻结
                 sess.usage_v = config.USAGE_VERSION
+                with sess.usage_lock:
+                    sess.usage_seen.hold = False
+                    sess.usage_seen.trim()
                 self.cache_dirty = True
                 return False
             with sess.usage_lock:
@@ -1651,10 +1688,133 @@ class Monitor:
                                                      - carried["subagent_tokens"][i])
                 sess.assistant_msgs = max(0, result["assistant_msgs"]
                                           + sess.assistant_msgs - base["assistant_msgs"] - msgs)
+                sess.usage_seen.hold = False
+                sess.usage_seen.trim()
             sess.usage_v = config.USAGE_VERSION
             self.usage_recounted += 1
             self.cache_dirty = True
             return True
+
+    # ---------- 独立子代理转录的用量 ----------
+    def _follow_agent_usage(self, sess, path, force):
+        """按节奏看一次父会话的子代理目录（_scan_agent_usage）。
+
+        只对主会话做；非强制时 working 的父会话每轮看、其余每
+        AGENT_USAGE_SCAN_SECONDS 看一次。调用方持有父转录的 scan_lock。
+        """
+        if sess.is_subagent:
+            return
+        now = util.now_ts()
+        if not force and now - sess.agent_checked_at < config.AGENT_USAGE_SCAN_SECONDS \
+                and sess.state != "working":
+            return
+        if self._scan_agent_usage(sess, path):
+            self.cache_dirty = True
+        sess.agent_checked_at = now
+
+    def _scan_agent_usage(self, sess, path):
+        """看一次子代理目录，跟读各份子代理转录的用量；返回落盘状态有没有变化。
+
+        目录里新出现的文件登记后台首读（已登记的不重复）；已有状态的文件从 pos
+        增量读；比 offset 短的按截断处理、丢掉状态重读；目录里没了的丢掉状态。
+        目录枚举在锁外；状态改写与增量解析都在 sess.usage_lock 内。
+        """
+        sub_dir = path.parent / sess.id / "subagents"
+        try:
+            # Windows 上 DirEntry.stat() 的文件大小来自目录枚举本身，不必逐个 stat
+            files = sorted((entry.name, entry.stat().st_size)
+                           for entry in os.scandir(sub_dir)
+                           if entry.name.startswith("agent-") and entry.name.endswith(".jsonl"))
+        except FileNotFoundError:
+            files = []            # 没有子代理目录，或整个目录已被删掉
+        except OSError:
+            return False          # 暂时读不了的目录：状态不动，下次再看
+        changed = False
+        schedule = []
+        with sess.usage_lock:
+            present = {name for name, _ in files}
+            for name in set(sess.agent_usage) | set(sess.agent_pending):
+                if name not in present:
+                    # 目录里没了的文件（含已登记未完成的）：丢掉状态
+                    sess.agent_usage.pop(name, None)
+                    sess.agent_pending.discard(name)
+                    changed = True
+            for name, size in files:
+                au = sess.agent_usage.get(name)
+                if au is None:
+                    if name not in sess.agent_pending:
+                        schedule.append(name)          # 新出现的文件
+                    continue
+                if size < au.offset:
+                    # 被截断：丢掉状态，重新从头读
+                    del sess.agent_usage[name]
+                    schedule.append(name)
+                    changed = True
+                    continue
+                if size < au.pos:
+                    au.pos = au.offset     # 在未封口消息之内变短：从 offset 重读
+                if size > au.pos:
+                    # 增量解析在 usage_lock 内进行：落盘快照读不到封口一半的状态。
+                    # 先喂给副本、读完再整体替换：读失败时原状态不动
+                    trial = au.copy()
+                    end = usage.scan_usage_lines(
+                        sub_dir / name, trial.pos, trial.feed,
+                        limit=min(size, trial.pos + config.AGENT_USAGE_CHUNK_BYTES))
+                    if end is None or end is usage.RECOUNT_ABORTED or end == au.pos:
+                        continue
+                    trial.pos = end
+                    sess.agent_usage[name] = trial
+                    changed = True
+        # 首读要在 usage_lock 外登记：inline 模式下应用结果时会再进 mon.lock
+        for name in schedule:
+            self._schedule_agent_backfill(sess, sub_dir / name, name)
+        return changed
+
+    def _schedule_agent_backfill(self, sess, path, name):
+        """登记一份子代理转录的首读：名字进 agent_pending，由后台线程从头读完。"""
+        with sess.usage_lock:
+            sess.agent_pending.add(name)
+        job = ("agent", sess, path, name)
+        if self.usage_recount_inline:
+            self._run_agent_backfill(job)
+            return
+        self.usage_recount_queue.put(job)
+        self._start_usage_recount_thread()
+
+    def _run_agent_backfill(self, job):
+        """从头读完一份子代理转录并并回父会话。
+
+        读失败或服务关闭时名字留在 agent_pending：不再重试、只记一行日志
+        （持续报错的文件不该每轮刷屏），重启后会重来。返回是否已并回。
+        """
+        _, sess, path, name = job
+        au = usage.AgentUsage()
+        result = usage.scan_usage_lines(path, 0, au.feed,
+                                        should_stop=self.shutdown_event.is_set,
+                                        pause=self.shutdown_event.wait)
+        if result is None:
+            print(f"[usage] 子代理用量统计失败 ({path})", flush=True)
+            return False
+        if result is usage.RECOUNT_ABORTED:
+            return False
+        au.pos = result
+        return self._apply_agent_backfill(job, au)
+
+    def _apply_agent_backfill(self, job, state):
+        """把首读结果写回父会话；父会话被截断重置换过对象、或文件已不在
+        登记里（目录里没了）时丢弃结果。"""
+        _, sess, path, name = job
+        with self.lock:
+            if self.sessions.get(str(sess.path)) is not sess:
+                return False
+            with sess.usage_lock:
+                if name not in sess.agent_pending:
+                    return False
+                sess.agent_usage[name] = state
+                sess.agent_pending.discard(name)
+            self.agent_usage_scanned += 1
+            self.cache_dirty = True
+        return True
 
     def _merge_task_dirs(self):
         """~/.claude/tasks/<sid>/*.json 若存在，以它为准校正任务列表。

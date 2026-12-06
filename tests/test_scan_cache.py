@@ -1,5 +1,6 @@
 import builtins
 import hashlib
+import io
 import json
 import tempfile
 import threading
@@ -9,7 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import monitor
-from claude_sessions import config, core, usage
+from claude_sessions import config, core, usage, util
 
 
 def _ts(epoch):
@@ -54,6 +55,33 @@ class ScanCacheTests(unittest.TestCase):
     def append(self, line):
         with self.transcript.open("a", encoding="utf-8") as f:
             f.write(json.dumps(line, ensure_ascii=False) + "\n")
+
+    # ---- 独立子代理转录的用量：projects/<proj>/sid-1/subagents/agent-*.jsonl ----
+    def agent_dir(self):
+        d = self.transcript.parent / "sid-1" / "subagents"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def agent_line(self, text, message_id, input_tokens, output_tokens, epoch=1_700_000_001):
+        line = self.assistant_line(text, message_id, input_tokens, output_tokens, epoch)
+        line["isSidechain"] = True         # 子代理转录的每一行都是 sidechain
+        return line
+
+    @staticmethod
+    def encoded(line):
+        return json.dumps(line, ensure_ascii=False) + "\n"
+
+    def write_agent(self, name, lines):
+        path = self.agent_dir() / name
+        path.write_text("".join(self.encoded(x) for x in lines), encoding="utf-8")
+        return path
+
+    def append_agent(self, name, line):
+        with (self.agent_dir() / name).open("a", encoding="utf-8") as f:
+            f.write(self.encoded(line))
+
+    def agent_input(self, mon):
+        return mon.by_sid("sid-1").summary(600)["subagent_tokens"]["input"]
 
     def scan_with_count(self, mon):
         calls = []
@@ -223,6 +251,9 @@ class ScanCacheTests(unittest.TestCase):
             json.dumps(self.user_line("sub"), ensure_ascii=False) + "\n", encoding="utf-8")
         first = monitor.Monitor(600)
         first.scan_subagents = True
+        # 父会话会把这份转录当子代理用量来源首读：同步执行，免得后台线程在
+        # 清理临时目录时还占着文件
+        first.usage_recount_inline = True
         first.scan_once()
         self.assertTrue(self.cache_path.is_file())
 
@@ -235,8 +266,10 @@ class ScanCacheTests(unittest.TestCase):
 
         with patch.object(monitor.Monitor, "handle_line", counting):
             second = monitor.Monitor(600)
+            second.usage_recount_inline = True
             second.scan_subagents_once()
             third = monitor.Monitor(600)
+            third.usage_recount_inline = True
             self.assertTrue(third.ensure_subagent("parent-sid::agent-abc"))
         self.assertEqual(calls, [])
 
@@ -475,6 +508,273 @@ class ScanCacheTests(unittest.TestCase):
                          (config.USAGE_VERSION, 0))
         self.assertTrue(mon.usage_recount_queue.empty(), "截断分支不登记重算")
 
+    # ---- 独立子代理转录的用量并入父会话 ----
+    def test_agent_transcripts_are_backfilled_and_followed(self):
+        self.write([self.user_line("hello")])
+        self.write_agent("agent-a.jsonl", [self.agent_line("a1", "a1", 10, 1),
+                                           self.agent_line("a2", "a2", 20, 2, 1_700_000_002)])
+        self.write_agent("agent-b.jsonl", [self.agent_line("b1", "b1", 100, 10),
+                                           self.agent_line("b2", "b2", 200, 20, 1_700_000_002)])
+        mon = monitor.Monitor(600)
+        mon.usage_recount_inline = True
+        mon.scan_once()
+        sess = mon.by_sid("sid-1")
+        self.assertEqual(sess.summary(600)["subagent_tokens"],
+                         {"input": 330, "output": 33, "cache_read": 0, "cache_creation": 0})
+        self.assertEqual((mon.agent_usage_scanned, sess.agent_pending),
+                         (2, set()))
+        saved = json.loads(self.cache_path.read_text(encoding="utf-8"))["files"]
+        self.assertEqual([item[0] for item in saved[str(self.transcript)]["session"]["agent_usage"]],
+                         ["agent-a.jsonl", "agent-b.jsonl"], "首读结果随父会话落盘")
+
+        self.append_agent("agent-a.jsonl", self.agent_line("a3", "a3", 5, 3, 1_700_000_003))
+        sess.agent_checked_at = 0                      # 强制看目录
+        mon.scan_once()
+        self.assertEqual((self.agent_input(mon), mon.agent_usage_scanned), (335, 2),
+                         "已有状态的文件增量跟读，不重新首读")
+
+    def test_agent_usage_restart_does_not_recount_open_message(self):
+        self.write([self.user_line("hello")])
+        first_line = self.agent_line("a1", "a1", 10, 1)
+        self.write_agent("agent-a.jsonl", [first_line,
+                                           self.agent_line("a2", "a2", 20, 2, 1_700_000_002)])
+        first = monitor.Monitor(600)
+        first.usage_recount_inline = True
+        first.scan_once()
+        self.assertEqual(self.agent_input(first), 30)
+
+        second = monitor.Monitor(600)
+        second.usage_recount_inline = True
+        second.scan_once()
+        sess = second.by_sid("sid-1")
+        self.assertEqual(self.agent_input(second), 30, "未封口的 a2 从 offset 重读，不翻倍")
+        data = (self.agent_dir() / "agent-a.jsonl").read_bytes()
+        self.assertEqual(sess.agent_usage["agent-a.jsonl"].state(),
+                         [data.index(b"\n") + 1, 10, 1, 0, 0], "offset 停在 a2 第一行的起点")
+        self.assertEqual(second.agent_usage_scanned, 0, "缓存里有状态的文件不再首读")
+
+        self.append_agent("agent-a.jsonl",
+                          self.agent_line("a2 more", "a2", 25, 2, 1_700_000_003))
+        sess.agent_checked_at = 0
+        second.scan_once()
+        self.assertEqual(self.agent_input(second), 35, "同 id 的续行取最大：20 与 25 只计 25")
+
+    def test_agent_backfill_runs_in_background_worker(self):
+        self.write([self.user_line("hello")])
+        self.write_agent("agent-a.jsonl", [self.agent_line("a1", "a1", 10, 1),
+                                           self.agent_line("a2", "a2", 20, 2, 1_700_000_002)])
+        mon = monitor.Monitor(600)
+        self.addCleanup(mon.shutdown_event.set)
+        log = io.StringIO()
+        with patch.object(config, "USAGE_RECOUNT_IDLE_SECONDS", 0.3), patch("sys.stdout", log):
+            mon.scan_once()
+            mon.usage_recount_queue.join()
+            sess = mon.by_sid("sid-1")
+            self.assertEqual((self.agent_input(mon), mon.agent_usage_scanned), (30, 1))
+            self.assertEqual((sess.agent_pending, mon.usage_recount_queue.qsize()), (set(), 0))
+            mon.usage_recount_thread.join(2)
+            self.assertFalse(mon.usage_recount_thread.is_alive())
+        self.assertIn("[usage] 已统计 1 份子代理转录的用量", log.getvalue(), "线程退出前报告份数")
+
+    def test_agent_backfill_read_failure_is_registered_once(self):
+        self.write([self.user_line("hello")])
+        locked = self.write_agent("agent-a.jsonl", [self.agent_line("a1", "a1", 10, 1)])
+        self.write_agent("agent-b.jsonl", [self.agent_line("b1", "b1", 100, 10)])
+        mon = monitor.Monitor(600)
+        mon.usage_recount_inline = True
+        real_open = builtins.open
+
+        def fake_open(path, *args, **kwargs):
+            if str(path) == str(locked):
+                raise PermissionError("locked")
+            return real_open(path, *args, **kwargs)
+
+        log = io.StringIO()
+        with patch.object(usage, "open", fake_open, create=True), patch("sys.stdout", log):
+            mon.scan_once()
+            sess = mon.by_sid("sid-1")
+            self.assertEqual((self.agent_input(mon), mon.agent_usage_scanned), (100, 1))
+            self.assertEqual(sess.agent_pending, {"agent-a.jsonl"}, "读失败：保持已登记")
+            sess.agent_checked_at = 0
+            mon.scan_once()
+            mon.scan_once()
+        self.assertEqual((sess.agent_pending, mon.agent_usage_scanned), ({"agent-a.jsonl"}, 1),
+                         "读失败的文件不再重试")
+        self.assertEqual(log.getvalue().count("[usage] 子代理用量统计失败"), 1)
+
+    def test_truncated_agent_file_is_rebuilt_and_deleted_one_dropped(self):
+        self.write([self.user_line("hello")])
+        # 第一行很长：换成短内容后文件比已封口的 offset 还短，按截断处理
+        self.write_agent("agent-a.jsonl", [self.agent_line("x" * 2000, "a1", 10, 1),
+                                           self.agent_line("a2", "a2", 20, 2, 1_700_000_002)])
+        self.write_agent("agent-b.jsonl", [self.agent_line("b1", "b1", 100, 10)])
+        mon = monitor.Monitor(600)
+        mon.usage_recount_inline = True
+        mon.scan_once()
+        sess = mon.by_sid("sid-1")
+        self.assertEqual(self.agent_input(mon), 130)
+        old = sess.agent_usage["agent-a.jsonl"]
+
+        self.write_agent("agent-a.jsonl", [self.agent_line("short", "x1", 7, 1)])
+        sess.agent_checked_at = 0
+        mon.scan_once()
+        self.assertEqual(self.agent_input(mon), 107, "更短的内容：丢掉状态按新内容重算")
+        self.assertIsNot(sess.agent_usage["agent-a.jsonl"], old)
+        self.assertEqual(mon.agent_usage_scanned, 3)
+
+        (self.agent_dir() / "agent-b.jsonl").unlink()
+        sess.agent_checked_at = 0
+        mon.scan_once()
+        self.assertEqual((self.agent_input(mon), set(sess.agent_usage)), (7, {"agent-a.jsonl"}))
+
+    def test_agent_dir_is_checked_every_tick_when_working_and_periodically_otherwise(self):
+        self.write([self.user_line("hello")])
+        self.write_agent("agent-a.jsonl", [self.agent_line("a1", "a1", 10, 1)])
+        clock = [1_700_000_100.0]
+        mon = monitor.Monitor(600)
+        mon.usage_recount_inline = True
+        looks = []
+        original = monitor.Monitor._scan_agent_usage
+
+        def counting(self, sess, path):
+            looks.append(sess.id)
+            return original(self, sess, path)
+
+        with patch.object(util, "now_ts", lambda: clock[0]), \
+                patch.object(monitor.Monitor, "_scan_agent_usage", counting):
+            mon.scan_once()                  # 首轮解析新增行：看一次
+            self.assertEqual(len(looks), 1)
+            mon.scan_once()                  # working 且时间不前进：仍看
+            self.assertEqual(len(looks), 2)
+            done = self.assistant_line("done", "m1", 1, 1, epoch=1_700_000_002)
+            done["message"]["stop_reason"] = "end_turn"
+            self.append(done)
+            mon.scan_once()                  # 解析新增行：看一次
+            self.assertEqual(len(looks), 3)
+            sess = mon.by_sid("sid-1")
+            self.assertEqual(sess.state, "idle")
+            for _ in range(5):               # 25 秒：不满 30 秒不看
+                clock[0] += 5
+                mon.scan_once()
+            self.assertEqual(len(looks), 3, "idle 未满 30 秒不看")
+            clock[0] += 5                    # 距上次看目录 30 秒
+            mon.scan_once()
+            self.assertEqual(len(looks), 4)
+
+    def test_subagent_session_itself_has_no_agent_scan(self):
+        self.write([self.user_line("hello")])
+        self.write_agent("agent-abc.jsonl", [self.agent_line("s1", "s1", 10, 1)])
+        mon = monitor.Monitor(600)
+        mon.scan_subagents = True
+        mon.usage_recount_inline = True
+        scanned = []
+        original = monitor.Monitor._scan_agent_usage
+
+        def recording(self, sess, path):
+            scanned.append(sess)
+            return original(self, sess, path)
+
+        with patch.object(monitor.Monitor, "_scan_agent_usage", recording):
+            mon.scan_once()
+        self.assertTrue(scanned)
+        self.assertTrue(all(not s.is_subagent for s in scanned), "子代理会话自己不看子代理目录")
+        sub = mon.by_sid("sid-1::agent-abc")
+        self.assertEqual((sub.agent_usage, sub.agent_pending, sub.agent_checked_at),
+                         ({}, set(), 0.0))
+        self.assertEqual(self.agent_input(mon), 10, "父会话照常并入这份转录的用量")
+
+    # ---- 旧缓存重算：读失败重试、hold、线程空闲退出 ----
+    def test_recount_retries_transient_read_failure(self):
+        self.legacy_setup()
+        mon = monitor.Monitor(600)
+        mon.usage_recount_inline = True
+        calls = []
+        real_recount = usage.recount
+
+        def flaky(path, limit, **kwargs):
+            calls.append(Path(path).exists())
+            return None if len(calls) < 3 else real_recount(path, limit, **kwargs)
+
+        with patch.object(usage, "recount", flaky), \
+                patch.object(mon.shutdown_event, "wait", lambda timeout=None: True):
+            mon.scan_once()
+        sess = mon.by_sid("sid-1")
+        self.assertEqual(calls, [True, True, True], "文件还在：读失败后重试到成功")
+        self.assertEqual((sess.usage_v, sess.tokens["input"], sess.assistant_msgs,
+                          mon.usage_recounted), (config.USAGE_VERSION, 20, 2, 1))
+
+    def test_recount_gives_up_after_retries_or_when_file_is_gone(self):
+        self.legacy_setup()
+        mon = monitor.Monitor(600)
+        mon.usage_recount_inline = True
+        calls = []
+        with patch.object(usage, "recount", lambda *a, **k: calls.append(a) or None), \
+                patch.object(mon.shutdown_event, "wait", lambda timeout=None: True):
+            mon.scan_once()
+        sess = mon.by_sid("sid-1")
+        self.assertEqual(len(calls), config.USAGE_RECOUNT_ATTEMPTS, "重试耗尽才放弃")
+        self.assertEqual((sess.usage_v, sess.tokens["input"], mon.usage_recounted),
+                         (config.USAGE_VERSION, 90, 0), "推进版本、旧值保留")
+        self.assertIs(sess.usage_seen.hold, False)
+
+        # 文件已不存在：不重试，直接放弃校正
+        self.write_legacy_cache()
+        mon = monitor.Monitor(600)
+        with patch.object(monitor.Monitor, "_start_usage_recount_thread", lambda self: None):
+            mon.scan_once()
+        sess = mon.by_sid("sid-1")
+        self.assertIs(sess.usage_seen.hold, True)
+        job = mon.usage_recount_queue.get_nowait()
+        self.transcript.unlink()
+        calls = []
+        with patch.object(usage, "recount", lambda *a, **k: calls.append(a) or None), \
+                patch.object(mon.shutdown_event, "wait", lambda timeout=None: True):
+            self.assertFalse(mon._run_usage_recount(job))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual((sess.usage_v, sess.usage_seen.hold), (config.USAGE_VERSION, False))
+
+    def test_usage_seen_holds_ids_until_recount_applies(self):
+        self.legacy_setup()
+        mon = monitor.Monitor(600)
+        with patch.object(config, "USAGE_SEEN_LIMIT", 2), \
+                patch.object(monitor.Monitor, "_start_usage_recount_thread", lambda self: None):
+            mon.scan_once()
+            sess = mon.by_sid("sid-1")
+            self.assertIs(sess.usage_seen.hold, True, "重算登记后不淘汰")
+            for i in range(5):
+                self.append(self.legacy_line(f"n{i}", f"new {i}", 1_700_000_010 + i))
+            mon.scan_once()
+            self.assertEqual([mid for mid, _ in sess.usage_seen.items.items()],
+                             [f"n{i}" for i in range(5)])
+            job = mon.usage_recount_queue.get_nowait()
+            self.assertTrue(mon._apply_usage_recount(job, usage.recount(self.transcript, job[2])))
+            self.assertIs(sess.usage_seen.hold, False)
+            self.assertLessEqual(len(sess.usage_seen.items), 2)
+            self.assertEqual((sess.tokens["input"], sess.assistant_msgs), (70, 7))
+
+    def test_worker_exits_after_idle_and_restarts(self):
+        self.legacy_setup()
+        mon = monitor.Monitor(600)
+        self.addCleanup(mon.shutdown_event.set)
+        with patch.object(config, "USAGE_RECOUNT_IDLE_SECONDS", 0.3):
+            mon.scan_once()
+            first = mon.usage_recount_thread
+            self.assertIsNotNone(first)
+            mon.usage_recount_queue.join()
+            first.join(2)                   # 名义上约 0.6 秒：两次 0.3 秒的取空
+            self.assertFalse(first.is_alive(), "队列连续空闲 0.3 秒后线程退出")
+            self.assertEqual(mon.by_sid("sid-1").tokens["input"], 20)
+            # 再次登记能起新线程并完成
+            sess = mon.by_sid("sid-1")
+            sess.usage_v = 1
+            mon._schedule_usage_recount(sess, sess.offset)
+            mon.usage_recount_queue.join()
+            second = mon.usage_recount_thread
+            self.assertIsNot(second, first)
+            self.assertEqual((sess.usage_v, mon.usage_recounted), (config.USAGE_VERSION, 2))
+            second.join(2)
+            self.assertFalse(second.is_alive())
+
 
 class ScanLockTests(unittest.TestCase):
     def setUp(self):
@@ -517,7 +817,9 @@ class ScanLockTests(unittest.TestCase):
             def __exit__(self, *args):
                 return False
 
-        fake_path = SimpleNamespace(stat=lambda: SimpleNamespace(st_size=10))
+        # path.parent：扫描末尾会据此找子代理目录（这里不存在，列目录即返回）
+        fake_path = SimpleNamespace(stat=lambda: SimpleNamespace(st_size=10),
+                                    parent=self.root / "config" / "projects" / "p1")
         sess = monitor.Session("s1", fake_path)
         mon.sessions[str(fake_path)] = sess
         done = threading.Event()

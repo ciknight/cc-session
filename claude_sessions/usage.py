@@ -314,7 +314,7 @@ def scan_usage_lines(path, start, feed, limit=None, should_stop=None, pause=None
     行逐行交给 feed(行起点, 行终点, message_id, 四通道)。后台首读与轮询增量共用。
 
     区域末尾尚未换行的半行不交，返回它的起点作为下次的 start（读完即文件末尾）。
-    分块读取，每块处理完调用一次 pause(0.01)；每块开头 should_stop() 为真返回
+    分块读取，块与块之间调用 pause(0.01) 让出 GIL；每块开头 should_stop() 为真返回
     RECOUNT_ABORTED。文件打不开或读失败返回 None。
     """
     start = max(0, int(start))
@@ -347,7 +347,10 @@ def scan_usage_lines(path, start, feed, limit=None, should_stop=None, pause=None
                             feed(base, end, rec[0], rec[1])
                         base = end
                     carry = data[cut + 1:]
-                if pause is not None:
+                # 只在后面还有数据要读时让出 GIL：最后一块之后循环即结束，
+                # 不带着打开的文件句柄睡 10ms（Windows 上会挡住并发的删除/改名）
+                if pause is not None and len(chunk) == size \
+                        and (limit is None or read < limit):
                     pause(0.01)
     except OSError:
         return None
