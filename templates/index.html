@@ -1034,9 +1034,14 @@ function sessionFileRedirectUrl(sid){
   if(sessions.some(s => s && s.id === sid)) return null;
   return viewFileUrl(normLocalPath(view.project + "/" + sid));
 }
+// 裸相对路径允许空格（真实文件名里可能有），但要排除命令行：
+// 首个空白分隔的词必须含路径分隔符（命令名不会），且不能带 - 开头的参数
+function looksLikeRelativeFilePath(s){
+  return /[\\/]/.test(s) && /[\\/]/.test(s.split(/\s+/)[0]) && !/(^|\s)-/.test(s);
+}
 // inline code 里的本地路径（AI 常把完整路径写成 `F:\code\a.png`）同样可点：
-// 只认明确的绝对路径与 ./ ../ 相对路径，普通相对路径和 text/html 这类片段不处理，
-// 避免把代码里的词当文件；尾部行号（:12 / #L12-L20）随引用一起剥掉。
+// 认绝对路径、./ ../ 与带扩展名的多段相对路径（videos/a/build/x.mp4）；单段文件名、
+// text/html 这类片段不处理，避免把代码里的词当文件；尾部行号随引用一起剥除。
 function codePathFromText(text, cwd){
   let s = String(text == null ? "" : text).trim();
   if(!s || s.length > 400) return null;
@@ -1053,6 +1058,8 @@ function codePathFromText(text, cwd){
   else if(/^\\\\[^\\]+\\/.test(s)) p = s;
   else if(/^\/[^/]/.test(s)){ p = s; posix = true; }
   else if(/^\.{1,2}[\\/]/.test(s)){ rel = true; p = s; }
+  else if(/^[a-z][a-z0-9+.-]*:/i.test(s)) return null;   // 协议 URL 不当本地路径
+  else if(looksLikeRelativeFilePath(s)){ rel = true; p = s; }   // 多段相对路径；命令行带参数时不链接
   else return null;
   if(!/\.[A-Za-z][A-Za-z0-9]{0,9}$/.test(p)) return null;
   if(rel) return cwd ? normLocalPath(cwd + "/" + p) : null;

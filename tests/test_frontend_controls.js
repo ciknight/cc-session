@@ -2833,12 +2833,31 @@ test("inline code 中的完整路径解析为预览链接", () => {
   assert.equal(b.run(`codePathFromText("../x.md", "${cwd}")`), "F:/code/x.md");
   assert.equal(b.run(`codePathFromText("F:\\\\code\\\\my file.png", "${cwd}")`),
     "F:/code/my file.png");
-  // 普通代码片段、mime、无扩展名、协议 URL 不动
-  for(const s of ["text/html", "docs/x.md", "F:\\\\code\\\\x", "https://a.b/c.png",
+  // 不带 ./ 前缀的多段相对路径同样可点（末尾必须有扩展名）
+  assert.equal(b.run(`codePathFromText("videos/brake-squeal/preview/build/brake-squeal.mp4", "${cwd}")`),
+    "F:/code/proj/videos/brake-squeal/preview/build/brake-squeal.mp4");
+  assert.equal(b.run(`codePathFromText("preview/build/stills/opening-0-5s.png", "${cwd}")`),
+    "F:/code/proj/preview/build/stills/opening-0-5s.png");
+  assert.equal(b.run(`codePathFromText("preview\\\\build\\\\stills\\\\x.png", "${cwd}")`),
+    "F:/code/proj/preview/build/stills/x.png");
+  assert.equal(b.run(`codePathFromText("src/../docs/x.md", "${cwd}")`), "F:/code/proj/docs/x.md");
+  // ./ 前缀仍允许带空格的真实文件名
+  assert.equal(b.run(`codePathFromText("./my docs/x.md", "${cwd}")`), "F:/code/proj/my docs/x.md");
+  // 裸相对路径里的空格是真实文件名的一部分，只要不是命令行就链接
+  assert.equal(b.run(`codePathFromText("videos/brake squeal/x.mp4", "${cwd}")`),
+    "F:/code/proj/videos/brake squeal/x.mp4");
+  assert.equal(b.run(`codePathFromText("preview/stills/opening 1.png", "${cwd}")`),
+    "F:/code/proj/preview/stills/opening 1.png");
+  // 代码片段、mime、单段文件名、命令行、无扩展名、协议 URL 不动
+  for(const s of ["text/html", "README.md", "contact-1fps.png", "key-01..08.png", "src",
+                  "a/b/", "localhost:3000/api/x.json", "node --test tests/test_frontend_controls.js",
+                  "npx jest tests/a.js", "tests/run.sh --watch", "my docs/x.md",
+                  "F:\\\\code\\\\x", "https://a.b/c.png",
                   "`F:\\\\code\\\\a.png`", "F:\\\\code\\\\\${name}.png", "file:foo.png", "()"]){
     assert.equal(b.run(`codePathFromText(${JSON.stringify(s)}, "${cwd}")`), null, s);
   }
   assert.equal(b.run('codePathFromText("./x.md", "")'), null);
+  assert.equal(b.run('codePathFromText("a/x.md", "")'), null);
 });
 
 test("rewriteCodeFileLinks 包裹灰底路径且跳过代码块/已有链接", () => {

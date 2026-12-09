@@ -467,9 +467,11 @@ markdown/DOMPurify 只处理新增或变化的组（无 DOM 原语的环境退�
 消息内 AI 写的文件链接在线预览：消息组 DOM 新建时 `rewriteConvLinks` 把无 scheme 的
 相对 href（含 `../`、盘符、`file:///`）按**会话 cwd** 解析成绝对路径
 （`localPathFromHref`，盘符先于 scheme 判定），重写为 `/view?path=` 新标签打开；
-行内 code 里写出的完整路径（`F:\...\a.png`、UNC、POSIX 绝对、`./`/`../`）同样预览——
+行内 code 里写出的路径（`F:\...\a.png`、UNC、POSIX 绝对、`./`/`../`，以及不带前缀的
+多段相对路径 `videos/a/build/x.mp4`，文件名带空格也行）同样预览——
 `rewriteCodeFileLinks` 把 `<code>` 原地包进 `<a class="filelink">` 保留灰底样式，
-普通相对路径（`text/html`、`src/main.py` 这类代码片段）、代码块和已在链接里的 code 不动，
+无扩展名片段（`text/html`）、单段文件名、命令行（首个空白分隔的词不含 `/`，或带 `-`
+开头的参数，如 `node --test tests/x.js`）、协议 URL、代码块和已在链接里的 code 不动，
 `codePathFromText` 还会剥掉 `:42`/`#L12-L20` 行号引用；`file://` 的 host 形式按 UNC
 解析（`file:///F:/x` 与 `file:///home/x` 仍按本地路径），预览页的 markdown 渲染应用同一规则；
 浏览器错误解析出的遗留地址由 `renderMain` 兜底——`<已知项目>/s/<相对文件路径>` 多段
