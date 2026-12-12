@@ -416,6 +416,16 @@ class SessionStateTests(unittest.TestCase):
         self.line("system", [], subtype="turn_duration")
         self.assertEqual(self.sess.summary(self.mon.stale_after)["state"], "idle")
 
+    def test_reply_events_include_latest_context_tokens(self):
+        self.mon.first_scan_done = True
+        self.line("user", "你好")
+        self.line("assistant", [{"type": "text", "text": "完成"}], stop_reason="end_turn",
+                  usage={"input_tokens": 20, "cache_read_input_tokens": 1000,
+                         "cache_creation_input_tokens": 5, "output_tokens": 8})
+        self.assertEqual([(ev["type"], ev["data"].get("context_tokens"))
+                          for ev in self.sess.recent if ev["type"] in ("assistant_message", "turn_finished")],
+                         [("assistant_message", 1033), ("turn_finished", 1033)])
+
     def test_context_tokens_use_latest_usage_not_sum(self):
         self.line("assistant", [{"type": "text", "text": "a"}], usage={
             "input_tokens": 10, "output_tokens": 2,

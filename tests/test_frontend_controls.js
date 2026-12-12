@@ -4446,6 +4446,38 @@ function convBoot(reply){
   return b;
 }
 
+test('上下文：回复事件立即更新，迟到的详情和另一条事件流不能覆盖压缩后的值', async () => {
+  let delay = false, finish;
+  const b = convBoot(url => {
+    if(url !== '/sessions/a') return;
+    const old = response({...detailData('a'), context_tokens:12000});
+    return delay ? new Promise(resolve => { finish = () => resolve(old); }) : old;
+  });
+  b.run('scheduleListRefresh=()=>{}; scheduleConvRefresh=()=>{}');
+  await b.run('renderConversation("a",true)');
+  delay = true;
+  const pending = b.run('renderConversation("a",false)');
+  const emit = (type, seq, ctx, stream='onSessionSse', session='a') => {
+    const data = JSON.stringify({type,seq,session,data:{context_tokens:ctx}});
+    b.run(`${stream}({data:${JSON.stringify(data)}})`);
+  };
+  emit('assistant_message', 5, 1001200);
+  const chip = b.node('tokchip');
+  const first = chip.textContent;
+  assert.notEqual(first, '上下文 12.0k');
+  emit('turn_finished', 6, 1002543);
+  assert.notEqual(chip.textContent, first, '百万以上也能看出本轮增长');
+  assert.match(chip.title, /1002543/);
+  assert.match(b.node('overviewwrap').innerHTML, /1002543/);
+  emit('turn_finished', 7, 4300);
+  emit('assistant_message', 5, 1001200, 'onGlobalSse');
+  emit('turn_finished', 8, 5555, 'onSessionSse', 'b');
+  finish(); await pending;
+  assert.equal(chip.textContent, '上下文 4.3k');
+  assert.equal(b.run('convState.detail.context_tokens'), 4300);
+  assert.match(b.node('overviewwrap').innerHTML, /4\.3k/);
+});
+
 test('修复：切换会话撤销旧定时器，旧面板点击和异步入口不能打断 B 加载', async () => {
   const timers = new Map(), posts = [];
   let finish;

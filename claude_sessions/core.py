@@ -1122,6 +1122,7 @@ class Monitor:
         duration = max(0, util.now_ts() - sess.last_input_ts) if sess.last_input_ts else None
         error = sess.last_api_error if sess.last_api_error else None
         self.emit(sess, "turn_finished", {"last": sess.last_assistant, "duration": duration,
+                                          "context_tokens": sess.context_tokens,
                                           "api_error": bool(error),
                                           "error": (error or {}).get("text")})
 
@@ -1353,7 +1354,8 @@ class Monitor:
                     sess.last_assistant = clip(b["text"])
                     sess.last_api_error = None   # 重试成功，已有正常输出
                     self._set_activity(sess, "output", "模型输出中")
-                    self.emit(sess, "assistant_message", {"text": sess.last_assistant})
+                    self.emit(sess, "assistant_message", {"text": sess.last_assistant,
+                                                          "context_tokens": sess.context_tokens})
                 elif b.get("type") == "tool_use":
                     self._on_tool_use(sess, b, sidechain and not sess.is_subagent)
             if sidechain and not sess.is_subagent:

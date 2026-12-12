@@ -817,6 +817,8 @@ function fmtTok(n){
   if(n >= 1e3) return (n/1e3).toFixed(1) + "k";
   return String(n);
 }
+// 上下文即使超过百万也保留到 0.1k；用量汇总仍按 M/B 简写。
+function fmtContext(n){ return n >= 1000 ? (n/1000).toFixed(1) + "k" : fmtTok(n); }
 // 子代理用量：主对话之外、sidechain 行记到 subagent_tokens 的那部分；三个通道全为 0
 // （或旧服务端没有这个字段）时 has 为 false，悬停提示与概览不列出
 function agentTokens(d){
@@ -1528,6 +1530,21 @@ function onSessionSse(event){
   try{ msg = JSON.parse(event.data); }catch{ return; }
   if(msg.seq && msg.seq <= sessionSeq) return;
   if(msg.seq) sessionSeq = msg.seq;
+  // 只从有序的会话流直推上下文，避免全局流迟到的副本回退数值。压缩后允许变小。
+  if(queueMatch(msg.session)){
+    const snapshot = msg.type === "snapshot";
+    const ctx = snapshot ? msg.data.session?.context_tokens
+      : ["assistant_message", "turn_finished"].includes(msg.type) ? msg.data?.context_tokens : null;
+    if(Number.isFinite(ctx) && ctx >= 0){
+      // 本次详情可能在回复前就已取到，仍在等待消息页或网络返回。
+      if(convLoading?.id === msg.session) convLoading.contextTokens = ctx;
+      const d = convState.detail;
+      if(!snapshot && d?.id === msg.session && d.context_tokens !== ctx){
+        d.context_tokens = ctx;
+        renderSessionStats(d);
+      }
+    }
+  }
   handleSseMessage(msg);
 }
 function handleSseMessage(msg){
@@ -1877,6 +1894,8 @@ function detailRenderKey(d){
 function applySessionDetail(d, fetchedAt = 0, approvalVersion){
   if(!d) return false;
   d = mergeMetadata(d);
+  if(fetchedAt && convLoading?.id === d.id && convLoading.contextTokens != null)
+    d.context_tokens = convLoading.contextTokens;
   const previousKey = convState.detailKey;
   convState.detail = d;
   // 会话快照可能只有转录详情，不能把缺字段当成“托管已退出”。
@@ -1890,19 +1909,7 @@ function applySessionDetail(d, fetchedAt = 0, approvalVersion){
   updateMetadataControls(d);
   const badge = document.getElementById("statebadge");
   if(badge){ badge.className = "b " + d.state; badge.textContent = STATE_ZH[d.state] || d.state; }
-  const overview = document.getElementById("overviewwrap");
-  if(overview) overview.innerHTML = overviewHtml(d);
-  const tok = document.getElementById("tokchip");
-  if(tok){
-    const ctx = Number(d.context_tokens) || 0, tokens = d.tokens || {};
-    tok.hidden = !ctx;
-    if(ctx){
-      const agent = agentTokens(d);
-      tok.textContent = "上下文 " + fmtTok(ctx);
-      tok.title = `上下文 ${fmtTok(ctx)} · 输入 ${fmtTok(tokens.input)} · 输出 ${fmtTok(tokens.output)} · 缓存读 ${fmtTok(tokens.cache_read)}`
-        + (agent.has ? ` · 子代理 输入 ${agent.input} 输出 ${agent.output} 缓存读 ${agent.cache_read}` : "");
-    }
-  }
+  renderSessionStats(d);
   renderApiError(visibleApiError(d));
   renderBgStrip();
   updateModelSt(d.id || convState.id || "");
@@ -2548,6 +2555,27 @@ function renderSessionList(p){
 }
 
 /* ---------- 渲染：会话详情 + 对话 ---------- */
+function updateConvCount(){
+  const count = document.getElementById("convcount");
+  if(count) count.textContent = `对话 (${convState.msgs.length}/${convState.total})`;
+}
+function renderSessionStats(d){
+  const overview = document.getElementById("overviewwrap");
+  if(overview){
+    overview.innerHTML = overviewHtml(d);
+    updateConvCount();
+  }
+  const tok = document.getElementById("tokchip");
+  if(!tok) return;
+  const ctx = Number(d.context_tokens) || 0, tokens = d.tokens || {};
+  tok.hidden = !ctx;
+  if(ctx){
+    const agent = agentTokens(d);
+    tok.textContent = "上下文 " + fmtContext(ctx);
+    tok.title = `上下文 ${ctx} · 输入 ${fmtTok(tokens.input)} · 输出 ${fmtTok(tokens.output)} · 缓存读 ${fmtTok(tokens.cache_read)}`
+      + (agent.has ? ` · 子代理 输入 ${agent.input} 输出 ${agent.output} 缓存读 ${agent.cache_read}` : "");
+  }
+}
 function infoHtml(d){
   const t = d.tokens || {};
   const agent = agentTokens(d);   // 全为 0（或旧服务端没有该字段）时不列出
@@ -2560,7 +2588,7 @@ function infoHtml(d){
       <span>版本 <b>${esc(d.version || "?")}</b></span>
       <span>消息 <b>${d.user_msgs}/${d.assistant_msgs}</b></span>
       <span>token 输入 <b>${fmtTok(t.input)}</b> 输出 <b>${fmtTok(t.output)}</b> 缓存 <b>${fmtTok(t.cache_read)}</b>${agent.has ? ` 子代理 输入 <b>${agent.input}</b> 输出 <b>${agent.output}</b> 缓存读 <b>${agent.cache_read}</b>` : ""}</span>
-      <span>上下文 <b>${fmtTok(d.context_tokens)}</b></span>
+      <span>上下文 <b>${Number(d.context_tokens) || 0}</b></span>
       <span>最近输入 <b>${d.last_input_at ? new Date(d.last_input_at*1000).toLocaleString() : "?"}</b></span>
       <span>开始 <b>${d.first_event_at ? new Date(d.first_event_at*1000).toLocaleString() : "?"}</b></span>
     </div>
@@ -2587,7 +2615,7 @@ function overviewSummary(d){
     ["branch", d.git_branch ? "⎇ " + d.git_branch : ""],
     ["msgs", `消息 ${d.user_msgs || 0}/${d.assistant_msgs || 0}`],
     ["output", sessionOutput(d) ? `输出 ${fmtTok(sessionOutput(d))} tok` : ""],
-    ["ctx", d.context_tokens ? `上下文 ${fmtTok(d.context_tokens)}` : ""],
+    ["ctx", d.context_tokens ? `上下文 ${fmtContext(d.context_tokens)}` : ""],
     ["agents", (d.subagents || []).length ? `${d.subagents.length} 子代理${run ? ` · ${run} 运行中` : ""}` : ""],
     ["tasks", d.tasks_total ? `任务 ${d.tasks_completed || 0}/${d.tasks_total}` : ""],
   ].filter(([, text]) => text);
@@ -3257,8 +3285,7 @@ function renderConvList(){
   const btn = document.getElementById("loadearlier");
   const state = convState, route = routeGeneration;
   if(btn) btn.onclick = () => { if(state === convState && route === routeGeneration) return loadEarlier(); };
-  const count = document.getElementById("convcount");
-  if(count) count.textContent = `对话 (${convState.msgs.length}/${convState.total})`;
+  updateConvCount();
   if(!liveText){
     const live = document.getElementById("livebubble");
     if(live && live.remove) live.remove();
