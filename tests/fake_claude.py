@@ -159,7 +159,7 @@ def handle_user(obj):
                 result["fast_mode_state"] = "on"
         emit(result)
         end_turn(uuid, "completed")
-    if text.startswith("permission"):
+    elif text.startswith("permission"):
         ask_permission(uuid, text, {
             "subtype": "can_use_tool", "tool_name": "Edit", "tool_use_id": "tool-1",
             "input": {"file_path": "/tmp/a", "old_string": "old", "new_string": "new"},

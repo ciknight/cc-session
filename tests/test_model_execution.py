@@ -41,7 +41,7 @@ class ExecutionTests(unittest.TestCase):
 
     def wait_done(self, job_id):
         for _ in range(300):
-            job = self.mon.jobs[job_id]
+            job = self.mon.job_snapshot(job_id)
             if job["status"] in ("done", "failed"):
                 return job
             time.sleep(0.01)
@@ -136,9 +136,10 @@ class ExecutionTests(unittest.TestCase):
             if text == "first":
                 started.set()
                 release.wait(5)
-            job["result"] = text
-            job["status"] = "done"
-            job["finished_at"] = monitor.now_ts()
+            with self.lock:
+                job["result"] = text
+                job["status"] = "done"
+                job["finished_at"] = monitor.now_ts()
 
         with patch.object(monitor.Monitor, "_exec", fake_exec):
             code, first = self.mon.send_message("existing", "first")
@@ -148,15 +149,9 @@ class ExecutionTests(unittest.TestCase):
             self.assertEqual(code, 202)
             self.assertEqual(second["status"], "queued")
             release.set()
-            end = time.time() + 5
-            while time.time() < end:
-                if (self.mon.jobs[first["job_id"]]["status"] == "done"
-                        and self.mon.jobs[second["job_id"]]["status"] == "done"):
-                    break
-                time.sleep(0.01)
+            self.assertEqual(self.wait_done(first["job_id"])["status"], "done")
+            self.assertEqual(self.wait_done(second["job_id"])["status"], "done")
         self.assertEqual(calls, ["first", "second"])
-        self.assertEqual(self.mon.jobs[first["job_id"]]["status"], "done")
-        self.assertEqual(self.mon.jobs[second["job_id"]]["status"], "done")
         with self.mon.lock:
             self.assertNotIn("existing", self.mon.busy)
             self.assertNotIn("existing", self.mon.remote_queues)
@@ -289,10 +284,9 @@ class ExecutionTests(unittest.TestCase):
         try:
             _, first = host.send('first', None)
             _, second = host.send('second', None)
-            deadline = time.time() + 2
-            while (sum(1 for w in written if w.get('type') == 'user') < 2
-                   and time.time() < deadline):
-                time.sleep(0.01)
+            with host.ready:
+                self.assertTrue(host.ready.wait_for(
+                    lambda: self.mon.jobs[second['job_id']].get('_written'), timeout=2))
             self.assertEqual(
                 sum(1 for w in written if w.get('type') == 'user'), 2,
                 '两条消息都应立即写入 stdin，而不是等上一条结束')
@@ -343,12 +337,11 @@ class ExecutionTests(unittest.TestCase):
         try:
             _, first = host.send('first', None)
             _, second = host.send('second', None)
-            deadline = time.time() + 2
-            while time.time() < deadline and not (
-                    sum(1 for w in written if w.get('type') == 'user') >= 2
-                    and self.mon.jobs[second['job_id']].get('_written')):
-                time.sleep(0.01)
-            cu2 = self.mon.jobs[second['job_id']]['command_uuid']
+            with host.ready:
+                self.assertTrue(host.ready.wait_for(
+                    lambda: self.mon.jobs[second['job_id']].get('_written'), timeout=2))
+                self.assertEqual(sum(1 for w in written if w.get('type') == 'user'), 2)
+                cu2 = self.mon.jobs[second['job_id']]['command_uuid']
             with patch.object(host, '_control', return_value={'cancelled': False}):
                 self.assertEqual(self.mon.cancel_job('existing', second['job_id'])[0], 409)
             with patch.object(host, '_control', return_value={'cancelled': True}) as control:
@@ -731,46 +724,44 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(code, 202)
         host = self.mon.hosted[response["hosted_id"]]
         self.hosts.append(host)
-        time.sleep(0.6)      # 等 interrupt-me（5 秒）占住当前回合
+        # 用控制响应作屏障：先确认首条已写入，再等命令行处理完它的 init / started。
+        with host.ready:
+            self.assertTrue(host.ready.wait_for(
+                lambda: self.mon.jobs[response['job_id']].get('_written'), timeout=2))
+        host._control('apply_flag_settings', settings={})
         code, resp = self.mon.set_fast("fake-session", True)
         self.assertEqual(code, 202)
         self.assertTrue(host.fast_mode)
-        # result 帧到达后 monitor 留 3 秒收集窗口，此时中断会清掉排队的 /fast on
+        # 首轮还在执行，此时中断会清掉排队的 /fast on
         code, _ = host.interrupt()
         self.assertEqual(code, 200)
         self.assertIsNone(host.fast_mode, "命令未执行应回滚到切换前的值")
 
     def test_finish_job_settles_fast_intent_by_outcome(self):
-        host = hosted.Hosted(self.mon, str(self.root))
+        host = hosted.Hosted(self.mon, str(self.root), 'existing')
+        host.status, host.proc = 'running', object()
 
-        def make_job(result, **extra):
-            return {"id": "j", "session": "existing", "status": "queued",
-                    "started_at": 1, "command_uuid": "c1", "error": "",
-                    "result": result, **extra}
+        def run(on, result, state='completed', **extra):
+            with patch.object(host, '_control', return_value={}):
+                code, resp = host.set_fast(on) if on is not None else host.send('hello')
+            self.assertEqual(code, 202)
+            with host.ready:
+                job = self.mon.jobs[resp['job_id']]
+                job.update(result=result, **extra)
+            host._finish_job(job, state)
 
-        # CLI 拒绝（账号/模型不支持）：done 但 result 是 unavailable，回滚
-        host.fast_mode = False
-        host._finish_job(make_job("Fast mode unavailable: ...", _fast_prev=True),
-                         "completed")
-        self.assertTrue(host.fast_mode)
-        # 正常执行：Fast mode ON，保留新意图
-        host.fast_mode = True
-        host._finish_job(make_job("Fast mode ON · model set to Opus", _fast_prev=False),
-                         "completed")
-        self.assertTrue(host.fast_mode)
-        # 被后续消息接管：命令实际没跑，回滚
-        host.fast_mode = True
-        host._finish_job(make_job(None, _fast_prev=False, _preempted=True),
-                         "completed")
-        self.assertFalse(host.fast_mode)
-        # 取消：回滚
-        host.fast_mode = True
-        host._finish_job(make_job(None, _fast_prev=False), "cancelled")
-        self.assertFalse(host.fast_mode)
-        # 无 fast 标记的普通 job 不受影响
-        host.fast_mode = True
-        host._finish_job(make_job("hello"), "cancelled")
-        self.assertTrue(host.fast_mode)
+        run(True, 'Fast mode ON · model set to Opus')
+        self.assertIs(host.fast_mode, True)
+        run(False, 'Fast mode unavailable: ...')
+        self.assertIs(host.fast_mode, True)
+        run(None, 'hello', 'cancelled')
+        self.assertIs(host.fast_mode, True)
+        run(False, 'Fast mode OFF')
+        self.assertIs(host.fast_mode, False)
+        run(True, None, _preempted=True)
+        self.assertIs(host.fast_mode, False)
+        run(True, None, 'cancelled')
+        self.assertIs(host.fast_mode, False)
 
     def test_update_fast_mode_ignores_and_validates(self):
         host = hosted.Hosted(self.mon, str(self.root))

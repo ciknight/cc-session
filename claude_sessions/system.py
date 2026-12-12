@@ -79,7 +79,7 @@ def set_keep_awake(enabled):
 
     ES_SYSTEM_REQUIRED 只影响 idle 睡眠：不唤醒已睡系统、不关屏幕（不含
     ES_DISPLAY_REQUIRED）、也不影响主动睡眠指令（定时睡眠/手动睡眠照常）。
-    该状态是进程级的，进程退出后自动失效，无需担心残留（fail-safe）。
+    该状态属于调用线程，必须由同一条长驻轮询线程设置和解除；线程退出自动失效。
     """
     if not keep_awake_supported():
         raise SystemInfoUnavailable("当前平台不支持推迟睡眠")

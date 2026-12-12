@@ -2,10 +2,12 @@
 import hmac
 import json
 import math
+import os
 import queue
 import secrets
 import threading
 from collections import Counter
+from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs, quote, unquote
@@ -82,6 +84,15 @@ def merge_hosted_retry(mon, sid, detail):
     detail["last_api_error"] = {"ts": ts, **data}
 
 
+def _stream_snapshot(h):
+    """在同一个托管锁内取流式文本及其所属 job，避免回合交接时错配。"""
+    if not h:
+        return None, ""
+    with getattr(h, "ready", nullcontext()):
+        job = getattr(h, "stream_job", None)
+        return (job.get("id") if job else None), getattr(h, "stream_text", "")
+
+
 def _payload_bytes(value):
     """估算缓存 payload 大小；字符串取长度，避免为大图片再做一次编码/序列化。"""
     if isinstance(value, str):
@@ -91,6 +102,66 @@ def _payload_bytes(value):
     if isinstance(value, list):
         return sum(_payload_bytes(v) for v in value)
     return 0
+
+
+def _read_message_window(path, st, before, include_sidechain):
+    """持每文件锁更新消息缓存。身份变化、等长改写或已读边界不一致时换代。"""
+    stat = path.stat()
+    size = stat.st_size
+    identity = (getattr(stat, "st_dev", None), getattr(stat, "st_ino", None))
+    mtime = getattr(stat, "st_mtime_ns", None)
+    with open(path, "rb") as f:
+        if st and (identity != st["identity"] or size < st["off"]
+                   or (size == st["off"] and mtime != st["mtime"])):
+            st = None
+        if st and st["tail"]:
+            # 截断后重新长到旧 offset 以上，看起来也像追加。即使时间戳精度
+            # 不够，同大小的小文件改写也能靠已读边界识别。
+            n = len(st["tail"])
+            f.seek(st["off"] - n)
+            if f.read(n) != st["tail"]:
+                st = None
+        if st is None:
+            base = _align_line_start(f, size - config.MSG_TAIL_BYTES, size)
+            st = {"base": base, "off": base, "buf": b"", "msgs": [], "tools": {}, "bytes": 0,
+                  "identity": identity, "mtime": mtime, "tail": b"", "generation": secrets.token_hex(12)}
+        changed = size != st["off"]
+        if changed:
+            f.seek(st["off"])
+            raw = f.read()
+            msgs, st["buf"] = _parse_message_chunk(
+                st["buf"] + raw, st["tools"], include_sidechain, base=st["off"] - len(st["buf"]))
+            st["msgs"].extend(msgs)
+            st["off"] += len(raw)
+            # stat 和 read 之间刚好追加时，读出的末尾可能已经超过最初的 size。
+            st["mtime"] = os.fstat(f.fileno()).st_mtime_ns if st["off"] > size else mtime
+            sample = config.SCAN_TAIL_SAMPLE_BYTES
+            st["tail"] = (st["tail"] + raw[-sample:])[-sample:]
+        shift = 0
+        if before == 0 and st["base"] > 0:
+            # 向前翻页时独立结果/备注并入新加载的工具条目。shift 是吸收后的净位移。
+            changed = True
+            total_before = len(st["msgs"])
+            for _ in range(32):
+                new_base = _align_line_start(f, st["base"] - config.MSG_CHUNK_BYTES, st["base"])
+                if new_base >= st["base"]:
+                    break
+                f.seek(new_base)
+                data = f.read(st["base"] - new_base)
+                chunk_tools = {}
+                chunk_msgs, _ = _parse_message_chunk(data, chunk_tools, include_sidechain, base=new_base)
+                if chunk_tools:
+                    st["msgs"], _ = _absorb_orphan_tool_parts(st["msgs"], chunk_tools)
+                st["msgs"] = chunk_msgs + st["msgs"]
+                st["tools"].update(chunk_tools)
+                before += len(chunk_msgs)
+                st["base"] = new_base
+                if chunk_msgs or new_base == 0:
+                    break
+            shift = len(st["msgs"]) - total_before
+        if changed:
+            st["bytes"] = _payload_bytes(st["msgs"]) + len(st["buf"])
+    return st, before, shift
 
 
 def make_handler(mon, refresh_interval):
@@ -135,7 +206,13 @@ def make_handler(mon, refresh_interval):
             u = urlparse(self.path)
             u = u._replace(path=decode_url_path(u.path))
             if u.path == "/healthz":
-                return self._json({"ok": True, "sessions": len(mon.sessions)})
+                thread = getattr(mon, "scan_thread", None)
+                alive = thread.is_alive() if thread is not None else None
+                # 嵌入式调用可只运行 HTTP；已启动的扫描线程退出才算服务异常。
+                return self._json({"ok": alive is not False, "sessions": len(mon.sessions),
+                                   "scan_alive": alive,
+                                   "last_scan_success": getattr(mon, "last_scan_success", None)},
+                                  503 if alive is False else 200)
             if u.path == "/system":
                 try:
                     data = system.system_snapshot()
@@ -209,9 +286,9 @@ def make_handler(mon, refresh_interval):
                     mon.with_metadata(it)
                     h = mon.hosted_by_sid.get(it["id"])
                     it["hosted"] = bool(h and h.alive())
-                    it["hosted_id"] = h.hid if h else None
+                    it["hosted_id"] = h.hid if it["hosted"] else None
                     it["hosted_rate_limit"] = (util.active_rate_limit(h.last_rate_limit)
-                                               if h and h.alive() else None)
+                                               if it["hosted"] else None)
                     it["selected_model"] = mon.preferences.get(it["id"])
                     it["active_model"] = active_model(mon, it["id"], it.get("model"))
                     it["pending_interactions"] = counts.get(it["id"], 0)
@@ -260,10 +337,9 @@ def make_handler(mon, refresh_interval):
                     return self._json({"error": "not found"}, 404)
                 # 子代理转录每一行都带 isSidechain；查看子代理时这些正是对话本身
                 include_sidechain = bool(getattr(s, "is_subagent", False))
-                try:
-                    size = s.path.stat().st_size
-                except OSError:
-                    return self._json({"error": "file gone"}, 404)
+                reconcile = [tid for tid in qs.get("reconcile", [""])[0].split(",") if tid]
+                if len(reconcile) > 100:
+                    return self._json({"error": "reconcile 最多指定 100 个工具 ID"}, 400)
                 # 增量解析：只解析上次读过后新增的部分（自动刷新每 2-3 秒来一次，
                 # 转录可达几十 MB，整文件重读既慢又占 CPU）
                 cache_key = str(s.path)
@@ -272,55 +348,13 @@ def make_handler(mon, refresh_interval):
                     mon.msg_active[cache_key] += 1
                 try:
                     with msg_lock:
-                        st = mon.msg_cache.get(cache_key)
-                        if st is None or size < st.get("off", 0) or size < st.get("base", 0):
-                            # 首次（或文件被截断/替换）：大文件只解析尾部窗口
-                            base = 0
-                            if size > config.MSG_TAIL_BYTES:
-                                with open(s.path, "rb") as f:
-                                    base = _align_line_start(f, size - config.MSG_TAIL_BYTES, size)
-                            st = mon.msg_cache[cache_key] = {"base": base, "off": base, "buf": b"",
-                                                             "msgs": [], "tools": {}, "bytes": 0}
-                        if size != st["off"]:
-                            with open(s.path, "rb") as f:
-                                f.seek(st["off"])
-                                raw = f.read()
-                            data = st["buf"] + raw
-                            msgs, st["buf"] = _parse_message_chunk(
-                                data, st["tools"], include_sidechain, base=st["off"] - len(st["buf"]))
-                            st["msgs"].extend(msgs)
-                            st["off"] += len(raw)
-                            size = st["off"]
-                        shift = 0
-                        if before is not None and before <= 0 and st["base"] > 0:
-                            # 向前翻页：加载上一块并前插；旧窗口里找不到 tool_use 的
-                            # 独立结果/备注并入新加载的工具条目，避免重复展示
-                            total_before = len(st["msgs"])
-                            prepended = 0
-                            with open(s.path, "rb") as f:
-                                for _ in range(32):
-                                    new_base = _align_line_start(
-                                        f, max(0, st["base"] - config.MSG_CHUNK_BYTES), st["base"])
-                                    if new_base >= st["base"]:
-                                        break
-                                    f.seek(new_base)
-                                    data = f.read(st["base"] - new_base)
-                                    chunk_tools = {}
-                                    chunk_msgs, _ = _parse_message_chunk(
-                                        data, chunk_tools, include_sidechain, base=new_base)
-                                    if chunk_tools:
-                                        st["msgs"], _ = _absorb_orphan_tool_parts(
-                                            st["msgs"], chunk_tools)
-                                    st["msgs"] = chunk_msgs + st["msgs"]
-                                    st["tools"].update(chunk_tools)
-                                    prepended += len(chunk_msgs)
-                                    st["base"] = new_base
-                                    if chunk_msgs or new_base == 0:
-                                        break
-                            before = prepended
-                            # 吸收会删掉旧窗口的消息：净位移才是调用方游标的移动量
-                            shift = len(st["msgs"]) - total_before
-                        st["bytes"] = _payload_bytes(st["msgs"]) + len(st["buf"])
+                        try:
+                            st, before, shift = _read_message_window(
+                                s.path, mon.msg_cache.get(cache_key), before, include_sidechain)
+                        except OSError:
+                            return self._json({"error": "file gone"}, 404)
+                        with mon.msg_locks_guard:
+                            mon.msg_cache[cache_key] = st
                         total = len(st["msgs"])
                         if before is not None:
                             start, end = max(0, before - limit), min(before, total)
@@ -328,29 +362,37 @@ def make_handler(mon, refresh_interval):
                             start, end = min(frm, total), min(frm + limit, total)
                         else:
                             start, end = max(0, total - limit), total
-                        payload = {"id": sid, "size": size, "total": total,
+                        payload = {"id": sid, "size": st["off"], "total": total,
                                    "start": start, "end": end,
                                    "has_more": start > 0 or st["base"] > 0,
-                                   "shift": shift,
+                                   "shift": shift, "generation": st["generation"],
+                                   "updates": [st["tools"][tid] for tid in dict.fromkeys(reconcile)
+                                               if tid in st["tools"]],
                                    "messages": st["msgs"][start:end]}
-                    return self._raw(json.dumps(payload, ensure_ascii=False,
-                                                separators=(",", ":")).encode())
+                        # 工具结果会原地合并：持锁完成序列化，网络写入仍在锁外。
+                        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(
+                            "utf-8", "replace")
+                    return self._raw(body)
                 finally:
                     with mon.msg_locks_guard:
                         if mon.msg_active[cache_key] <= 1:
                             del mon.msg_active[cache_key]
                         else:
                             mon.msg_active[cache_key] -= 1
-                        mon.msg_lru[cache_key] = None
-                        mon.msg_lru.move_to_end(cache_key)
+                        if cache_key in mon.msg_cache:
+                            mon.msg_lru[cache_key] = None
+                            mon.msg_lru.move_to_end(cache_key)
+                        elif cache_key not in mon.msg_active:
+                            mon.msg_locks.pop(cache_key, None)
                         # 淘汰最久未用且无活动请求的缓存；全部都在活动中时允许暂时超限。
                         # 图片让单文件缓存差异很大，因此文件数与估算字节预算同时生效。
                         total_bytes = sum(st.get("bytes", 0) for st in mon.msg_cache.values())
-                        while ((len(mon.msg_cache) > config.MSG_CACHE_SESSION_LIMIT
-                                or total_bytes > config.MSG_CACHE_MAX_BYTES) and mon.msg_lru):
-                            oldest = next(iter(mon.msg_lru))
-                            if oldest in mon.msg_active:
+                        for oldest in list(mon.msg_lru):
+                            if (len(mon.msg_cache) <= config.MSG_CACHE_SESSION_LIMIT
+                                    and total_bytes <= config.MSG_CACHE_MAX_BYTES):
                                 break
+                            if oldest in mon.msg_active:
+                                continue
                             mon.msg_lru.pop(oldest)
                             evicted = mon.msg_cache.pop(oldest, None)
                             if evicted:
@@ -368,33 +410,32 @@ def make_handler(mon, refresh_interval):
                 d["selected_model"] = mon.preferences.get(sid)
                 d["active_model"] = active_model(mon, sid, d.get("model"))
                 merge_hosted_retry(mon, sid, d)
-                d["approval"] = mon.approvals.get(sid)
                 d["effort"] = mon.efforts.get(sid)
                 d["interactions"] = mon.pending_interactions(sid)
                 d["interrupted"] = mon.interrupted_info(s)
                 d["subagent_session_ids"] = mon.subagent_ids(s)
                 h = mon.hosted_by_sid.get(sid)
-                d["commands"] = (list(h.commands) if h and h.alive()
+                if h and not h.alive():
+                    h = None
+                d["approval"] = getattr(h, "approval", None) or mon.approvals.get(sid)
+                d["approval_error"] = getattr(mon.approvals, "error", None)
+                d["commands"] = (list(h.commands) if h
                                  else scan_slash_commands(config.CLAUDE_DIR, s.cwd))
-                d["hosted"] = bool(h and h.alive())
+                d["hosted"] = bool(h)
                 d["hosted_id"] = h.hid if h else None
-                d["hosted_busy"] = bool(h and h.alive()
-                                        and (h.current or h.pending or h.processing))
-                d["hosted_queued"] = h.queued_count() if h and h.alive() else 0
-                d["hosted_stream_text"] = h.stream_text if h and h.alive() else ""
-                d["hosted_streaming"] = bool(h and h.alive() and h.stream_job is not None)
-                d["hosted_rate_limit"] = (util.active_rate_limit(h.last_rate_limit)
-                                          if h and h.alive() else None)
-                d["fast"] = h.fast_mode if h and h.alive() else None
+                d["hosted_busy"] = bool(h and (h.current or h.pending or h.processing))
+                d["hosted_queued"] = h.queued_count() if h else 0
+                d["hosted_stream_job"], d["hosted_stream_text"] = _stream_snapshot(h)
+                d["hosted_streaming"] = d["hosted_stream_job"] is not None
+                d["hosted_rate_limit"] = util.active_rate_limit(h.last_rate_limit) if h else None
+                d["fast"] = h.fast_mode if h else None
                 d["hosted_fast_mode"] = ({"state": h.fast_mode_state,
-                                          "reason": h.fast_mode_reason}
-                                         if h and h.alive() else None)
-                d["hosted_conversation_reset"] = (h.last_conversation_reset
-                                                  if h and h.alive() else None)
+                                          "reason": h.fast_mode_reason} if h else None)
+                d["hosted_conversation_reset"] = h.last_conversation_reset if h else None
                 # 正在执行的命令的实时输出：SSE 断了或中途打开页面时靠轮询兜底
-                d["live_outputs"] = h.live_outputs() if h and h.alive() else []
+                d["live_outputs"] = h.live_outputs() if h else []
                 # 命令行最近上报的权限模式；未托管时没有进程可问
-                d["permission_mode"] = h.cli_permission_mode if h and h.alive() else None
+                d["permission_mode"] = h.cli_permission_mode if h else None
                 return self._json(d)
             if u.path.startswith("/static/"):
                 return self._static(u.path[len("/static/"):])
@@ -412,7 +453,7 @@ def make_handler(mon, refresh_interval):
                     return self._json(mon.cc_switch.status(cwd))
                 except SwitchError as e:
                     return self._json({"error": e.message}, e.code)
-            if u.path == "/hosted":
+            if u.path == "/hosted/list":
                 with mon.lock:
                     hosts = list(mon.hosted.values())
                 return self._json([h.info() for h in hosts])
@@ -525,11 +566,19 @@ def make_handler(mon, refresh_interval):
             if (len(parts) == 3 and parts[0] == "sessions"
                     and parts[2] in ("resume", "dismiss-interrupted")):
                 # 续跑会拉起进程：与其他执行类写接口一样要过同源与 JSON 内容类型两道校验
-                self._read_body()
+                body = self._read_body()
+                if not isinstance(body, dict):
+                    return self._json({"error": "invalid JSON body"}, 400)
+                kwargs = {}
+                if "started_at" in body:
+                    stamp = body["started_at"]
+                    if type(stamp) not in (int, float) or not 0 <= stamp < math.inf:
+                        return self._json({"error": "started_at 必须是非负时间戳"}, 400)
+                    kwargs["started_at"] = stamp
                 if parts[2] == "resume":
-                    code, resp = mon.resume_interrupted(parts[1])
+                    code, resp = mon.resume_interrupted(parts[1], **kwargs)
                 else:
-                    code, resp = mon.dismiss_interrupted(parts[1])
+                    code, resp = mon.dismiss_interrupted(parts[1], **kwargs)
                 return self._json(resp, code)
             if u.path == "/prompt-templates":
                 body = self._read_body()
@@ -688,11 +737,10 @@ def make_handler(mon, refresh_interval):
                 body = self._read_body()
                 if not isinstance(body, dict) or "model" not in body:
                     return self._json({"error": "body must contain model (string or null)"}, 400)
-                mon.ensure_subagent(parts[1])
-                with mon.lock:
-                    sess = mon.by_sid(parts[1])
-                if not sess:
-                    return self._json({"error": "session not found"}, 404)
+                _, error = mon._preference_target(parts[1])
+                if error:
+                    code, resp = error
+                    return self._json(resp, code)
                 try:
                     selected = mon.preferences.set(parts[1], body.get("model"))
                 except ValueError as e:
@@ -725,8 +773,15 @@ def make_handler(mon, refresh_interval):
                 text = body.get("text", "")
                 if not isinstance(text, str):
                     return self._json({"error": '"text" 必须是字符串'}, 400)
+                # 旧客户端未传时仍由服务端自动路由；显式 null 只允许一次性发送。
+                kwargs = {}
+                if "expected_hosted_id" in body:
+                    expected = body["expected_hosted_id"]
+                    if expected is not None and (not isinstance(expected, str) or not expected.strip()):
+                        return self._json({"error": "expected_hosted_id 必须是非空字符串或 null"}, 400)
+                    kwargs["expected_hosted_id"] = expected
                 code, resp = mon.send_message(parts[1], text, bool(body.get("force")),
-                                              body.get("model", UNSET), body.get("images"))
+                                              body.get("model", UNSET), body.get("images"), **kwargs)
                 return self._json(resp, code)
             self._json({"error": "not found"}, 404)
 
@@ -774,8 +829,11 @@ def make_handler(mon, refresh_interval):
             fp, err = self._resolve_file_path(raw)
             if err:
                 return self._json({"ok": False, "error": err[0]}, err[1])
-            kind = fileview.classify_file(fp)
             size = fp.stat().st_size
+            if qs.get("download", ["0"])[0] in ("1", "true"):
+                # 明确下载时不走类型嗅探、预览截断或文本转码。
+                return self._send_stream(fp, "application/octet-stream", size, attachment=True)
+            kind = fileview.classify_file(fp)
             if qs.get("meta", ["0"])[0] in ("1", "true"):
                 meta = {"ok": True, "path": str(fp), "name": fp.name,
                         "size": size, "kind": kind}
@@ -796,7 +854,7 @@ def make_handler(mon, refresh_interval):
                 text = fileview.decode_text(data)
                 if len(text) > config.PREVIEW_TEXT_CHARS:
                     text = text[:config.PREVIEW_TEXT_CHARS] + \
-                        f"\n\n[已截断：原文件 {size} 字节，完整内容请用「原始内容」下载]"
+                        f"\n\n[已截断：原文件 {size} 字节，请使用页首下载链接获取完整原文件]"
                 return self._raw(text.encode("utf-8"),
                                  ctype="text/plain; charset=utf-8", headers=no_store)
             # 二进制：流式下发并作为附件下载，不整读大文件
@@ -921,6 +979,9 @@ def make_handler(mon, refresh_interval):
                     interrupted = mon.interrupted_info(s) if s else None
                 mon.with_metadata(detail)
                 h = mon.hosted_by_sid.get(only)
+                if h and not h.alive():
+                    h = None
+                stream_job, stream_text = _stream_snapshot(h)
                 if detail:
                     detail["active_model"] = active_model(mon, only, detail.get("model"))
                     merge_hosted_retry(mon, only, detail)
@@ -932,7 +993,8 @@ def make_handler(mon, refresh_interval):
                         "session_id": only,
                         "active": bool(h and h.alive()
                                        and (h.current or h.processing)),
-                        "text": getattr(h, "stream_text", "") if h else "",
+                        "job": stream_job,
+                        "text": stream_text,
                     },
                     # 正在执行的命令的实时输出：tool_output 是瞬时事件，重连对账靠这份快照
                     "live_outputs": h.live_outputs() if h and h.alive() else [],
@@ -956,9 +1018,9 @@ def make_handler(mon, refresh_interval):
                     item["interrupted"] = interrupted.get(item["id"])
                     h = mon.hosted_by_sid.get(item["id"])
                     item["hosted"] = bool(h and h.alive())
-                    item["hosted_id"] = h.hid if h else None
+                    item["hosted_id"] = h.hid if item["hosted"] else None
                     item["hosted_rate_limit"] = (util.active_rate_limit(h.last_rate_limit)
-                                                 if h and h.alive() else None)
+                                                 if item["hosted"] else None)
                     item["active_model"] = active_model(mon, item["id"], item.get("model"))
                 starred, starred_revision = mon.project_stars.snapshot()
                 data = {"sessions": sessions, "interactions": mon.pending_interactions(),

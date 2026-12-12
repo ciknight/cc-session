@@ -5,6 +5,7 @@
 """
 import hashlib
 import json
+import math
 import re
 
 from . import config
@@ -46,7 +47,7 @@ def _tool_input_data(inp):
         if isinstance(value, str):
             if value:
                 data[key] = clip(value, limit)
-        elif isinstance(value, (int, float, bool)):
+        elif isinstance(value, int) or (isinstance(value, float) and math.isfinite(value)):
             data[key] = value
     return data
 
@@ -107,7 +108,8 @@ def classify_user_line(o, blocks):
         return "injected"
     for b in blocks:
         if isinstance(b, dict) and b.get("type") == "text":
-            if (b.get("text") or "").lstrip().startswith(SYSTEM_MARKERS):
+            text = b.get("text")
+            if isinstance(text, str) and text.lstrip().startswith(SYSTEM_MARKERS):
                 return "system"
     return "user"
 
@@ -116,7 +118,8 @@ def _result_text(b):
     """提取 tool_result 的文本内容；content 可能是字符串或 text block 列表。"""
     c = b.get("content", "")
     if isinstance(c, list):
-        c = " ".join(x.get("text", "") for x in c if isinstance(x, dict) and x.get("type") == "text")
+        c = " ".join(x["text"] for x in c if isinstance(x, dict) and x.get("type") == "text"
+                     and isinstance(x.get("text"), str))
     return c if isinstance(c, str) else str(c)
 
 
@@ -256,7 +259,8 @@ def _parse_message_chunk(data, tools, include_sidechain=False, *, base=0):
                 if target is not None:
                     target.setdefault("notes", []).append(part["text"])
                 else:
-                    keep.append({"type": "text", "text": part["text"]})
+                    # 旧块中的 tool_use 还没加载，保留 ID 供向前翻页时吸收。
+                    keep.append(part)
             else:
                 keep.append(part)
         if keep:
@@ -329,12 +333,19 @@ def parse_msg_line(ln, clip_len=None, include_sidechain=False, *, full_tool_resu
     """
     if isinstance(ln, bytes):
         ln = ln.decode("utf-8", "replace")
-    if '"type"' not in ln:
+    if not isinstance(ln, str) or '"type"' not in ln:
         return None
     try:
         o = json.loads(ln)
-    except json.JSONDecodeError:
+        if not isinstance(o, dict):
+            return None
+        return _message_from_record(o, clip_len, include_sidechain, full_tool_results)
+    except (ValueError, TypeError, RecursionError, OverflowError):
+        # 非法 JSON、嵌套过深、工具结果的畸形字段等只影响当前行。
         return None
+
+
+def _message_from_record(o, clip_len, include_sidechain, full_tool_results):
     if o.get("isSidechain") and not include_sidechain:
         return None
     typ = o.get("type")
@@ -358,10 +369,13 @@ def parse_msg_line(ln, clip_len=None, include_sidechain=False, *, full_tool_resu
         }]}
     if typ not in ("user", "assistant"):
         return None
-    content = (o.get("message") or {}).get("content")
-    blocks = content if isinstance(content, list) else [{"type": "text", "text": content or ""}]
+    message = o.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    if not isinstance(content, (str, list)):
+        return None
+    blocks = content if isinstance(content, list) else [{"type": "text", "text": content}]
     kind = classify_user_line(o, blocks) if typ == "user" else "assistant"
-    if kind == "meta":
+    if kind == "meta" or (kind == "meta_tool" and not isinstance(o["sourceToolUseID"], str)):
         return None
     role = {"user": "user", "injected": "system", "meta_tool": "system",
             "system": "system", "tool": "tool"}.get(kind, "assistant")
@@ -370,7 +384,7 @@ def parse_msg_line(ln, clip_len=None, include_sidechain=False, *, full_tool_resu
         if not isinstance(b, dict):
             continue
         bt = b.get("type")
-        if bt == "text" and (b.get("text") or "").strip():
+        if bt == "text" and isinstance(b.get("text"), str) and b["text"].strip():
             text = b["text"]
             stripped = text.lstrip()
             # 压缩摘要单独成卡，前端折叠展示，避免把整段摘要塞进普通系统消息
@@ -408,6 +422,8 @@ def parse_msg_line(ln, clip_len=None, include_sidechain=False, *, full_tool_resu
             if isinstance(thought, str) and thought.strip():
                 parts.append({"type": "thinking", "text": thought})
         elif bt == "tool_use":
+            if not isinstance(b.get("id", ""), str) or not isinstance(b.get("name", ""), str):
+                continue
             inp = b.get("input") or {}
             part = {"type": "tool", "tool_use_id": b.get("id"),
                     "name": b.get("name"), "input": clip(inp, 500)}
@@ -417,7 +433,7 @@ def parse_msg_line(ln, clip_len=None, include_sidechain=False, *, full_tool_resu
                 if summary:
                     part["summary"] = summary
             parts.append(part)
-        elif bt == "tool_result":
+        elif bt == "tool_result" and isinstance(b.get("tool_use_id", ""), str):
             parts.append(parse_tool_result(o, b, full=full_tool_results))
     if parts:
         return {"role": role, "ts": _parse_iso(o.get("timestamp")), "parts": parts}

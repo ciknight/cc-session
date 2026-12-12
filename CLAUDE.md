@@ -29,7 +29,8 @@ uv run monitor.py --webhook http://localhost:3000/hook
 `uv run monitor.py` 均不变）；实现按职责拆在 `claude_sessions/` 包：
 
 - `core.py` — `Monitor`：会话注册表、轮询扫描、远程消息/队列、审批协调、事件分发（协调中枢）、
-  用量汇总（`usage_report`）与已清理转录的用量历史
+  用量汇总入口（`usage_report`）
+- `usage_history.py` — 已清理转录的用量历史与三张汇总表，锁序 `history_lock → mon.lock`
 - `hosted.py` — `Hosted`：常驻 claude 进程（stream-json 双向）
 - `session.py` — `Session`：单个转录的累计状态与列表/详情投影
 - `transcript.py` — 转录行解析（`parse_msg_line` 等对话消息提取）
@@ -67,7 +68,7 @@ uv run monitor.py --webhook http://localhost:3000/hook
 2. **行解析**（`handle_line`）：逐行 JSON 解析，更新 `Session` 的 cwd/git 分支/模型/token 用量
    （含按"本地日期|模型"累计的用量桶）/工具统计/任务清单/状态等。事件经 `emit` 分发给 SSE 订阅者和可选 webhook
    （webhook 走单 worker 有界队列，容量 1000，满时丢弃新事件并限频记日志）；
-   **首次扫描只回放不推送**（`first_scan_done` 标志）。
+   **启动历史只回放不推送**（按文件初始长度界定，预算导致跨轮回填时也静音；`backfilling` 期间不判中断、不续跑）。
    Agent/Task 工具调用的子代理条目带 tid/state（running/done/error），tool_result 回传时翻转
    状态并发 `subagent_done`；**后台异步 Agent 例外**：`toolUseResult.isAsync` 的回传只是
    "已启动"确认，条目保持 running（标记 async、不解除 working），完成以后续
@@ -81,6 +82,7 @@ uv run monitor.py --webhook http://localhost:3000/hook
 3. **HTTP 层**（`make_handler`，`ThreadingHTTPServer` + `BaseHTTPRequestHandler`）：
    `GET /` 渲染看板模板，`/sessions`、`/sessions/<id>`、`/sessions/<id>/messages` 返回 JSON，
    `/events` 是 SSE 流（连接先发 `snapshot`，随后推增量），`/static/` 提供静态文件。
+   `GET /file?path=…&download=1` 下载原始字节（不受预览截断限制）。
    `GET /view?path=<绝对路径>` 渲染独立预览页（`preview.html`：md 渲染/文本/图片/
    音视频内联播放，页内相对链接按被预览文件所在目录继续跳 `/view`）；`GET /file?path=` 按类型返回
    文件内容，`&meta=1` 只回元信息（`fileview.classify_file` 五类，音视频为 `media`、附 `mime`；文本截断
@@ -128,7 +130,7 @@ uv run monitor.py --webhook http://localhost:3000/hook
 `GET /system` 的 `sleep_timer_remaining` 随轮询返回剩余秒）。
 `POST /system/keep-awake` 开关「干活时推迟睡眠」（仅 Windows `SetThreadExecutionState(ES_SYSTEM_REQUIRED)`：
 只挡 idle 自动睡眠，不唤醒已睡系统、不妨碍屏幕关闭与定时/手动睡眠；有非 stale 的 working 会话时持有，
-15 秒评估一次，进程退出自动失效 fail-safe；开关持久化在 `claude-sessions/power.json`）。
+只由同一轮询线程设置、解除，15 秒评估一次，开关变动时唤醒评估，线程退出自动失效；开关持久化在 `claude-sessions/power.json`）。
 `OrphanWatcher`（`orphans.py`）每 60 秒采样托管进程后代树（退出时 ppid 可能断链，故持续采样），
 托管退出后仍存活的后代列为残留进程（PID 复用一律比对 create_time，只读短进程名），
 `GET /system` 带 `orphans` 列表，`POST /system/orphans/end` 按 pid 或 all 发送 terminate。
@@ -137,7 +139,7 @@ uv run monitor.py --webhook http://localhost:3000/hook
    stream-json 双向的常驻 claude 进程，消息立即写 stdin（忙时由 CLI 排队并在工具轮之间
    吸收），已托管会话的 message 请求自动路由到常驻进程。托管进程带 `--permission-prompt-tool stdio`，
    权限请求经 `/interactions` 审批；`POST /sessions/<id>/interrupt` 中断当前回合。
-   stdout 的 `rate_limit_event` 存入 Hosted，投影为 `/hosted`、`/sessions`、detail 的
+   stdout 的 `rate_limit_event` 存入 Hosted，投影为 `/hosted/list`、`/sessions`、detail 的
    `hosted_rate_limit`（`util.active_rate_limit` 过滤已过 `resets_at` 的记录）；
    `conversation_reset`（如 `/clear`）先记录并广播，随后按下一帧真实 `session_id`
    迁移 `Hosted.session_id`、`hosted_by_sid`、交互和 job，并发 `hosted_session_switched`。
@@ -191,9 +193,9 @@ uv run monitor.py --webhook http://localhost:3000/hook
 - **worktree 归并**（`project_root`）：`<proj>/.claude/worktrees/<name>` 视为属于 `<proj>`，
   看板按项目分组依赖此逻辑。
 - **状态机**：`working`（有活动且助手未完成回复）/ `idle`（`system/turn_duration`；
-  该会话从未出现该标记时才回退到 `stop_reason=end_turn`；主链上助手以 `end_turn` 正常收尾且
+  当前为托管/SDK、子代理自身或从未见过该标记时也认 `stop_reason=end_turn`；主链上助手以 `end_turn` 正常收尾且
   没有待回传工具时记 `last_end_turn_ts`——随缓存落盘，托管/SDK 模式的 CLI 不写 `turn_duration`，
-  回合何时跑完只有这个信号，但它不改状态机；turn_duration 清扫时
+  `last_reply_ts` 统一成功水位投影为 `last_turn_end_at`，同轮两种结束信号不重复推进；turn_duration 清扫时
   `active_agents` 收敛到仍运行的异步 Agent）/ `stale`（超过 `--stale`
   秒无内容事件，在 `summary()` 输出时动态计算）。
   重试耗尽的 `assistant/isApiErrorMessage` 是**回合终态**（CLI 不再写
@@ -244,7 +246,7 @@ uv run monitor.py --webhook http://localhost:3000/hook
   父转录有新增或父会话 working 时每轮增量跟读，其余每 `config.AGENT_USAGE_SCAN_SECONDS` 看一次
   目录；变短按截断重读，消失则丢弃；增量解析与首读结果都在 `usage_lock` 内写入。读失败的文件
   只登记一次、不重试。
-  旧缓存条目没有 `usage_v`：恢复后由后台线程把缓存 offset 之前的 usage 重算一遍一次性校正
+  旧缓存条目没有 `usage_v`：恢复后由后台线程把已解析位置（`offset - len(buf)`）之前的 usage 重算一遍一次性校正
   （跨缓存边界的消息从增量里扣掉、尾部 id 并入 `usage_seen`；登记到应用之间 `usage_seen.hold`
   为真、不淘汰），完成前 `save_scan_cache` 沿用旧条目；读失败且文件还在时重试
   `USAGE_RECOUNT_ATTEMPTS` 次，仍失败或文件已不在才标记版本以免条目被永久冻结；
@@ -259,7 +261,8 @@ uv run monitor.py --webhook http://localhost:3000/hook
   `usage_seen`（它记的是区域末尾的消息，留着会被当成跨边界的）。子代理转录只有 6 个数的旧状态
   整份重读一次补桶。`GET /usage/stats[?days=N]` 把所有桶加上历史文件汇总成按天、按模型、
   按项目三张表（`/usage` 是看板页面，接口放在子路径上），`pending` 是还没补齐的会话数。
-  首轮扫描结束后，转录已被清理的缓存条目把桶并进 `claude-sessions/usage-history.json`
+  首轮扫描结束后，或运行期间文件持续消失 30 秒后，将被清理会话的桶并进 `claude-sessions/usage-history.json`
+  （v2 保留每路径贡献，恢复时用在线值替代，再归档时替换贡献；旧 v1 无法精确对账时保留原汇总并提示，历史不可读时拒绝覆盖）
   （按路径去重、原子写入、失败留待下次启动、按在线会话相同的项目归并规则），项目目录整个
   不在的不算清理（盘没挂上时文件还会回来）。历史文件另记 `projects`（并入过的会话的项目根）：
   归并映射用「在线会话 ∪ 本批全部条目 ∪ 历史里记下的项目根」整批只算一次，祖先与子目录里的会话
@@ -276,7 +279,7 @@ uv run monitor.py --webhook http://localhost:3000/hook
   窗口启动服务（`mingw64\bin` 排在 `cmd` 前面）时托管会话会悄悄少掉 Bash 工具；推不出来就不带。
 - **托管审批**：五档 `full`（全部允许，**默认，服务自动放行**）/ `ask`（询问）/ `auto`（自动）/
   `plan`（只读规划）/ `acceptEdits`（自动改文件），持久化在 `~/.claude/claude-sessions/approvals.json`；
-  已有明确保存的模式优先，新建对话框里选的非默认档在 init 后绑定成会话偏好。档位与命令行权限
+  审批偏好文件不可读时禁止恢复托管；已有明确保存的模式优先，新建对话框里选的非默认档在 init 后绑定成会话偏好。档位与命令行权限
   模式的对应（`hosted.CLI_PERMISSION_MODE`）：`full`/`ask` → `default`，其余同名。启动时只在档位是
   auto/plan/acceptEdits 且用户 `--claude-args` 没给 `--permission-mode` 时追加 `--permission-mode`，
   并记 `Hosted.owned_cli_mode`（服务自己设过的命令行模式）；在线切换发 `set_permission_mode`，
@@ -287,7 +290,7 @@ uv run monitor.py --webhook http://localhost:3000/hook
   按 `default → ask`、`bypassPermissions → full`、其余同名回写档位、持久化并广播 `hosted_approval`
   （表外的模式忽略；服务自己切换后 0.5 秒内的状态帧当作迟到的旧状态；`default` 不在询问与全部
   允许之间翻转——两档的区别只在服务是否自动放行）。`system/init` 的初始模式只记进
-  `cli_permission_mode`（详情与 `/hosted` 的 `permission_mode`），不回写档位：那是用户设置的默认
+  `cli_permission_mode`（详情与 `/hosted/list` 的 `permission_mode`），不回写档位：那是用户设置的默认
   模式，不是变化（用户默认模式是 `bypassPermissions` 时“询问”与“全部允许”都不会有请求可问）。
   `full` 下 CLI 仍会为每次工具权限请求走 `can_use_tool`，服务在毫秒级自动放行；这类**瞬时交互
   不广播** `interaction_pending`/`interaction_resolved`，也**不登记**进待审批列表（用户看不到
@@ -304,7 +307,7 @@ uv run monitor.py --webhook http://localhost:3000/hook
   （`sess.cli_live`：服务被硬杀后残留的托管进程会把正在跑的工具做完再退出，用户也可能已在
   终端里接着干）、且中断之后没有再正常收尾过回合（`max(last_turn_end_ts, last_end_turn_ts) >=
   started_at` 时销记录）。进程还活着时只返回 `None`、不动记录——销掉它，服务随后被杀就认不出
-  这一轮了。`POST /sessions/<id>/resume` 先销记录再 `host_session(force=True)`（模型/审批档/思考档
+  这一轮了。续跑与忽略可带 `started_at` 防止旧面板误操作新回合。`POST /sessions/<id>/resume` 在预约 SID 时核对并销记录，再 `host_session(force=True)`（模型/审批档/思考档
   按会话保存的来；审批档没保存过就沿用那一轮实际用的并绑定成偏好），发 `core.RESUME_PROMPT`
   （先核对状态再从中断处继续，已完成的步骤不重做）；没续上（目录已删、启动失败）把记录放回去。
   接口返回 202 之后，续跑消息真正写进命令行之前进程就退出（参数非法、握手被拒、`--claude-bin`
@@ -348,9 +351,11 @@ uv run monitor.py --webhook http://localhost:3000/hook
   避免改掉正在跑的回合的模型。`Hosted.pending` 同时容纳已写入 CLI 的消息，
   `_claimed` 表示发送线程已领取、`_writing` 表示正在写 stdin（此窗口取消返回 409）、
   `_written` 表示已交给 CLI。
-  网页发送按钮只在 POST 进行中防重复点击，运行/排队中仍可继续发送；“托管（常驻进程）”
+  网页发送等待审批模式保存成功，并按当前面板与最新托管身份提交（`expected_hosted_id` 不一致返回 409，null 要求一次性）。
+  网页发送按钮在 POST 进行中防重复点击，运行/排队中仍可继续发送；“托管（常驻进程）”
   默认勾选，网页发送始终以 `force` 绕过 working 检查（不再提供勾选框）。新建会话的托管模式也会把
   对话框里的审批选择作为首轮 `/hosted` 的 `approval` 提交。
+  同 SID 启动时先预约、失败释放，退出进程注册表保留最近 32 个。已 completed 等待迟到结果的消息移出执行槽，旧结果不得清理新回合。
   回合生命周期以 `command_lifecycle` 为准，`result` 作为旧版兜底；
   `queued/started/running/released` 是非终态，只有
   `completed/cancelled/discarded/refused/dropped` 结束回合。`result.user_message_uuids`
@@ -412,7 +417,7 @@ uv run monitor.py --webhook http://localhost:3000/hook
   `/hook/PreToolUse` 只接受回环地址和每次启动随机生成的令牌。若用户已通过
   `--claude-args` 提供内联 `--settings`，会把 hook 合并进去；指向文件时跳过并提示。
   hook 客户端用二进制 stdin/stdout（避免 Windows 代码页问题）并绕过 HTTP 代理。
-- **前端实时更新**：EventSource 全局 + 单会话两路，各自维护 `seq`；连接先收 `snapshot`，
+- **前端实时更新**：事件取号与非阻塞投递串行化。EventSource 全局 + 单会话两路，按连接实例维护 `seq`；连接先收 `snapshot`，
   断线重连后全量对账；SSE 事件触发节流刷新，保留定时轮询兜底。
   托管限流状态在会话卡片/头部显示 chip（`resets_at` 过期自动隐藏）；`/clear` 后收到
   `hosted_session_switched`，等新会话被扫描进列表再自动切换视图。
@@ -423,8 +428,7 @@ uv run monitor.py --webhook http://localhost:3000/hook
   “待结果”；重取按消息身份对齐（`msgKey`：角色、时间戳、首个片段的 `tool_use_id` 或类型加文本
   前缀），别的页面「加载更早」挪动了服务端下标时不插重复、不丢窗口开头的消息，`start` 随之校正；
   重取请求被拒（超时、断网）或对不上时退回只追加；算出的窗口起点为负（本地窗口前段已被并入更早
-  的条目）时按截断处理，重取最近一页（`resetToRecent`，与截断分支共用）；没有新消息时不发这个
-  请求，日常轮询的流量不变。
+  的条目）时按截断处理，重取最近一页（`resetToRecent`，与截断分支共用）；消息响应的 `generation` 改变则重取最近页，待结果工具通过 `reconcile` 与 `updates` 按 ID 对账，结果单独落盘也可更新。
 正在执行的命令有一张实时输出卡（`applyToolOutput`，挂在同 `tool_use_id` 的流式预览块上，没有就
 自建）：累计末尾只前进不回退，输出块限高内部滚动、贴底时跟底；`tool_use` 行在命令执行期间
 就已落盘，所以**命令结束后**才与转录对账。详情与快照的 `live_outputs` 只增不删，唯一的例外是
@@ -452,7 +456,7 @@ uv run monitor.py --webhook http://localhost:3000/hook
   `/p/<项目路径>/s/<会话ID>` 是对话，`/p/<项目路径>/new` 是新建；项目路径保留目录层级
   （反斜杠归一为 `/`，冒号保留，仅转义空格等特殊字符），旧的整体编码链接仍可解析。
   `/pending` 为全局待处理会话列表（header「待审批 N」徽章入口），只导航到原审批详情、不复制表单；
-  `/hosted` 为托管会话列表（header「托管 N」徽章入口，点击卡片进对话）；
+  `/hosted` 为托管会话列表页（进程 JSON 走 `/hosted/list`；header「托管 N」徽章入口，点击卡片进对话）；
   `/usage` 为用量面板（header「用量」按钮入口），数据来自 `GET /usage/stats`。
   `GET /pending`、`GET /hosted`、
   `GET /p/...` 与 `/` 一样回退渲染同一 SPA 模板。导航统一走 `navigate`（`pushState`），
@@ -481,8 +485,7 @@ markdown/DOMPurify 只处理新增或变化的组（无 DOM 原语的环境退�
 浏览器错误解析出的遗留地址由 `renderMain` 兜底——`<已知项目>/s/<相对文件路径>` 多段
 形态走 `routeFileUrl`，`/s/README.md` 这类带扩展名单段按 `looksLikeFileName` 同步判定
 （会话 ID 均为 UUID / `parent::agent-hash`，永不带点号，零探测请求）直接跳预览。
-自动刷新间隔存在 localStorage，对话视图仅在文件 size 变化时重渲染并保持滚动位置。
-自动刷新间隔存在 localStorage，对话视图仅在文件 size 变化时重渲染并保持滚动位置。
+自动刷新间隔存在 localStorage；对话视图增量刷新并保持滚动位置。路径解析由 `static/local-path.js` 共用，Markdown 依赖缺失时只展示转义纯文本。
 对话视图是聊天窗口布局（`main.convview` 纵向 flex，类由 `renderMain` 进入/离开会话视图时
 显式切换，不依赖 `:has()`）：固定头部单行（返回与标题同行，
 cwd 与「对话 N/M」计数并入概览折叠 `overviewHtml`——summary 一行摘要、展开完整统计），待审批
@@ -542,7 +545,7 @@ working 或失败后 180 秒内把错误顶在头部，更早的历史失败留�
 退出托管的失败原因也走瞬时提示（8 秒），提示记下所属面板，输入区被重画、状态行换了节点时由例行
 刷新把文字补回。会话页和新建会话页共用
 同一个 `composerHtml` 输入对话框；输入框下有斜杠指令提示面板（`wireCommandHints`，目录来自
-detail 轮询的 `commands`，仅托管会话有），`<details>` 的展开状态按稳定 key 记录在 `detailsOpen`，
+detail 轮询的 `commands`，非托管会话回退静态扫描），`<details>` 的展开状态按稳定 key 记录在 `detailsOpen`，
 自动刷新/整页刷新后恢复（`sessionStorage`）。子代理折叠区与会话卡片显示运行中数量
 （条目带状态圆点，运行中在前）；发送后对话末尾有本地回显气泡（`pendingEcho`，转录出现
 同文本 user 消息或 command part 后退场，失败标红）；斜杠命令渲染为命令气泡（输出折叠），

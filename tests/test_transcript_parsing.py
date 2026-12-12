@@ -2,7 +2,7 @@ import json
 import unittest
 
 import monitor
-from claude_sessions.transcript import classify_user_line
+from claude_sessions.transcript import _parse_message_chunk, classify_user_line
 
 
 def line(obj):
@@ -46,6 +46,32 @@ class ParseMessageTests(unittest.TestCase):
                                  [{"type": expected, "text": text}])
         record = line({"type": "assistant", "message": {"content": text}})
         self.assertEqual(monitor.parse_msg_line(record, clip_len=2)["parts"][0]["text"], "原文…")
+
+    def test_bad_records_do_not_block_later_messages_or_tool_merge(self):
+        bad = [
+            [{"type": "user"}], {"type": "user", "message": 42},
+            {"type": "user", "message": {"content": {"text": "wrong"}}},
+            {"type": "user", "message": {"content": [{"type": "text", "text": 1}]}},
+            {"type": "user", "isMeta": True, "sourceToolUseID": ["bad"], "message": {"content": "n"}},
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": ["bad"]}]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": {}}]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t"}]},
+             "toolUseResult": {"structuredPatch": [{"lines": 1}]}},
+        ]
+        for record in bad:
+            with self.subTest(record=record):
+                self.assertIsNone(monitor.parse_msg_line(line(record)))
+        use = {"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "name": "Read", "id": "t"}]}}
+        result = {"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "t", "content": "ok"}]}}
+        text = {"type": "user", "message": {"content": "next"}}
+        raw = "".join(line(obj) + "\n" for obj in [use, *bad, result, text])
+        msgs, tail = _parse_message_chunk(raw.encode() + b"partial", {})
+        self.assertEqual(tail, b"partial")
+        self.assertEqual(len(msgs), 2)
+        self.assertEqual(msgs[0]["parts"][0]["result"]["text"], "ok")
+        self.assertEqual(msgs[1]["parts"][0]["text"], "next")
 
     def test_edit_result_uses_structured_patch(self):
         obj = {

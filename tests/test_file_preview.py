@@ -168,6 +168,23 @@ class FileEndpointTests(unittest.TestCase):
         self.assertLess(len(body), 3_000_000)
         self.assertIn("[已截断", body)
 
+    def test_下载原始字节不转码不截断并支持断点续传(self):
+        raw = ("原始字节" * 100).encode("utf-16")
+        with patch.object(config, "PREVIEW_TEXT_CHARS", 10), patch.object(config, "PREVIEW_IMAGE_LIMIT", 10):
+            for name in ("中文+文件.md", "doc.txt", "pic.png"):
+                path = self.root / name
+                path.write_bytes(raw)
+                url = "/file?path=" + urllib.parse.quote(str(path)) + "&download=1"
+                r = self.get(url)
+                self.assertEqual(r.headers.get_content_type(), "application/octet-stream")
+                self.assertEqual(r.headers["Content-Disposition"],
+                                 "attachment; filename*=UTF-8''" + urllib.parse.quote(name))
+                self.assertEqual(r.headers["Cache-Control"], "no-store")
+                self.assertEqual(r.read(), raw)
+                r = urlopen(Request(self.base + url, headers={"Range": "bytes=3-17"}))
+                self.assertEqual(r.status, 206)
+                self.assertEqual(r.read(), raw[3:18])
+
     def test_错误路径(self):
         # 相对路径与目录 → 400，不存在 → 404
         for path, code in [("relative/x.md", 400), (str(self.root / "nope.md"), 404),

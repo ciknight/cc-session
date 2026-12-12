@@ -161,6 +161,18 @@ class UsageBucketTests(unittest.TestCase):
         self.assertEqual(usage.carried_buckets(seen, tail),
                          {"2023-11-14|a": [5, 1, 0, 0, 1], "2023-11-14|b": [5, 1, 0, 0, 0]})
 
+    def test_cross_day_topup_returns_to_first_bucket(self):
+        seen = usage.UsageSeen()
+        seen.record("a", (8, 1, 2, 5), False, "2023-11-15|new")
+        tail = [["a", 5, 3, 2, 0, 0, "2023-11-14|first"]]
+        self.assertEqual(usage.carried_buckets(seen, tail), {
+            "2023-11-15|new": [8, 1, 2, 5, 1],
+            "2023-11-14|first": [-3, 0, 0, -5, 0],
+        })
+        carried, msgs = seen.merge_tail(tail)
+        self.assertEqual((carried["tokens"], msgs), ((5, 1, 2, 0), 1))
+        self.assertEqual(seen.to_list(), [["a", 8, 3, 2, 5, 0, "2023-11-14|first"]])
+
     def test_bucket_list_roundtrip_drops_malformed(self):
         self.assertEqual(usage.buckets_to_list({"b|x": [1, 2, 3, 4, 5], "a|y": [0, 0, 0, 0, 0]}),
                          [["a|y", 0, 0, 0, 0, 0], ["b|x", 1, 2, 3, 4, 5]])
@@ -288,6 +300,23 @@ class AgentUsageTests(unittest.TestCase):
                          ([37, 3, 5, 0], {"2023-11-14|gpt": [12, 1, 5, 0, 1]}),
                          "同一 id 的续行取最大：未封口的是 25，已封口的 X 不变")
         self.assertEqual(restored.pending_row(), ("2023-11-15|glm", [25, 2, 0, 0, 1]))
+
+    def test_reset_open_rewinds_only_unsealed_usage(self):
+        au = usage.AgentUsage()
+        au.feed(0, 100, "a", (2, 3, 4, 5), (None, "a"))
+        au.feed(100, 200, "b", (5, 6, 7, 8), (None, "b"))
+        au.pos = 200
+        restored = usage.AgentUsage.from_list(usage.AgentUsage.to_list({"x": au}))["x"]
+        self.assertFalse(au.needs_replay)
+        self.assertTrue(restored.needs_replay)
+        for state in (au, restored):
+            state.reset_open()
+            self.assertFalse(state.needs_replay)
+            self.assertIsNone(state.pending_row())
+            self.assertEqual((state.pos, state.offset, state.total()), (100, 100, [2, 3, 4, 5]))
+            state.feed(100, 140, "c", (1, 1, 1, 1), (None, "c"))
+            self.assertEqual(state.buckets, {"?|a": [2, 3, 4, 5, 1]})
+            self.assertEqual(state.pending_row(), ("?|c", [1, 1, 1, 1, 1]))
 
     def test_buckets_survive_restart_without_double_count(self):
         lines = [

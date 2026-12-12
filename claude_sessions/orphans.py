@@ -47,7 +47,7 @@ class OrphanWatcher:
         # 已自行退出的残留进程从列表移除
         for pid, info in list(self._orphans.items()):
             if self._alive(pid, info["create_time"]) is None:
-                del self._orphans[pid]
+                self._orphans.pop(pid, None)  # HTTP 的 end() 可能已清理同一个残留项
 
     @staticmethod
     def _alive(pid, create_time):

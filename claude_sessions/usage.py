@@ -214,7 +214,7 @@ class UsageSeen:
         carried 是"跨缓存边界的消息"已被轮询线程计入、要从重算之后的增量里扣掉的
         数值（按主链/子代理分开，只扣两半里较小的部分，这条消息按较大值计一次）；
         msgs 是其中主链消息的条数（sidechain 行不计 assistant_msgs，没有消息数可扣）。
-        并入后保留本侧记录的桶键：这条消息后续补的差值仍进同一个桶。
+        并入后保留消息首次登记的桶键（重算区域优先）；后续差值仍进同一个桶。
         """
         merged = OrderedDict()
         for item in tail:
@@ -231,9 +231,8 @@ class UsageSeen:
                     merged[mid][i] = max(merged[mid][i], rec[i])
                 if not rec[4]:
                     msgs += 1   # sidechain 行本就不计 assistant_msgs，只有主链消息有消息数可扣
-                key = self.key_of(rec)
-                if key is not None:
-                    merged[mid][5] = key
+                if merged[mid][5] is None:
+                    merged[mid][5] = self.key_of(rec)
             else:
                 merged[mid] = list(rec)
         limit = self.limit
@@ -246,20 +245,22 @@ class UsageSeen:
 
 
 def carried_buckets(seen, tail):
-    """跨缓存边界的消息已被轮询线程（重启之后的那一半）计进桶的量。
+    """合并重算区域和轮询增量时各桶应扣掉的量；在 merge_tail 之前调用。
 
-    口径与 merge_tail 的 carried 一致：每通道取两半里较小的部分，主链消息另计
-    一条消息数（sidechain 行没有消息数可扣）。重算结果的桶里这条消息按较大值
-    计了一次，这些量要从轮询线程那一侧的桶里扣掉。要在 merge_tail 之前调用。
+    增量桶扣掉整条重复消息，超出重算值的部分以负扣减补回首次登记的桶。两半在
+    同一桶时，净扣减就是每通道较小值，与 merge_tail 返回的 carried 一致。
     """
-    region = {item[0]: item[1:5] for item in tail}
+    region = {item[0]: item[1:] for item in tail}
     out = {}
     for mid, rec in seen.items.items():
         key = UsageSeen.key_of(rec)
         if mid not in region or key is None:
             continue
         row = region[mid]
-        bucket_add(out, key, [min(rec[i], row[i]) for i in range(4)], 0 if rec[4] else 1)
+        bucket_add(out, key, rec, 0 if rec[4] else 1)
+        excess = [min(0, row[i] - rec[i]) for i in range(4)]
+        if any(excess):
+            bucket_add(out, UsageSeen.key_of(row) or key, excess)
     return out
 
 
@@ -303,6 +304,18 @@ class AgentUsage:
             self.open_key = open_row[0]
             self.open = list(open_row[1:5])
 
+    @property
+    def needs_replay(self):
+        """重启恢复的未封口行仅供报表；pos 未落盘，首次跟读也要防止尾部已截短。"""
+        return self.open_id is _UNKNOWN_OPEN
+
+    def reset_open(self):
+        """从最后一条消息的起点重建尾部，不能拿截短前的最大值或模型参与去重。"""
+        self.pos = self.offset
+        self.open_id = _NO_OPEN
+        self.open = [0, 0, 0, 0]
+        self.open_key = None
+
     def _seal(self):
         """未封口的消息计入 tokens 与所在的桶。"""
         for i in range(4):
@@ -317,14 +330,8 @@ class AgentUsage:
         同一 id 的后续行各通道取最大；出现不同 id 时上一条封口、offset 移到新消息
         第一行的起点；没有可用 id 的行自成一条消息、立即封口，offset 越过这一行。
         """
-        if self.open_id is _UNKNOWN_OPEN and mid is not None:
-            # 从 offset 重读到的第一行属于恢复出来的未封口消息：只认领、不封口。
-            # 走新消息分支会把它封口，恢复出来的那条就被计了两次
-            self.open_id = mid
-            for i in range(4):
-                if values[i] > self.open[i]:
-                    self.open[i] = values[i]
-            return
+        if self.needs_replay:
+            self.reset_open()              # 重读覆盖暂存值，不能把暂存值封口
         if self.open_id is not _NO_OPEN and mid is not None and mid == self.open_id:
             for i in range(4):
                 if values[i] > self.open[i]:

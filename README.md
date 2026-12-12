@@ -137,17 +137,24 @@ The dashboard is only one client of the service. You can use the same live data 
 | `GET /interactions` | List pending permission and question interactions. |
 | `POST /sessions/<id>/message` | Queue or send a message with `{"text":"..."}` and optional `images`. |
 | `POST /new` | Start a new one-shot session in a project directory. |
-| `POST /hosted` | Start or resume a persistent hosted session. |
+| `POST /hosted` | Start or resume a persistent hosted session. Concurrent starts for the same session return 409. |
+| `GET /hosted/list` | List hosted processes as JSON, including recent exits. `GET /hosted` serves HTML. |
+| `GET /usage/stats` | Daily, model, and project totals. `warning` indicates unavailable history or legacy totals that cannot be reconciled exactly. |
+| `GET /file?path=…&download=1` | Download original bytes without the text preview limit. |
 | `GET /sessions/<id>/jobs` | Inspect running, queued, and recently completed jobs. |
 | `POST /sessions/<id>/interrupt` | Interrupt the active hosted turn and clear its queued messages. |
 | `POST /sessions/<id>/approval` | Set `ask`, `auto`, `full`, `plan`, or `acceptEdits` approval mode. |
 | `POST /sessions/<id>/resume` | Re-host a session whose hosted turn did not finish and send a continue prompt (at most 3 times per session in 5 minutes). |
 | `POST /sessions/<id>/dismiss-interrupted` | Dismiss the "interrupted turn" marker of a session. |
-| `POST /sessions/<id>/effort` | Set hosted effort to `low`, `medium`, `high`, or `default`. |
+| `POST /sessions/<id>/effort` | Set hosted effort to `low`, `medium`, `high`, `xhigh`, `max`, or `default`. |
 | `GET /jobs/<id>` | Query a messaging job. |
-| `GET /healthz` | Health check. |
+| `GET /healthz` | Scanner thread health and last successful scan time. |
 | `GET /projects/starred` | Read starred projects (with `revision`); `POST` with `{"cwd":"...","starred":true}` to toggle. |
 | `GET /system` | Host CPU, memory, sleep-timer, keep-awake, and orphaned-process status. |
+
+Use `expected_hosted_id` on `/message` to require a particular process, or `null` to require one-shot execution. A mismatch returns 409. Omit the field for automatic routing. If the approval preferences are unreadable, repair the file and restart before re-hosting. Resume and dismiss accept `started_at` to match a specific interrupted turn; resume is unavailable during backfill.
+
+Reload recent messages when `generation` changes. The optional `reconcile` query takes up to 100 comma-separated tool IDs and returns matching parts in `updates`, even if the message count has not changed.
 
 The composer accepts pasted or selected PNG, JPEG, GIF, and WebP images; new, one-shot, and hosted messages can be image-only.
 The API accepts `images: [{"media_type":"image/png","data":"<raw base64>"}]`, up to 8 images,

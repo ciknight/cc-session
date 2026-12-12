@@ -22,7 +22,6 @@ class Session:
         self.buf = b""
         self.tasks = {}              # taskId -> {id, subject, status}
         self.task_seq = 0
-        self.pending_create = {}     # tool_use_id -> subject
         self.subagents = []          # Agent 工具调用: {type, description, ts, tid, state}
         self.active_agents = set()    # 尚未收到匹配 tool_result 的 Agent tool_use id
         self.tool_uses = Counter()   # 工具名 -> 次数
@@ -56,6 +55,7 @@ class Session:
         self.last_event_ts = 0
         self.last_input_ts = None      # 只由真实用户输入推进
         self.last_turn_end_ts = None   # system/turn_duration
+        self.last_reply_ts = None      # 对外的成功水位；同一轮 end_turn 与 turn_duration 只推进一次
         # 助手正常收尾（stop_reason=end_turn 且没有待回传的工具）的时间。托管（SDK）
         # 模式的命令行不写 turn_duration，回合什么时候跑完只有这个信号；随缓存落盘
         self.last_end_turn_ts = None
@@ -77,6 +77,9 @@ class Session:
         # 批量解析期间保存解析前快照：落盘缓存若在此时发生，必须写入旧状态，
         # 否则重启后会跳过尚未应用完的行
         self.scan_baseline = None
+        self.file_stamp = None       # 当前进程上次观察到的 (设备, 文件号, mtime_ns, size)
+        self.replay_until = 0        # 初始文件末尾；仅该字节位置之前的完整行是历史
+        self.backfilling = False     # 回填未追平时不判断中断或销账
         self.recent = deque(maxlen=50)
         self.tail_sample = b""        # 文件末尾 4 KiB，用于校验扫描缓存没有过期
 
@@ -95,7 +98,6 @@ class Session:
             "custom_title": self.custom_title, "model": self.model,
             "version": self.version, "git_branch": self.git_branch,
             "tasks": copy.deepcopy(self.tasks), "task_seq": self.task_seq,
-            "pending_create": dict(self.pending_create),
             "subagents": copy.deepcopy(self.subagents),
             "active_agents": sorted(self.active_agents),
             "tool_uses": dict(self.tool_uses),
@@ -106,6 +108,7 @@ class Session:
             "last_event_ts": self.last_event_ts, "last_input_ts": self.last_input_ts,
             "last_turn_end_ts": self.last_turn_end_ts,
             "last_end_turn_ts": self.last_end_turn_ts,
+            "last_reply_ts": self.last_reply_ts,
             "saw_turn_duration": self.saw_turn_duration,
             "pending_tools": sorted(self.pending_tools),
             "context_tokens": self.context_tokens,
@@ -127,7 +130,7 @@ class Session:
             if isinstance(value, str) or value is None:
                 setattr(self, key, value)
         for key in ("first_ts", "last_event_ts", "last_input_ts",
-                    "last_turn_end_ts", "last_end_turn_ts", "compacted_at"):
+                    "last_turn_end_ts", "last_end_turn_ts", "last_reply_ts", "compacted_at"):
             if key not in data:
                 continue
             value = data[key]
@@ -146,9 +149,6 @@ class Session:
         tasks = data.get("tasks")
         if isinstance(tasks, dict):
             self.tasks = {str(k): v for k, v in tasks.items() if isinstance(v, dict)}
-        pending_create = data.get("pending_create")
-        if isinstance(pending_create, dict):
-            self.pending_create = dict(pending_create)
         subagents = data.get("subagents")
         if isinstance(subagents, list):
             self.subagents = [x for x in subagents if isinstance(x, dict)]
@@ -240,7 +240,9 @@ class Session:
             "first_event_at": self.first_ts,
             "last_event_at": self.last_event_ts,
             "last_input_at": self.last_input_ts,
-            "last_turn_end_at": self.last_turn_end_ts,
+            "last_turn_end_at": self.last_reply_ts or max(self.last_turn_end_ts or 0,
+                                                         self.last_end_turn_ts or 0) or None,
+            "backfilling": self.backfilling,
             "context_tokens": self.context_tokens,
             "compacted_at": self.compacted_at,
             "last_api_error": self.last_api_error,

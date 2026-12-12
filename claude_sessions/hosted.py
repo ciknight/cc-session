@@ -130,9 +130,12 @@ class Hosted:
         self.ready = threading.Condition(self.lock)
         self.write_lock = threading.Lock()
         self.pending = deque()          # (text, job, model)
+        self.awaiting_result = {}       # command_uuid -> 已 completed、只等补齐回复的 job
+        self._submit_seq = 0            # 无 UUID 的旧协议按提交顺序匹配，fast 意图也用此顺序
         self.current = None             # 正在执行的 job
         self.processing = False          # 正在控制握手/切换模型或等待本轮结果
         self.status = "starting"        # starting | running | exited
+        self.exited_at = None           # 迟到的转录可按时间区分托管回合与后续终端回合
         self.returncode = None
         self.turns = 0
         self.started_at = util.now_ts()
@@ -155,6 +158,8 @@ class Hosted:
         self.last_api_retry = None     # 最近一次上游重试，用于诊断 5xx/限流
         self.last_rate_limit = None    # 最近一次 rate_limit_event（status/resets_at/utilization）
         self.fast_mode = None          # fast 开关意图（服务侧记录，CLI 的 /fast 是会话级）
+        self._fast_confirmed = (0, None)  # 最近一次成功执行的（提交序号，意图）
+        self._fast_intents = {}        # 尚未结算的 fast 命令，保持提交顺序
         self.fast_mode_state = None    # CLI 上报的 fast 状态（off/cooldown/on，见 _update_fast_mode）
         self.fast_mode_reason = None   # CLI 上报的不可用原因（sdk_opt_in_required 等，开放集合）
         self.last_conversation_reset = None  # /clear 等场景的 conversation_reset
@@ -219,8 +224,7 @@ class Hosted:
                 merged = (_merge_hook_settings(existing, hook_settings)
                           if isinstance(existing, dict) else None)
                 if merged is None:
-                    print("[hosted] 已有 --settings 无法合并，跳过 AskUserQuestion hook 注册",
-                          flush=True)
+                    util.safe_log("[hosted] 已有 --settings 无法合并，跳过 AskUserQuestion hook 注册")
                 else:
                     merged_json = json.dumps(merged, separators=(",", ":"))
                     if spawn_args[idx] == "--settings":
@@ -228,7 +232,7 @@ class Hosted:
                     else:
                         spawn_args[idx] = "--settings=" + merged_json
             else:
-                print("[hosted] --settings 指向文件，跳过 AskUserQuestion hook 注册", flush=True)
+                util.safe_log("[hosted] --settings 指向文件，跳过 AskUserQuestion hook 注册")
         cmd += effort_args(model_args(spawn_args, self.selected_model), self.effort)
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE, cwd=self.cwd,
@@ -240,12 +244,12 @@ class Hosted:
         self.stderr_thread = threading.Thread(target=self._read_err, daemon=True)
         self.stderr_thread.start()
         threading.Thread(target=self._send_loop, daemon=True).start()
-        code, resp = self.send(first_text, self.selected_model)
-        if self.resume_source is not None and isinstance(resp, dict):
-            self.resume_job_id = resp.get("job_id")
-        return code, resp
+        return self.send(first_text, self.selected_model)
 
     def send(self, text, model=None):
+        return self._enqueue(text, model)
+
+    def _enqueue(self, text, model, fast=None):
         if self.needs_rehost:
             return 409, {"error": "项目 local 配置已更改；请退出托管后重新托管以加载新配置"}
         if self.status == "exited" or self.stopping or self.control_failed:
@@ -265,6 +269,13 @@ class Hosted:
                 self.mon._terminal_job_locked(job, "failed", error="hosted send queue is full")
                 code, response = 429, {"error": "hosted send queue is full"}
             else:
+                self._submit_seq += 1
+                job["_seq"] = self._submit_seq
+                if self.resume_source is not None and self.resume_job_id is None:
+                    self.resume_job_id = job["id"]
+                if fast is not None:
+                    self._fast_intents[self._submit_seq] = fast
+                    self.fast_mode = fast
                 self.pending.append((text, job, model))
                 self.ready.notify_all()
                 code, response = 202, {"job_id": job["id"], "status": "queued", "hosted": self.hid}
@@ -272,15 +283,14 @@ class Hosted:
         return code, response
 
     def _write(self, obj):
+        """调用者持 write_lock，不持状态锁。锁序 write_lock → ready → mon.lock。"""
         data = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
-        with self.write_lock:
-            try:
-                self.proc.stdin.write(data)
-                self.proc.stdin.flush()
-            except ValueError as e:
-                # stop 关闭 stdin 后的并发写入抛 ValueError("write to closed file")，
-                # 归入 BrokenPipe 路径，避免逃过 _send_loop 的异常处理
-                raise BrokenPipeError(str(e)) from e
+        try:
+            self.proc.stdin.write(data)
+            self.proc.stdin.flush()
+        except ValueError as e:
+            # stop 关闭 stdin 后的并发写入抛 ValueError，归入 BrokenPipe 路径
+            raise BrokenPipeError(str(e)) from e
 
     def _control(self, subtype, timeout=None, **params):
         with self.lock:
@@ -289,8 +299,9 @@ class Hosted:
             event = threading.Event()
             self.control_waiters[request_id] = {"event": event}
         try:
-            self._write({"type": "control_request", "request_id": request_id,
-                         "request": {"subtype": subtype, **params}})
+            with self.write_lock:
+                self._write({"type": "control_request", "request_id": request_id,
+                             "request": {"subtype": subtype, **params}})
         except (BrokenPipeError, OSError) as e:
             with self.lock:
                 self.control_waiters.pop(request_id, None)
@@ -304,6 +315,25 @@ class Hosted:
         if waiter.get("error"):
             raise RuntimeError(f"控制请求失败: {waiter['error']}")
         return waiter.get("response", {})
+
+    def _write_user(self, job, text):
+        # 中断与写入共用这一道门：先进入的用户帧一定排在 interrupt 之前；
+        # 若中断先进入，复核会看到已取消或待中断标志，不会漏写一条到下一轮。
+        with self.write_lock:
+            with self.ready:
+                if (job.get("finished_at") is not None or not self._pending_has_locked(job)
+                        or self.interrupt_target is job or self.stopping or self.status == "exited"):
+                    job["_writing"] = False
+                    return False
+            self._write({"type": "user", "uuid": job["command_uuid"],
+                         "message": {"role": "user", "content": text}})
+            with self.ready:
+                job["_writing"] = False
+                job["_written"] = True
+                if job["id"] == self.resume_job_id:
+                    self.resume_source = None
+                self.ready.notify_all()
+            return True
 
     def _send_loop(self):
         try:
@@ -345,18 +375,8 @@ class Hosted:
                     # 与旧的“popleft 即 running”语义一致。
                     job["_claimed"] = True
                     job["_writing"] = True
-                    if self.current is None:
-                        self.current = job
-                        job["status"] = "running"
-                        self.stream_text = ""
-                        self.stream_job = job
-                        self.last_delta_emit = 0.0
-                        self._reset_stream_parts_locked()
-                        self._register_turn_locked(job)
-                        if self.resume_source is not None and self.resume_job_id is None:
-                            # 首条消息就是续跑提示（start() 随后记下的也是这个 id）：
-                            # 这里先记下，领取与写入之间不必依赖 start() 已经返回
-                            self.resume_job_id = job.get("id")
+                    if self.current is None and self.pending[0][1] is job:
+                        self._start_turn_locked(job)
                     self.processing = True
                 self.mon.queue_changed(job["session"])
                 try:
@@ -364,43 +384,16 @@ class Hosted:
                     if target != self.process_model:
                         self._control("set_model", model=target)
                         self.process_model = target
-                    with self.ready:
-                        # 领取后可能已被 interrupt/cancel 收尾，不能再写给 CLI
-                        cancelled = (job.get("finished_at") is not None
-                                     or not self._pending_has_locked(job)
-                                     or self.interrupt_target is job or self.stopping
-                                     or self.status == "exited")
-                    if cancelled:
-                        if job.get("finished_at") is None:
-                            self._finish_job(job, "cancelled")
-                        continue
-                    self._write({"type": "user", "uuid": job.get("command_uuid"),
-                                 "message": {"role": "user", "content": text}})
-                    with self.ready:
-                        job["_writing"] = False
-                        job["_written"] = True
-                        if job.get("id") == self.resume_job_id:
-                            # 续跑消息已经交给命令行：从这一刻起记录归新回合的登记
-                            self.resume_source = None
-                        # 写入与 cancel/interrupt 撞车：job 已被收尾时把命令从 CLI 队列撤回
-                        raced = job.get("finished_at") is not None
-                    if raced:
-                        try:
-                            self._control("cancel_async_message", timeout=10,
-                                          message_uuid=job.get("command_uuid"))
-                        except (RuntimeError, TimeoutError, BrokenPipeError, OSError):
-                            pass
+                    if not self._write_user(job, text):
+                        self._finish_job(job, "cancelled")
                 except (RuntimeError, TimeoutError, BrokenPipeError, OSError) as e:
                     with self.ready:
+                        self._settle_fast_intent_locked(job)
                         self.mon._terminal_job_locked(job, "failed", error=str(e))
                         job["_writing"] = False
                         self.pending = deque(it for it in self.pending if it[1] is not job)
-                        if self.current is job:
-                            self.current = None
-                            self.processing = False
-                            self._finish_turn(job)   # 这条消息没能送进命令行，它这一轮没有开始过
-                            # 是续跑消息的话，被打断的记录也还没交接出去：放回去
-                            self._restore_resume_source_locked(job)
+                        self._release_turn_locked(job)  # 写失败，执行登记作废
+                        self._restore_resume_source_locked(job)
                         self.control_failed = isinstance(e, (TimeoutError, BrokenPipeError, OSError)) or "控制" in str(e)
                         if self.control_failed:
                             self.stopping = True
@@ -410,25 +403,56 @@ class Hosted:
                         break
                     continue
                 # 不再等待上一轮结束：继续把后面的消息写进 CLI 队列
-        except (RuntimeError, TimeoutError, BrokenPipeError, OSError) as e:
-            self.control_failed = True
-            self.stopping = True
-            print(f"[hosted] {self.hid} 控制失败: {e}", flush=True)
+        except Exception as e:
+            # 发送线程是唯一的队列消费者，意外退出（包括序列化失败）也必须停止接单。
+            with self.ready:
+                self.control_failed = True
+                self.stopping = True
+            util.safe_log(f"[hosted] {self.hid} 发送线程失败: {e}")
         finally:
             with self.ready:
                 self.processing = False
                 if self.control_failed:
                     for _, job, _ in self.pending:
+                        if job is self.current and not job.get("_written"):
+                            self._release_turn_locked(job)
+                        self._settle_fast_intent_locked(job)
                         self.mon._terminal_job_locked(
                             job, "failed", error="托管进程无法安全发送后续消息")
                     self.pending.clear()
                     self.current = None
+                    self._restore_resume_source_locked()
                 self.ready.notify_all()
             self.mon.queue_changed(self.session_id)
             if self.control_failed and self.proc and self.proc.poll() is None:
                 self.proc.terminate()
 
     # ---------- 没跑完的回合登记 ----------
+
+    def _start_turn_locked(self, job):
+        self.current = self.stream_job = job
+        self.processing = True
+        job["status"] = "running"
+        job["_turn_owner"] = job["id"]
+        self.stream_text = ""
+        self.last_delta_emit = 0.0
+        self._reset_stream_parts_locked()
+        self._register_turn_locked(job)
+
+    def _release_turn_locked(self, job):
+        """CLI 已给终态：释放执行槽，不等 result，也不让迟到的收尾清掉下一轮。"""
+        if self.interrupt_target is job:
+            self.interrupt_target = None
+            self.interrupting = False
+        if self.current is job:
+            self.current = None
+            self.processing = False
+            self._finish_turn(job)
+        if self.stream_job is job:
+            self.stream_text = ""
+            self.stream_job = None
+            self._reset_stream_parts_locked()
+        self.ready.notify_all()
 
     def _register_turn_locked(self, job):
         """托管进程开始执行一轮：登记到回合登记表，服务被杀后重启才认得出它没跑完。
@@ -438,7 +462,7 @@ class Hosted:
         提交了，用提交时间会让"上一轮正常结束"被误判成"中断之后又跑完过回合"。
         """
         job["_turn_sid"] = self.session_id
-        self.mon.turn_ledger.begin(self.session_id, {
+        job["_turn_record"] = self.mon.turn_ledger.begin(self.session_id, {
             "cwd": self.cwd, "started_at": util.now_ts(),
             "prompt": job.get("text") or "", "approval": self.approval,
             "effort": self.effort, "model": self.process_model, "hosted_id": self.hid})
@@ -451,7 +475,7 @@ class Hosted:
         """
         sid = job.pop("_turn_sid", None)
         if sid:
-            self.mon.turn_ledger.finish(sid)
+            self.mon.turn_ledger.finish(sid, expected=job.pop("_turn_record"))
 
     def _restore_resume_source_locked(self, job=None):
         """把被打断的记录放回登记表；调用者持有 ready。
@@ -468,7 +492,7 @@ class Hosted:
                                 or job.get("_written")):
             return
         self.resume_source = None
-        self.mon.turn_ledger.begin(source["sid"], source["rec"])
+        self.mon.turn_ledger.restore_if_absent(source["sid"], source["rec"])
 
     def _next_unsent_locked(self):
         """下一个还没领取的消息；调用者持有 ready。"""
@@ -486,7 +510,7 @@ class Hosted:
         for _, job, _ in self.pending:
             if job.get("command_uuid") == command_uuid:
                 return job
-        return None
+        return self.awaiting_result.get(command_uuid) if isinstance(command_uuid, str) else None
 
     def _remember_resolved_locked(self, job):
         """记录已在本地收尾的 command uuid，过滤随后到达的 lifecycle 噪声。"""
@@ -512,7 +536,7 @@ class Hosted:
         with self.ready:
             return sum(1 for _, job, _ in self.pending if job is not self.current)
 
-    def _read_out(self):
+    def _read_frames(self):
         for raw in self.proc.stdout:
             line = raw.decode("utf-8", "replace").strip()
             if not line.startswith("{"):        # 跳过 [claude-code:...] 之类的非 JSON 行
@@ -581,9 +605,9 @@ class Hosted:
                 # 输出的帧，输出靠跟读任务输出文件）。task_started / task_updated /
                 # task_notification 已经接入实时输出，不再打探针
                 patch = obj.get("patch") if isinstance(obj.get("patch"), dict) else {}
-                print(f"[probe] {self.hid} system/{obj.get('subtype')} "
+                util.safe_log(f"[probe] {self.hid} system/{obj.get('subtype')} "
                       f"task={obj.get('task_id') or obj.get('tool_use_id')} "
-                      f"status={obj.get('status') or patch.get('status')}", flush=True)
+                      f"status={obj.get('status') or patch.get('status')}")
             elif typ == "rate_limit_event":
                 self._on_rate_limit(obj)
             elif typ == "conversation_reset":
@@ -604,11 +628,34 @@ class Hosted:
             elif typ == "result":
                 self._update_fast_mode(obj)
                 self._on_result(obj)
-        rc = self.proc.wait()
+
+    def _read_out(self):
         try:
-            self.proc.stdin.close()
-        except (OSError, ValueError):
-            pass
+            self._read_frames()
+        except Exception as exc:
+            # 接收线程异常退出后，不能再接单或让控制请求无限等下去。
+            with self.ready:
+                self.stopping = True
+                self.ready.notify_all()
+            util.safe_log(f"[hosted] {self.hid} 接收线程失败: {exc}")
+            try:
+                self.proc.terminate()
+            except OSError:
+                pass
+        with self.ready:
+            self.stopping = True
+            self.ready.notify_all()
+            completed = list(self.awaiting_result.values())
+        # stdout 已经结束，等不到更多回复；已有 completed 的按终态收尾。
+        for job in completed:
+            self._finish_job(job, "completed")
+        rc = self.proc.wait()
+        with self.write_lock:
+            # 等最后一次用户帧提交 _written，再判断续跑消息是否交接成功。
+            try:
+                self.proc.stdin.close()
+            except (OSError, ValueError):
+                pass
         if self.stderr_thread and self.stderr_thread is not threading.current_thread():
             self.stderr_thread.join(timeout=1)
         try:
@@ -617,6 +664,7 @@ class Hosted:
         except (OSError, ValueError):
             pass
         with self.ready:
+            self.exited_at = util.now_ts()
             self.status, self.returncode = "exited", rc
             self.processing = False
             self.interrupting = False
@@ -635,6 +683,9 @@ class Hosted:
                 waiter["error"] = "claude 进程已退出"
                 waiter["event"].set()
             for job in dead:
+                if not job.get("_written"):
+                    self._finish_turn(job)
+                self._settle_fast_intent_locked(job)
                 self.mon._terminal_job_locked(job, "failed",
                     error=job["error"] or f"claude 进程已退出 (code {rc}) {tail}")
             # 续跑提示还没写进命令行进程就没了：被打断的记录放回去（写进去之后来源已清空）
@@ -642,8 +693,8 @@ class Hosted:
             self.ready.notify_all()
         self.tool_tasks.stop()
         self.mon.queue_changed(self.session_id)
-        print(f"[hosted] {self.hid} 退出 code={rc} 会话={self.session_id}"
-              + (f" stderr: {tail}" if tail else ""), flush=True)
+        util.safe_log(f"[hosted] {self.hid} 退出 code={rc} 会话={self.session_id}"
+              + (f" stderr: {tail}" if tail else ""))
         # 进程已退出：唤醒所有等待审批的线程，避免永久阻塞
         with self.mon.lock:
             waiting = [i for i in self.mon.interactions.values() if i.hosted_id == self.hid]
@@ -680,12 +731,12 @@ class Hosted:
             old = self.session_id
             self.session_id = sid
             if old and old != sid and not self.resume_id:
-                print(f"[hosted] {self.hid} session id 不一致: 预生成 {old}, init {sid}", flush=True)
+                util.safe_log(f"[hosted] {self.hid} session id 不一致: 预生成 {old}, init {sid}")
             job = self.current
             if old and old != sid and job is not None and job.get("_turn_sid") == old:
                 # 预生成的 id 与命令行实际分配的不一致：正在执行的回合改登记在真实 id 下，
                 # 否则这条记录谁也认不出（首轮在 init 之前就已领取并登记）
-                self.mon.turn_ledger.discard(old)
+                self.mon.turn_ledger.discard(old, expected=job["_turn_record"])
                 self._register_turn_locked(job)
             with self.mon.lock:
                 self.mon.hosted_by_sid[sid] = self
@@ -732,45 +783,43 @@ class Hosted:
     def _on_lifecycle(self, obj):
         state = obj.get("state")
         cu = obj.get("command_uuid")
-        self.lifecycle_seen = True
         with self.ready:
+            self.lifecycle_seen = True
             job = self._job_by_uuid_locked(cu)
-            resolved = job is None and cu in self.resolved_command_set
-            if resolved and state in self.LIFECYCLE_TERMINAL:
-                self._consume_resolved_locked(cu)
-        if resolved:
-            # 已在本地取消/中断并收尾的消息，不再冒充“外部回合”
-            return
-        if state not in self.LIFECYCLE_TERMINAL:
-            # queued / started / running / released ... 仍在这一轮内
-            if job is not None and state in ("started", "running"):
-                with self.ready:
-                    if job.get("finished_at") is None:
-                        job["status"] = "running"
-                        if self.current is None:
-                            # 上一轮已结束，CLI 开始处理队列里的下一条
-                            self.current = job
-                            self.processing = True
-                            self.stream_text = ""
-                            self.stream_job = job
-                            self.last_delta_emit = 0.0
-                            self._reset_stream_parts_locked()
-                            self._register_turn_locked(job)
-            return
+            if job is None and cu in self.resolved_command_set:
+                if state in self.LIFECYCLE_TERMINAL:
+                    self._consume_resolved_locked(cu)
+                return
+            if job is not None and job.get("_terminal_state"):
+                return  # 已 completed，只收 result，不再响应重复的 started/终态
+            if state not in self.LIFECYCLE_TERMINAL:
+                if job is not None and state in ("started", "running"):
+                    job["status"] = "running"
+                    if self.current is None and not job.get("_turn_owner"):
+                        self._start_turn_locked(job)
+                    elif self.current is not None:
+                        # 首条还在执行时开始的追发属于这一轮，不能另发完成通知。
+                        job.setdefault("_turn_owner", self.current["id"])
+                return
+            if job is not None:
+                job["_terminal_state"] = state
+                owner = job is self.current
+                wait = state == "completed" and not job.get("_result_seen")
+                if wait:
+                    final_text = self.stream_text if self.stream_job is job else ""
+                    self.awaiting_result[cu] = job
+                    self.pending = deque(it for it in self.pending if it[1] is not job)
+                    self._release_turn_locked(job)
         if job is None:
             self._emit_session_event("hosted_foreign_turn",
                                      {"hosted": self.hid, "state": state})
-            return
-        with self.ready:
-            job["_terminal_state"] = state
-            owner = job is self.current
-        if state == "completed":
-            if job.get("_result_seen"):
-                self._finish_job(job, "completed", notify=owner)
-            else:
-                # result 可能稍后才到，留 3 秒收集回复内容
-                threading.Timer(
-                    3.0, lambda: self._finish_job(job, "completed", notify=owner)).start()
+        elif wait:
+            # 最终文本在释放时发，不能让迟到 result 把上一轮文本写回新回合。
+            if final_text:
+                self._emit_session_event("turn_delta", {
+                    "hosted": self.hid, "job": job["id"], "text": final_text}, transient=True)
+            # 生命周期与回复是两个信号；等待期间不占队列、不参与中断。
+            threading.Timer(3.0, lambda: self._finish_job(job, state, notify=owner)).start()
         else:
             self._finish_job(job, state, notify=owner)
 
@@ -789,8 +838,8 @@ class Hosted:
         with self.ready:
             self.last_rate_limit = record
         self._emit_session_event("hosted_rate_limit", {"hosted": self.hid, **record})
-        print(f"[hosted] {self.hid} rate_limit status={record['status']} "
-              f"resets_at={record['resets_at']}", flush=True)
+        util.safe_log(f"[hosted] {self.hid} rate_limit status={record['status']} "
+              f"resets_at={record['resets_at']}")
 
     def _update_fast_mode(self, obj):
         """跟踪 CLI 在 system/init 与 result 帧上报的 fast 状态。
@@ -829,8 +878,8 @@ class Hosted:
             self.pending_conversation_reset = record
         self._emit_session_event("hosted_conversation_reset",
                                  {"hosted": self.hid, **record})
-        print(f"[hosted] {self.hid} conversation_reset "
-              f"new={record['new_conversation_id']}", flush=True)
+        util.safe_log(f"[hosted] {self.hid} conversation_reset "
+              f"new={record['new_conversation_id']}")
 
     def _maybe_switch_after_reset(self, obj):
         """conversation_reset 之后，用下一帧真实的 session_id 完成会话迁移。"""
@@ -876,7 +925,7 @@ class Hosted:
                 "reason": "conversation_reset"})
         self.mon.queue_changed(old)
         self.mon.queue_changed(sid)
-        print(f"[hosted] {self.hid} 会话已重置 {old} -> {sid}", flush=True)
+        util.safe_log(f"[hosted] {self.hid} 会话已重置 {old} -> {sid}")
 
     def _on_turn_preempted(self, obj):
         """CLI 为让新消息立刻执行而停掉了当前回合：标记被接管的 job，
@@ -889,16 +938,15 @@ class Hosted:
                 job = self._job_by_uuid_locked(cu)
                 if job is not None:
                     job["_preempted"] = True
-            if self.current is not None:
+            if not uuids and self.current is not None:
                 self.current["_preempted"] = True
 
     def _on_result(self, obj):
         uuid_list = obj.get("user_message_uuids")
-        has_list = isinstance(uuid_list, list)
         single = obj.get("user_message_uuid")
         with self.ready:
             jobs = []
-            if has_list:
+            if isinstance(uuid_list, list) and uuid_list:
                 for cu in uuid_list:
                     job = self._job_by_uuid_locked(cu)
                     if job is not None and not any(job is seen for seen in jobs):
@@ -906,34 +954,31 @@ class Hosted:
             elif isinstance(single, str):
                 job = self._job_by_uuid_locked(single)
                 if job is not None:
+                    # 批量消息的旧字段只带最后一个 uuid；只补已知同轮的首条，
+                    # 迟到的旧回合结果绝不能把新的 current 一并收走。
+                    owner_id = job.get("_turn_owner")
+                    if owner_id and owner_id != job["id"]:
+                        owner = (self.current if self.current and self.current["id"] == owner_id
+                                 else next((j for j in self.awaiting_result.values()
+                                            if j["id"] == owner_id), None))
+                        if owner is not None:
+                            jobs.append(owner)
                     jobs.append(job)
-                if self.current is not None \
-                        and not any(self.current is job for job in jobs):
-                    # 批量消息的旧字段只带最后一个 uuid，当前回合（首条）也要收尾
-                    jobs.insert(0, self.current)
+            elif "user_message_uuid" not in obj and "user_message_uuids" not in obj:
+                # 极旧 CLI 完全没有 uuid 字段，按提交顺序消费已交给命令行的消息。
+                candidates = list(self.awaiting_result.values()) + [
+                    j for _, j, _ in self.pending if j.get("_written") or j.get("_writing")]
+                nxt = min((j for j in candidates if not j.get("_result_seen")),
+                          key=lambda j: j["_seq"], default=None)
+                if nxt is not None:
+                    jobs.append(nxt)
             if not jobs:
-                if has_list:
-                    # 空 uuid 列表：明确没有可归属成员时只收当前回合，
-                    # 不能把这一轮的结果错加给后面排队的新消息
-                    if not uuid_list and self.current is not None:
-                        jobs = [self.current]
-                elif isinstance(single, str):
-                    if self.current is not None:
-                        jobs = [self.current]
-                else:
-                    # 极旧 CLI 的 result 完全不带 uuid：按提交顺序认领
-                    # 下一个还没收到结果的 job（连续发送时不能只认 current）
-                    nxt = next((j for _, j, _ in self.pending
-                                if not j.get("_result_seen")), None)
-                    if nxt is not None:
-                        jobs = [nxt]
-            owner = self.current if any(self.current is job for job in jobs) else None
-            if owner is None and isinstance(single, str):
-                owner = next((job for job in jobs
-                              if job.get("command_uuid") == single), None)
-            if owner is None and jobs:
-                owner = jobs[-1]
+                return
+            owner = next((j for j in jobs if j is self.current), jobs[0])
+            owner_id = owner.get("_turn_owner", owner["id"])
+            jobs = [j for j in jobs if not j.get("_result_seen")]
             for job in jobs:
+                job["_turn_owner"] = owner_id
                 job["result"] = obj.get("result")
                 job["result_session_id"] = obj.get("session_id")
                 job["cost_usd"] = obj.get("total_cost_usd")
@@ -943,8 +988,8 @@ class Hosted:
                 job["_result_seen"] = True
                 if obj.get("is_error"):
                     job["error"] = util.result_error_text(obj, "error")
-            snapshot = [(job, job.get("_terminal_state"), job is owner,
-                     bool(job.get("_preempted"))) for job in jobs]
+            snapshot = [(job, job.get("_terminal_state"), job["id"] == owner_id,
+                         bool(job.get("_preempted"))) for job in jobs]
         for job, terminal, is_owner, preempted in snapshot:
             if terminal:
                 self._finish_job(job, terminal, notify=is_owner)
@@ -957,8 +1002,11 @@ class Hosted:
 
     def _finish_job(self, job, terminal_state, notify=True):
         with self.ready:
-            if job.get("finished_at"):
+            if job.get("finished_at") is not None:
                 return
+            # 优先采信已收到的终态；较早装上的中断或 result 兜底定时器可能更晚触发。
+            terminal_state = job.get("_terminal_state", terminal_state)
+            notify = notify and job.get("_turn_owner", job["id"]) == job["id"]
             if job.get("_preempted") and terminal_state in ("completed", "cancelled"):
                 # 被后续消息接管：不是用户取消，也不是失败
                 status, error = "done", None
@@ -977,25 +1025,13 @@ class Hosted:
                                .startswith("Fast mode unavailable")))
             self.mon._terminal_job_locked(job, status, error=error)
             self.pending = deque(item for item in self.pending if item[1] is not job)
-            if self.interrupt_target is job:
-                self.interrupt_target = None
-                self.interrupting = False
-            if self.current is job:
-                self.current = None
-                self.processing = False
-                # 回合终态：销掉登记。进程退出那条路不走这里——回合就是在那里被切断的
-                self._finish_turn(job)
+            self.awaiting_result.pop(job.get("command_uuid"), None)
+            final_text = self.stream_text if self.stream_job is job else ""
+            self._release_turn_locked(job)
             # 续跑消息在写进命令行之前就有了终态（写失败、被取消、被接管）：旧记录放回去，
             # 不论它是否已被领取——握手完成前取消排队中的续跑消息时它还不是当前回合。
             # 已经写进去的不放：那时销掉的是新回合自己的登记
             self._restore_resume_source_locked(job)
-            final_text = ""
-            if self.stream_job is job:
-                final_text = self.stream_text
-                self.stream_text = ""
-                self.stream_job = None
-                self._reset_stream_parts_locked()
-            self.ready.notify_all()
             if notify:
                 self.turns += 1
         self.mon.queue_changed(job["session"])
@@ -1003,8 +1039,8 @@ class Hosted:
         self.tool_tasks.drop_job(job.get("id"))
         if not notify:
             return
-        print(f"[hosted] {self.hid} 第 {self.turns} 轮 {status} job={job.get('id')}"
-              + (" 失败: " + error if error else ""), flush=True)
+        util.safe_log(f"[hosted] {self.hid} 第 {self.turns} 轮 {status} job={job.get('id')}"
+              + (" 失败: " + error if error else ""))
         if final_text:
             self._emit_session_event("turn_delta", {
                 "hosted": self.hid, "job": job.get("id"), "text": final_text},
@@ -1343,8 +1379,9 @@ class Hosted:
         payload = {"type": "control_response", "response": {
             "subtype": "success", "request_id": inter.id, "response": response}}
         try:
-            if self.status != "exited" and not inter.skip_response:
-                self._write(payload)
+            with self.write_lock:
+                if self.status != "exited" and not inter.skip_response:
+                    self._write(payload)
         except (OSError, ValueError):
             if inter.state == "pending":
                 inter.state = "cancelled"
@@ -1432,42 +1469,45 @@ class Hosted:
                 self._control("apply_flag_settings", settings={"fastMode": True})
             except (RuntimeError, TimeoutError) as e:
                 return 409, {"error": f"fast mode opt-in 失败: {e}"}
-        previous = self.fast_mode
-        code, resp = self.send("/fast on" if on else "/fast off")
-        if code == 202:
-            self.fast_mode = on
-            # 命令排队/执行期间可能被取消、被接管或被 CLI 拒绝（账号/模型不支持），
-            # 这些路径实际没有切换成功，_finish_job 收尾时据此回滚意图
-            job = self.mon.jobs.get(resp.get("job_id")) if resp.get("job_id") else None
-            if job is not None:
-                job["_fast_prev"] = previous
-        return code, resp
+        return self._enqueue("/fast on" if on else "/fast off", None, fast=on)
 
     def _settle_fast_intent_locked(self, job, executed=False):
-        """fast 切换命令的意图收尾：命令未真正执行时回滚开关记录。
-
-        用键存在性判断标记（prev 的合法值含 None——切换前未设置过开关），
-        不能拿值当哨兵。executed 为真的判据由调用方给（status=done 且非被
-        接管且 CLI 未回复 "Fast mode unavailable"）；进程退出路径不调
-        这里——Hosted 已死，fast 投影按 alive() 归 None。
-        """
-        if "_fast_prev" not in job:
+        """按提交顺序重算：只信最新成功命令与比它更新的在途意图，不依赖收尾顺序。"""
+        seq = job.get("_seq")
+        if seq not in self._fast_intents:
             return
-        prev = job.pop("_fast_prev")
-        if not executed and self.fast_mode != prev:
-            self.fast_mode = prev
+        intent = self._fast_intents.pop(seq)
+        if executed and seq > self._fast_confirmed[0]:
+            self._fast_confirmed = (seq, intent)
+        confirmed_seq, confirmed = self._fast_confirmed
+        latest = next(reversed(self._fast_intents), 0)
+        self.fast_mode = self._fast_intents[latest] if latest > confirmed_seq else confirmed
+
+    def _cancel_queued_locked(self, job, *, interrupted=False):
+        """调用者持 ready 且已核对可取消性。排队项不计轮数、不发 turn_done。"""
+        self._settle_fast_intent_locked(job)
+        if job.get("_written"):
+            self._remember_resolved_locked(job)
+        self.mon._terminal_job_locked(job, "cancelled", error="已中断" if interrupted else None)
+        self.pending = deque(it for it in self.pending if it[1] is not job)
+        self._restore_resume_source_locked(job)
+        self.ready.notify_all()
 
     def cancel_queued(self, job, sid=None):
         """取消一条尚未开始执行的托管消息（可能已写进 CLI 的命令队列）。"""
         with self.ready:
             if sid is not None and job.get("session") != sid:
                 return 404, {"error": "job not found"}
-            if job.get("finished_at") is not None:
+            if job.get("status") == "cancelled":
                 return 200, self.mon._job_summary(job)
             if (job is self.current or job.get("_writing") or job.get("status") != "queued"
                     or not self._pending_has_locked(job)):
                 return 409, {"error": "job is already claimed or finished"}
             written = bool(job.get("_written"))
+            if not written:
+                # 必须与上面的检查在同一临界区，不能让发送线程在中间领取它。
+                self._cancel_queued_locked(job)
+                summary = self.mon._job_summary(job)
         if written:
             # 已经交给 CLI，必须让它把命令从自己的队列里撤掉
             try:
@@ -1477,56 +1517,47 @@ class Hosted:
                 return 500, {"error": f"取消失败: {e}"}
             if not resp.get("cancelled"):
                 return 409, {"error": "job is already claimed or finished"}
-        with self.ready:
-            if job.get("finished_at") is not None:
-                return 200, self.mon._job_summary(job)
-            if job is self.current or not self._pending_has_locked(job):
-                return 409, {"error": "job is already claimed or finished"}
-            # 取消排队项不是回合结束：不计轮数、不发 turn_done
-            self._remember_resolved_locked(job)
-            self._finish_job(job, "cancelled", notify=False)
-            summary = self.mon._job_summary(job)
+            with self.ready:
+                if job.get("status") == "cancelled":
+                    return 200, self.mon._job_summary(job)
+                if (job is self.current or job.get("status") != "queued"
+                        or not self._pending_has_locked(job)):
+                    return 409, {"error": "job is already claimed or finished"}
+                self._cancel_queued_locked(job)
+                summary = self.mon._job_summary(job)
         self.mon.queue_changed(job["session"])
         return 200, summary
 
     def interrupt(self):
-        if not self.alive():
-            return 409, {"error": "hosted process is not running"}
-        with self.ready:
-            job = self.current
-            # 当前回合走 CLI 的中断；其余尚未终态的消息（含已写入 CLI 队列的）直接取消
-            queued = [j for _, j, _ in self.pending if j is not job]
-            queued_count = len(queued)
-            for queued_job in queued:
-                self._settle_fast_intent_locked(queued_job)
-                self._remember_resolved_locked(queued_job)
-                self.mon._terminal_job_locked(queued_job, "cancelled", error="已中断")
-                # 还没写进命令行的续跑消息被取消：被打断的记录放回去（进程还活着，等不到退出那条路）
-                self._restore_resume_source_locked(queued_job)
-            self.pending = deque(item for item in self.pending if item[1] is job) \
-                if job else deque()
-            self.interrupt_target = job
-            self.interrupting = job is not None
-            self._reset_stream_parts_locked()
-            self.ready.notify_all()
-        self.mon.queue_changed(self.session_id)
-        try:
-            self._write({"type": "control_request",
-                         "request_id": f"monitor-int-{self.hid}-{int(time.time() * 1000)}",
-                         "request": {"subtype": "interrupt", "cancel_queued": True}})
-        except (OSError, ValueError) as exc:
+        with self.write_lock:
             with self.ready:
-                self.interrupt_target = None
-                self.interrupting = False
-            if job:
-                self._finish_job(job, "failed")
-            return 500, {"error": f"中断写入失败: {exc}"}
+                if not self.alive():
+                    return 409, {"error": "hosted process is not running"}
+                job = self.current
+                # 已完成、正在等 result 的消息不在 pending 里，不会被下一轮中断误伤。
+                queued = [j for _, j, _ in self.pending if j is not job]
+                queued_count = len(queued)
+                for queued_job in queued:
+                    self._cancel_queued_locked(queued_job, interrupted=True)
+                self.interrupt_target = job
+                self.interrupting = job is not None
+                self._reset_stream_parts_locked()
+                self.ready.notify_all()
+            with self.mon.lock:
+                waiting = [i for i in self.mon.interactions.values() if i.hosted_id == self.hid]
+            try:
+                self._write({"type": "control_request",
+                             "request_id": f"monitor-int-{self.hid}-{int(time.time() * 1000)}",
+                             "request": {"subtype": "interrupt", "cancel_queued": True}})
+            except (OSError, ValueError) as exc:
+                if job:
+                    self._finish_job(job, "failed")
+                self.mon.queue_changed(self.session_id)
+                return 500, {"error": f"中断写入失败: {exc}"}
+        self.mon.queue_changed(self.session_id)
         self._emit_session_event("turn_interrupted", {
             "hosted": self.hid, "job": job.get("id") if job else None,
             "queued_cancelled": queued_count})
-        with self.mon.lock:
-            waiting = [i for i in self.mon.interactions.values()
-                       if i.hosted_id == self.hid]
         for inter in waiting:
             inter.skip_response = True
             inter.resolve("deny", reason="回合已中断", state="cancelled")
@@ -1549,6 +1580,7 @@ class Hosted:
             # 当前回合仍让它正常收尾；其余（含已写入 CLI 队列但未开始的）直接作废
             for _, job, _ in self.pending:
                 if job is not self.current:
+                    self._settle_fast_intent_locked(job)
                     self.mon._terminal_job_locked(
                         job, "failed", error="托管进程退出中，消息未发送")
             self.pending = deque(item for item in self.pending if item[1] is self.current)

@@ -6,7 +6,7 @@
   ~/.claude/claude-sessions/prompt-templates.json 常用提示词模板（网页或手工维护）
   ~/.claude/claude-sessions/project-stars.json   项目星标（侧栏置顶顺序）
 
-接口 (默认 http://127.0.0.1:8765):
+接口 (默认监听 http://0.0.0.0:8765，本机访问 http://127.0.0.1:8765):
   GET /                       网页看板：左侧项目列表，右侧会话列表/对话视图，自动刷新可开关
   GET /sessions               所有会话概览（?full=1 时含任务、子代理、最近事件等完整信息）
   GET /sessions/<id>          按 id 取单个会话完整信息
@@ -29,7 +29,7 @@
   GET /events                 SSE 实时事件流（?session=<id> 可过滤；首帧为 snapshot，
                               流式文本为 transient turn_delta）
   POST /hook/PreToolUse       AskUserQuestion 的 hook 回调（仅回环 + X-Monitor-Token）
-  GET /healthz                健康检查
+  GET /healthz                健康检查（scan_alive、last_scan_success）
   GET /system                宿主机 CPU/内存利用率快照（psutil 采样，缺依赖时 503）
   POST /system/power         电源操作 {"action": "restart|shutdown|sleep"}，仅前端 confirm 防误触
   POST /system/sleep-timer   定时睡眠 {"minutes": 0-720}（0 取消，服务端计时，重启不恢复）
@@ -39,9 +39,10 @@ hook 子命令（由托管进程的内联 --settings 调用，不面向用户）
 
 远程发消息:
   POST /sessions/<id>/message  给会话发消息 {"text": "...", "force": false}，返回 job_id。
+                               可选 expected_hosted_id（指定进程 ID 或 null 表示一次性），不匹配返回 409。
                                可选 images: [{"media_type":"image/png","data":"<纯 base64>"}]
                                内部执行 `claude -p --resume <id>`（工作目录取会话的 cwd，
-                               环境变量原样继承，所以自建 API / ANTHROPIC_BASE_URL 同样适用）
+                               保留用户配置的环境变量，所以自建 API / ANTHROPIC_BASE_URL 同样适用）
   GET /jobs/<job_id>           查询发消息任务的状态和回复 (queued / running / done / failed)
   POST /new                    {"cwd": "<目录>", "text": "首条消息"} 在该目录跑一轮全新会话
                                （不托管，每条消息重启一次 claude）；job 完成后
@@ -54,7 +55,8 @@ hook 子命令（由托管进程的内联 --settings 调用，不面向用户）
                                之后给该会话 POST /sessions/<id>/message 会自动走常驻进程，
                                消息立即写入常驻进程 stdin；模型忙时由 CLI 排队，
                                并在工具轮之间把新消息折叠进当前回合
-  GET /hosted                  托管进程列表（状态、是否忙、排队数、审批模式、轮数、
+  GET /hosted                  托管会话列表页（HTML）
+  GET /hosted/list             托管进程列表（状态、是否忙、排队数、审批模式、轮数、
                                last_rate_limit / last_conversation_reset）
   DELETE /hosted/<hid>         正常退出（做完当前一轮）；加 ?kill=1 立即终止
   托管进程带 --permission-prompt-tool stdio：ask 在网页审批，auto 交给 CLI 权限模式，
@@ -77,7 +79,7 @@ hook 子命令（由托管进程的内联 --settings 调用，不面向用户）
 
 会话状态:
   working  有用户输入/工具调用/子代理活动，或仍有未完成的工具调用
-  idle     收到 system/turn_duration（回退：从未出现该标记时才用 stop_reason=end_turn）
+  idle     收到 system/turn_duration（托管、SDK 或未见该标记时使用 stop_reason=end_turn）
   stale    超过 --stale 秒没有任何内容事件
   双时钟: last_input_ts 只由真实用户输入推进；last_event_ts 取最后一条带时间戳的事件。
 
@@ -129,18 +131,19 @@ def main():
     if os.name == "nt" and not util.is_windows_native_exe(mon.claude_bin):
         kind = ("批处理脚本" if util.is_windows_batch_path(mon.claude_bin)
                 else "非原生程序")
-        print(f"[monitor] 警告：claude 解析到{kind} {mon.claude_bin}，"
+        util.safe_log(f"[monitor] 警告：claude 解析到{kind} {mon.claude_bin}，"
               "子进程将经 cmd.exe 启动；建议用 --claude-bin 指向原生 claude.exe",
               flush=True)
     mon.claude_args = shlex.split(args.claude_args)
     mon.msg_timeout = args.msg_timeout
     mon.scan_subagents = args.scan_subagents
-    threading.Thread(target=mon.run, args=(args.interval,), daemon=True).start()
-    print(f"[monitor] 监听 {config.CLAUDE_DIR / 'projects'}，HTTP http://{args.host}:{args.port}")
+    scanner = threading.Thread(target=mon.run, args=(args.interval,), daemon=True)
+    scanner.start()
+    util.safe_log(f"[monitor] 监听 {config.CLAUDE_DIR / 'projects'}，HTTP http://{args.host}:{args.port}")
     if not args.scan_subagents:
-        print("[monitor] 子代理转录懒加载（需要时用 --scan-subagents 或 include_subagents=1）")
+        util.safe_log("[monitor] 子代理转录懒加载（需要时用 --scan-subagents 或 include_subagents=1）")
     if args.host not in ("127.0.0.1", "localhost", "::1"):
-        print("[monitor] 警告: 接口无鉴权且可远程执行 claude，请务必只暴露在可信网络/隧道之后")
+        util.safe_log("[monitor] 警告: 接口无鉴权且可远程执行 claude，请务必只暴露在可信网络/隧道之后")
     server = ThreadingHTTPServer((args.host, args.port), make_handler(mon, args.refresh))
     mon.http_port = server.server_port
     mon.hook_token = secrets.token_hex(16)
@@ -149,13 +152,16 @@ def main():
     finally:
         # 正常退出（含 Ctrl+C）时先停轮询并落盘扫描状态，再收尾托管进程。
         mon.shutdown_event.set()
-        mon.maybe_save_cache(force=True)
+        mon.maintenance_wakeup.set()
+        scanner.join(timeout=3)
+        if scanner.is_alive():
+            mon.maybe_save_cache(force=True)
         # 关 stdin 让托管进程做完当前一轮再退；强杀场景由管道 EOF 兜底。
         server.server_close()
         for h in list(mon.hosted.values()):
             try:
                 h.stop()
-                print(f"[hosted] {h.hid} 已随服务退出 (code {h.returncode})", flush=True)
+                util.safe_log(f"[hosted] {h.hid} 已随服务退出 (code {h.returncode})", flush=True)
             except Exception as e:
-                print(f"[hosted] {h.hid} 退出失败: {e}", flush=True)
+                util.safe_log(f"[hosted] {h.hid} 退出失败: {e}", flush=True)
     return 0

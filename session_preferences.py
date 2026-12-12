@@ -412,4 +412,7 @@ class ApprovalPreferences(_MapPreferences):
 
     def get(self, sid, default="full"):
         with self.lock:
+            # 偏好不可读不等于从未设置。详情保守展示，恢复托管另行拒绝并提示修复。
+            if self.error:
+                return "ask"
             return self.values.get(sid, default)

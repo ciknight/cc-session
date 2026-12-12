@@ -6,6 +6,7 @@
 <title>文件预览</title>
 <script src="/static/marked.min.js"></script>
 <script src="/static/purify.min.js"></script>
+<script src="/static/local-path.js"></script>
 <style>
 :root{--bg:#fff;--fg:#1a1a1a;--card:#f6f6f4;--card2:#efefec;--mut:#777;--bd:#e2e2de;--acc:#2563eb}
 @media(prefers-color-scheme:dark){:root{--bg:#1b1b1a;--fg:#eee;--card:#262625;--card2:#2e2d2c;--mut:#999;--bd:#3a3a38;--acc:#60a5fa}}
@@ -44,6 +45,7 @@ audio{display:block;width:100%;max-width:640px;margin:60px auto 0}
   <span class="pv-chip" id="pv-chip"></span>
   <span class="pv-path" id="pv-path"></span>
   <a class="pv-raw" id="pv-raw" href="#" target="_blank" rel="noopener">原始内容</a>
+  <a class="pv-raw" id="pv-download" hidden>下载原始文件</a>
   <a class="pv-raw pv-trusted" id="pv-trusted" href="#" target="_blank" rel="noopener" hidden
      title="去掉沙箱：ES module、fetch、字体与本地存储按同源工作，页面脚本也能调用本服务接口">完整渲染</a>
 </header>
@@ -53,6 +55,7 @@ audio{display:block;width:100%;max-width:640px;margin:60px auto 0}
   var qs = new URLSearchParams(location.search);
   var path = qs.get("path") || "";
   var fileUrl = "/file?path=" + encodeURIComponent(path);
+  var downloadUrl = fileUrl + "&download=1";
   /* 渲染模式 URL：保留目录层级，页面里的相对 css/js/图片才能按同目录继续走 /fs */
   function fsUrl(p){
     return "/fs/" + String(p).replace(/\\/g, "/").split("/")
@@ -76,89 +79,6 @@ audio{display:block;width:100%;max-width:640px;margin:60px auto 0}
     main.innerHTML = '<p class="pv-err">' + esc(msg) + "</p>";
   }
 
-  /* 与主 SPA 的 localPathFromHref 语义一致；预览页独立实现，不引主脚本 */
-  function decodeMaybe(s){
-    try{ return decodeURIComponent(s); }catch(e){ return s; }
-  }
-  function normLocalPath(p){
-    p = String(p).replace(/\\/g, "/");
-    var unc = p.slice(0, 2) === "//";
-    var parts = p.split("/"), out = [];
-    for(var i = 0; i < parts.length; i++){
-      var seg = parts[i];
-      if(!seg || seg === ".") continue;
-      if(seg === ".."){
-        var top = out[out.length - 1];
-        if(out.length && top !== ".." && !/^[A-Za-z]:$/.test(top)) out.pop();
-        continue;
-      }
-      out.push(seg);
-    }
-    return (unc ? "//" : "") + out.join("/");
-  }
-  /* normLocalPath 丢前导斜杠；file URL 里的 POSIX 绝对路径要补回，盘符与 UNC 不补 */
-  function normalizeFileTarget(p){
-    var n = normLocalPath(p);
-    return (p.charAt(0) === "/" && n.charAt(0) !== "/" && !/^[a-z]:\//i.test(n))
-      ? "/" + n : n;
-  }
-  /* file:///F:/x 与 file:///home/x 是路径，file://host/share/x 是 UNC */
-  function fileUrlToLocalPath(u){
-    u = String(u || "");
-    if(/^file:\/{3}/i.test(u))   /* 去掉 scheme 与空 authority，保留根斜杠 */
-      return normalizeFileTarget(decodeMaybe(u.replace(/^file:\/{2}/i, "")));
-    if(/^file:\/{2}/i.test(u)){
-      var rest = decodeMaybe(u.replace(/^file:\/{2}/i, ""));
-      return /^[a-z]:([\\/]|$)/i.test(rest)
-        ? normalizeFileTarget(rest) : normLocalPath("//" + rest);
-    }
-    if(/^file:\//i.test(u))
-      return normalizeFileTarget(decodeMaybe(u.replace(/^file:/i, "")));
-    return null;
-  }
-  function localPathFromHref(href, baseDir){
-    if(!href || href.charAt(0) === "#") return null;
-    var hash = href.indexOf("#");   /* 行锚点 x.md#L892：解码前剥掉，%23 仍是真 # 文件名 */
-    if(hash > 0) href = href.slice(0, hash);
-    if(/^[a-z]:([\\/]|$)/i.test(href))   // 盘符路径要先于 scheme 判定（F: 会被当成单字母协议）
-      return normLocalPath(href);
-    var m = /^([a-z][a-z0-9+.-]*):/i.exec(href);
-    if(m){
-      if(m[1].toLowerCase() !== "file") return null;
-      return fileUrlToLocalPath(href);
-    }
-    if(href.slice(0, 2) === "//") return null;
-    return normLocalPath(baseDir + "/" + decodeMaybe(href));
-  }
-  /* 裸相对路径允许空格（真实文件名里可能有），但要排除命令行：
-     首个空白分隔的词必须含路径分隔符（命令名不会），且不能带 - 开头的参数 */
-  function looksLikeRelativeFilePath(s){
-    return /[\\/]/.test(s) && /[\\/]/.test(s.split(/\s+/)[0]) && !/(^|\s)-/.test(s);
-  }
-  /* inline code 里的完整路径：规则与会话页的 codePathFromText 一致 */
-  function codePathFromText(text, cwd){
-    var s = String(text == null ? "" : text).trim();
-    if(!s || s.length > 400) return null;
-    if(/[\r\n\t`"'<>|$*?{}]/.test(s)) return null;
-    s = s.replace(/#L\d+(?:C\d+)?(?:-L?\d+(?:C\d+)?)?$/i, "")
-         .replace(/:\d+(?:[-,:]\d+)*$/, "");
-    var p, rel = false, posix = false;
-    if(/^file:/i.test(s)){
-      p = fileUrlToLocalPath(s);
-      return p && /\.[A-Za-z][A-Za-z0-9]{0,9}$/.test(p) ? p : null;
-    }
-    if(/^[a-z]:[\\/]/i.test(s)) p = s;
-    else if(/^\\\\[^\\]+\\/.test(s)) p = s;
-    else if(/^\/[^/]/.test(s)){ p = s; posix = true; }
-    else if(/^\.{1,2}[\\/]/.test(s)){ rel = true; p = s; }
-    else if(/^[a-z][a-z0-9+.-]*:/i.test(s)) return null;   /* 协议 URL 不当本地路径 */
-    else if(looksLikeRelativeFilePath(s)){ rel = true; p = s; }   /* 多段相对路径；命令行带参数时不链接 */
-    else return null;
-    if(!/\.[A-Za-z][A-Za-z0-9]{0,9}$/.test(p)) return null;
-    if(rel) return cwd ? normLocalPath(cwd + "/" + p) : null;
-    var abs = normLocalPath(p);
-    return posix && abs.charAt(0) !== "/" ? "/" + abs : abs;
-  }
   function rewriteCodeFileLinks(root, cwd){
     if(!root || !cwd || !root.querySelectorAll) return;
     var codes = root.querySelectorAll("code");
@@ -209,16 +129,19 @@ audio{display:block;width:100%;max-width:640px;margin:60px auto 0}
     document.getElementById("pv-path").textContent = meta.path;
     var raw = document.getElementById("pv-raw");
     var trusted = document.getElementById("pv-trusted");
-    // HTML 走渲染模式（真实 Content-Type），其余仍给源码文本/下载
+    var download = document.getElementById("pv-download");
+    download.href = downloadUrl;
+    // HTML 保留沙箱与完整渲染入口，另给原始字节下载；其他类型直接下载。
     if(meta.kind === "text" && /\.html?$/i.test(meta.name)){
+      download.hidden = false;
       raw.href = fsUrl(meta.path);
       raw.textContent = "渲染预览";
       raw.title = "沙箱渲染：脚本可运行，但不能访问本服务同源接口";
       trusted.hidden = false;
       trusted.href = fsUrl(meta.path) + "?trusted=1";
     }else{
-      raw.href = fileUrl;
-      raw.textContent = (meta.kind === "binary" || meta.kind === "media") ? "下载" : "原始内容";
+      raw.href = downloadUrl;
+      raw.textContent = "下载";
       raw.title = "";
       trusted.hidden = true;
     }
@@ -230,7 +153,7 @@ audio{display:block;width:100%;max-width:640px;margin:60px auto 0}
     if(meta.size === 0){
       // 文件刚建出来还在写（如 AI 正在生成）：建了播放器也只会报「无法播放」
       main.innerHTML = '<div class="pv-bin">文件为空（可能尚未写入完成），稍后刷新页面再试。'
-        + '<a href="' + esc(fileUrl) + '" target="_blank" rel="noopener">下载原始文件</a></div>';
+        + '<a href="' + esc(downloadUrl) + '" target="_blank" rel="noopener">下载原始文件</a></div>';
       return;
     }
     var isAudio = /^audio\//i.test(meta.mime || "");
@@ -242,7 +165,7 @@ audio{display:block;width:100%;max-width:640px;margin:60px auto 0}
       var code = el.error && el.error.code;
       main.innerHTML = '<div class="pv-bin">'
         + esc(code === 2 ? "读取文件失败" : "当前浏览器无法播放该格式")
-        + "（" + esc(meta.mime || "") + '）。<a href="' + esc(fileUrl)
+        + "（" + esc(meta.mime || "") + '）。<a href="' + esc(downloadUrl)
         + '" target="_blank" rel="noopener">下载原始文件</a></div>';
     });
     main.innerHTML = "";
@@ -252,7 +175,7 @@ audio{display:block;width:100%;max-width:640px;margin:60px auto 0}
 
   function render(meta){
     renderHead(meta);
-    var baseDir = meta.path.replace(/[\\/][^\\/]*$/, "");
+    var baseDir = meta.path.replace(/[^\\/]*$/, "");
     if(meta.kind === "image"){
       main.innerHTML = '<img alt="' + esc(meta.name) + '" src="' + esc(fileUrl) + '">';
       return;
@@ -263,20 +186,20 @@ audio{display:block;width:100%;max-width:640px;margin:60px auto 0}
     }
     if(meta.kind === "binary"){
       main.innerHTML = '<div class="pv-bin">该文件类型暂不支持在线预览（' + human(meta.size)
-        + '）。<a href="' + esc(fileUrl) + '" target="_blank" rel="noopener">下载原始文件</a></div>';
+        + '）。<a href="' + esc(downloadUrl) + '" target="_blank" rel="noopener">下载原始文件</a></div>';
       return;
     }
     fetch(fileUrl).then(function(r){
       if(!r.ok) throw Error("HTTP " + r.status);
       return r.text();
     }).then(function(text){
-      if(meta.kind === "markdown" && window.marked){
-        var html = window.DOMPurify ? DOMPurify.sanitize(marked.parse(text)) : marked.parse(text);
+      if(meta.kind === "markdown" && typeof window.marked?.parse === "function"
+          && typeof window.DOMPurify?.sanitize === "function"){
+        var html = window.DOMPurify.sanitize(window.marked.parse(text));
         main.innerHTML = '<div class="md">' + html + "</div>";
         rewriteLinks(main, baseDir);
       }else{
-        main.innerHTML = "<pre></pre>";
-        main.firstChild.textContent = text;
+        main.innerHTML = "<pre>" + esc(text) + "</pre>";
       }
     }).catch(function(e){ showErr("读取失败：" + e.message); });
   }

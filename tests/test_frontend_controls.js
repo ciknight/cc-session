@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const path = require('node:path');
 const html = fs.readFileSync(path.join(__dirname, '../templates/index.html'), 'utf8');
+const localPaths = fs.readFileSync(path.join(__dirname, '../static/local-path.js'), 'utf8');
 const source = html.match(/<script>([\s\S]*?)<\/script>/)[1].replace(/\r\n/g, '\n')
   .replace(/\{\{ refresh_interval \| round\(3\) \}\}/, '3')
   .replace(/\nloadStarredProjects\(\);\nload\(\);\nresetTimer\(\);/, '\n');
@@ -47,6 +48,7 @@ function boot(fetch = async () => { throw Error('unexpected fetch'); }, windowEx
     }, window:{confirm:()=>true, location, history, ...windowExtra},
     localStorage:{getItem(){return null;}}, fetch, AbortController, setTimeout, clearTimeout,
     setInterval(){}, clearInterval(){}, console});
+  vm.runInContext(localPaths, context);
   vm.runInContext(source, context);
   return {node, run: s => vm.runInContext(s, context), context, documentListeners,
           historyCalls, location};
@@ -61,7 +63,7 @@ test('现有会话 Enter 发送一次，Shift 与 IME Enter 不发送', async ()
     return response([]);
   });
   b.context.setTimeout = callback => { callback(); return 1; };
-  b.run('modelDraft("sid", null); bindSendBox("sid", {})');
+  b.run('view={session:"sid"}; curPanel={type:"conv",key:"sid"}; modelDraft("sid", null); bindSendBox("sid", {})');
   const box=b.node('msgbox');
   box.value='hello';
   const enter={type:'keydown',key:'Enter',shiftKey:false,isComposing:false,keyCode:13,preventDefault(){this.defaultPrevented=true;}};
@@ -403,7 +405,7 @@ test('切入 sid 时 profile options 请求仍 pending，/new 与 /hosted 都能
         return {ok:true,status:202,json:async()=>({job_id:'job-1',hosted_id:'host-1'})};
       }
       if(url==='/jobs/job-1') return response({status:'done',result_session_id:'sid'});
-      if(url==='/hosted') return response([{hosted_id:'host-1',session_id:'sid',status:'running'}]);
+      if(url==='/hosted/list') return response([{hosted_id:'host-1',session_id:'sid',status:'running'}]);
       if(url==='/sessions/sid') return response({id:'sid',cwd:'/project',state:'idle',selected_model:null,
         tokens:{},tool_uses:{},user_msgs:0,assistant_msgs:0,subagents:[],tasks:[]});
       if(url.startsWith('/sessions/sid/messages')) return response({size:1,messages:[]});
@@ -1108,7 +1110,7 @@ test('202 后保留 sendJobs 原文，命令状态文案不中断', async () => 
   });
   b.context.texts = texts;
   b.context.setTimeout = callback => { callback(); return 1; };
-  b.run('curPanel={type:"conv",key:"sid"}; modelDraft("sid", null); bindSendBox("sid", {})');
+  b.run('view={session:"sid"}; curPanel={type:"conv",key:"sid"}; modelDraft("sid", null); bindSendBox("sid", {})');
   // 收集每次 updateSendSt 时的状态文案
   b.run('const _oldUpd = updateSendSt; updateSendSt = id => { _oldUpd(id); texts.push(sendJobText(id)); };');
   b.node('msgbox').value='/model x';
@@ -1174,7 +1176,7 @@ test('发送 202 后 pendingEcho 记录并在完成后清除', async () => {
   });
   b.context.echoStates = echoStates;
   b.context.setTimeout = callback => { callback(); return 1; };
-  b.run('curPanel={type:"conv",key:"sid"}; modelDraft("sid", null); bindSendBox("sid", {});');
+  b.run('view={session:"sid"}; curPanel={type:"conv",key:"sid"}; modelDraft("sid", null); bindSendBox("sid", {});');
   // 每次状态更新时采样回显文本，覆盖 202 后、轮询中的窗口
   b.run('const _oldUpd2 = updateSendSt; updateSendSt = id => { _oldUpd2(id); echoStates.push(pendingEcho["sid"]?.text); };');
   b.node("msgbox").value = "hello";
@@ -1191,7 +1193,7 @@ test('job 终态失败后回显标记发送失败', async () => {
     return response({});
   });
   b.context.setTimeout = callback => { callback(); return 1; };
-  b.run('bindSendBox("sid", {})');
+  b.run('view={session:"sid"}; curPanel={type:"conv",key:"sid"}; bindSendBox("sid", {})');
   b.node("msgbox").value = "hello";
   b.node("sendbtn").click();
   for(let i = 0; i < 30; i++) await Promise.resolve();
@@ -1220,7 +1222,7 @@ test('旧任务失败不污染最新一条回显', async () => {
     return response({});
   });
   b.context.setTimeout = callback => { callback(); return 1; };
-  b.run('bindSendBox("sid", {})');
+  b.run('view={session:"sid"}; curPanel={type:"conv",key:"sid"}; bindSendBox("sid", {})');
   typeDraft(b, 'first');
   b.node('sendbtn').click();                        // 第一条发送并停在轮询
   for(let i = 0; i < 30; i++) await Promise.resolve();
@@ -1589,7 +1591,7 @@ test('草稿：延迟202只清源提交版本，不清其他面板或后续同�
       if(mode==='route-only' && url.startsWith('/sessions/b')) return new Promise(()=>{});
       return frontendFetch(url);
     };
-    b.run('view={project:"/p",session:"a"}; curPanel={type:"conv",key:"a"}; bindSendBox("a",{hosted:true})');
+    b.run('view={project:"/p",session:"a"}; curPanel={type:"conv",key:"a"}; bindSendBox("a",{hosted:true,hosted_id:"h"})');
     typeDraft(b,' raw '); const pending=b.node('sendbtn').onclick();
     if(mode==='switch'){
       b.run('navigate({project:"/q",session:"b"})'); await flush(); typeDraft(b,'B unsent');
@@ -1686,7 +1688,7 @@ test('新建回显：提交1000、user1000.1、发现sid1002，running即可对�
     const b=boot(async(url,opts={})=>{
       if((url==='/new'||url==='/hosted')&&opts.method==='POST') return {status:202,json:async()=>({job_id:'j',hosted_id:hosted?'hid':undefined})};
       if(url==='/jobs/j') return new Promise(r=>jobs.push(r));
-      if(url==='/hosted') return response([{hosted_id:'hid',session_id:'created'}]);
+      if(url==='/hosted/list') return response([{hosted_id:'hid',session_id:'created'}]);
       if(url.includes('/messages')) return response({size:10,total:1,end:1,messages:[user]});
       return frontendFetch(url);
     });
@@ -1714,7 +1716,7 @@ test('新建校正：持续采用job.session，保留echo与草稿，不抢切�
     const jobs=[];
     const b=boot(async(url,opts={})=>{
       if(url==='/hosted'&&opts.method==='POST') return {status:202,json:async()=>({job_id:'j',hosted_id:'hid'})};
-      if(url==='/hosted') return response([{hosted_id:'hid',session_id:'pregenerated'}]);
+      if(url==='/hosted/list') return response([{hosted_id:'hid',session_id:'pregenerated'}]);
       if(url==='/jobs/j') return new Promise(r=>jobs.push(r));
       return frontendFetch(url);
     });
@@ -1776,7 +1778,7 @@ test('草稿：新建202及sid迁移保护源页面、后续输入和目标已�
       const b=boot(async(url,opts={})=>{
         if((url==='/new'||url==='/hosted')&&opts.method==='POST') return new Promise(r=>finishPost=r);
         if(url==='/jobs/j') return new Promise(r=>finishJob=r);
-        if(url==='/hosted') return response([{hosted_id:'h',session_id:'created'}]);
+        if(url==='/hosted/list') return response([{hosted_id:'h',session_id:'created'}]);
         return frontendFetch(url);
       });
       b.context.setTimeout=callback=>{callback();return 1;};
@@ -1958,7 +1960,7 @@ test('发送所有权：旧任务查询异常不能盖新sending，同文旧终�
      return frontendFetch(url);
    });
    b.context.setTimeout=callback=>{callback();return 1;};
-   b.run('view={project:"/p",session:"a"}; curPanel={type:"conv",key:"a"}; bindSendBox("a",{hosted:true})');
+   b.run('view={project:"/p",session:"a"}; curPanel={type:"conv",key:"a"}; bindSendBox("a",{hosted:true,hosted_id:"h"})');
    typeDraft(b,'same'); const first=b.node('sendbtn').onclick(); posts[0]({ok:true,status:202,json:async()=>({job_id:'j1'})}); await flush();
    typeDraft(b,'same'); const second=b.node('sendbtn').onclick();
    if(result==='error') polls[0].reject(Error('offline')); else polls[0].resolve(response({status:result,error:'old failed'}));
@@ -1982,7 +1984,7 @@ test('发送所有权：新建sid迁移后首轮失败不覆盖后续发送与�
  const polls=[]; let post=0;
  const b=boot(async(url,opts={})=>{
    if(url==='/hosted' && opts.method==='POST') return {ok:true,status:202,json:async()=>({job_id:'first',hosted_id:'h'})};
-   if(url==='/hosted') return response([{hosted_id:'h',session_id:'created'}]);
+   if(url==='/hosted/list') return response([{hosted_id:'h',session_id:'created'}]);
    if(url==='/jobs/first') { if(!post++) return response({status:'running'}); return new Promise(r=>polls.push(r)); }
    if(url==='/sessions/created/message') return {ok:true,status:202,json:async()=>({job_id:'next'})};
    if(url==='/jobs/next') return new Promise(r=>polls.push(r));
@@ -1992,7 +1994,7 @@ test('发送所有权：新建sid迁移后首轮失败不覆盖后续发送与�
  b.run('sessions=[{id:"a",project:"/p"}]; navigate({project:"/p",new:true})');
  b.node('hostcb').checked=true; typeDraft(b,'same'); const first=b.node('sendbtn').onclick(); await flush();
  assert.equal(b.run('view.session'),'created');
- b.run('bindSendBox("created",{hosted:true})'); typeDraft(b,'same'); const next=b.node('sendbtn').onclick(); await flush();
+ b.run('bindSendBox("created",{hosted:true,hosted_id:"h"})'); typeDraft(b,'same'); const next=b.node('sendbtn').onclick(); await flush();
  assert.equal(b.run('sendJobs.created.jobId'),'next');
  polls[0](response({status:'failed',error:'first failed'})); await first;
  assert.equal(b.run('sendJobs.created.jobId'),'next'); assert.equal(b.run('pendingEcho.created.failed'),undefined);
@@ -2051,7 +2053,7 @@ test('发送所有权：当前job查询失败仅未知，HTTP失败不当执行�
     if(url==='/jobs/j'){if(kind==='throw') throw Error('offline'); return {ok:false,status:503,json:async()=>({error:'unavailable'})};}
     return frontendFetch(url);
   }); b.context.setTimeout=fn=>{fn();return 1;};
-  b.run('view={project:"/p",session:"a"}; curPanel={type:"conv",key:"a"}; bindSendBox("a",{hosted:true})'); typeDraft(b,'still running'); await b.node('sendbtn').onclick();
+  b.run('view={project:"/p",session:"a"}; curPanel={type:"conv",key:"a"}; bindSendBox("a",{hosted:true,hosted_id:"h"})'); typeDraft(b,'still running'); await b.node('sendbtn').onclick();
   assert.equal(b.run('sendJobs.a.status'),'unknown'); assert.equal(b.run('pendingEcho.a.failed'),undefined); assert.match(b.node('sendst').textContent,/任务可能仍在执行/);
  }
 });
@@ -2071,7 +2073,7 @@ test('发送所有权：同文连续提交后首条转录只消费首条回显�
   if(url.startsWith('/jobs/')) return new Promise(r=>polls.push(r));
   return frontendFetch(url);
  }); b.context.setTimeout=fn=>{fn();return 1;};
- b.run('view={project:"/p",session:"a"}; curPanel={type:"conv",key:"a"}; convState={id:"a",msgs:[],start:0,cursor:0,total:0}; bindSendBox("a",{hosted:true})');
+ b.run('view={project:"/p",session:"a"}; curPanel={type:"conv",key:"a"}; convState={id:"a",msgs:[],start:0,cursor:0,total:0}; bindSendBox("a",{hosted:true,hosted_id:"h"})');
  typeDraft(b,'same'); const first=b.node('sendbtn').onclick(); posts[0]({ok:true,status:202,json:async()=>({job_id:'first'})}); await flush();
  typeDraft(b,'same'); const second=b.node('sendbtn').onclick(); posts[1]({ok:true,status:202,json:async()=>({job_id:'second'})}); await flush();
  b.run('convState.msgs=[{role:"user",ts:Date.now()/1000+1,parts:[{type:"text",text:"same"}]}]; convState.total=1; renderConvList()');
@@ -2079,6 +2081,17 @@ test('发送所有权：同文连续提交后首条转录只消费首条回显�
  b.run('convState.msgs.push({role:"user",ts:Date.now()/1000+2,parts:[{type:"text",text:"same"}]}); convState.total=2; renderConvList()');
  assert.equal(b.run('pendingEcho.a'),undefined);
  polls[0](response({status:'done'})); polls[1](response({status:'done'})); await first; await second;
+});
+
+test('队列：按返回终态判断撤回，不把已完成任务改成已取消', async () => {
+  for(const status of ['done', 'cancelled']){
+    const b=boot(async url => url.endsWith('/cancel')
+      ? response({id:'j',status,error:status==='cancelled'?'已中断':null}) : frontendFetch(url));
+    b.run('sendJobs.a={token:1,jobId:"j",status:"queued"}');
+    await b.run('cancelQueueJob("a","j")');
+    assert.equal(b.run('sendJobs.a.status'), status==='done'?'queued':'cancelled');
+    assert.equal(b.run('queueState("a").notice')==='已取消', status==='cancelled');
+  }
 });
 
 test('队列：取消当前最新项后旧单job响应不得恢复running或残留回显DOM', async () => {
@@ -2089,7 +2102,7 @@ test('队列：取消当前最新项后旧单job响应不得恢复running或残�
   if(url.endsWith('/cancel')) return response({id:'j',status:'cancelled'});
   return frontendFetch(url);
  }); b.context.setTimeout=fn=>{fn();return 1;};
- b.run('view={project:"/p",session:"a"}; curPanel={type:"conv",key:"a"}; convState={id:"a",msgs:[],start:0,cursor:0,total:0}; bindSendBox("a",{hosted:true})');
+ b.run('view={project:"/p",session:"a"}; curPanel={type:"conv",key:"a"}; convState={id:"a",msgs:[],start:0,cursor:0,total:0}; bindSendBox("a",{hosted:true,hosted_id:"h"})');
  typeDraft(b,'cancel me'); const send=b.node('sendbtn').onclick(); await flush();
  await b.run('cancelQueueJob("a","j")');
  assert.equal(b.run('sendJobs.a.status'),'cancelled'); assert.doesNotMatch(b.node('conv').innerHTML,/cancel me/);
@@ -2222,7 +2235,7 @@ test('发送所有权：旧POST的202/non202/catch都不能替换最新槽或回
  for(const result of ['202','500','catch']){
   let resolve,reject;
   const b=boot((url,opts={})=>url.endsWith('/message')?new Promise((a,z)=>{resolve=a;reject=z;}):frontendFetch(url));
-  b.run('view={project:"/p",session:"a"}; curPanel={type:"conv",key:"a"}; bindSendBox("a",{hosted:true})'); typeDraft(b,'old');
+  b.run('view={project:"/p",session:"a"}; curPanel={type:"conv",key:"a"}; bindSendBox("a",{hosted:true,hosted_id:"h"})'); typeDraft(b,'old');
   const old=b.node('sendbtn').onclick();
   b.run('sendJobs.a={token:999,jobId:"new",status:"queued",text:"new"}; pendingEcho.a={token:999,jobId:"new",text:"new"}');
   if(result==='catch') reject(Error('old offline'));
@@ -2240,7 +2253,7 @@ test('发送所有权：轮询超时仅查询未知不标失败，保留服务�
  });
  b.context.Date=class extends Date { static now(){return clock;} };
  b.context.setTimeout=fn=>{fn();return 1;};
- b.run('view={project:"/p",session:"a"}; curPanel={type:"conv",key:"a"}; bindSendBox("a",{hosted:true})'); typeDraft(b,'long task'); const send=b.node('sendbtn').onclick(); await flush();
+ b.run('view={project:"/p",session:"a"}; curPanel={type:"conv",key:"a"}; bindSendBox("a",{hosted:true,hosted_id:"h"})'); typeDraft(b,'long task'); const send=b.node('sendbtn').onclick(); await flush();
  clock+=31*60*1000; finish(response({status:'running'})); await send;
  assert.equal(b.run('sendJobs.a.status'),'unknown'); assert.equal(b.run('sendJobs.a.jobId'),'j'); assert.equal(b.run('pendingEcho.a.failed'),undefined);
  assert.match(b.node('sendst').textContent,/状态查询超时，任务可能仍在执行/);
@@ -2274,7 +2287,7 @@ test('终态收敛：实际failed轮询保留标红气泡，不被普通转录�
   if(url==='/jobs/j') return response({id:'j',status:'failed',error:'execution error'});
   return frontendFetch(url);
  }); b.context.setTimeout=fn=>{fn();return 1;};
- b.run('renderMain=()=>{}; view={project:"/p",session:"a"}; curPanel={type:"conv",key:"a"}; convState={id:"a",msgs:[],start:0,cursor:0,total:0}; bindSendBox("a",{hosted:true})');
+ b.run('renderMain=()=>{}; view={project:"/p",session:"a"}; curPanel={type:"conv",key:"a"}; convState={id:"a",msgs:[],start:0,cursor:0,total:0}; bindSendBox("a",{hosted:true,hosted_id:"h"})');
  typeDraft(b,'failed message'); await b.node('sendbtn').onclick();
  assert.equal(b.run('pendingEcho.a?.failed'),true);
  assert.match(b.node('conv').innerHTML,/pending failed/); assert.match(b.node('conv').innerHTML,/发送失败/); assert.match(b.node('conv').innerHTML,/failed message/);
@@ -2304,7 +2317,7 @@ test('终态收敛：外部取消或整体中断快照使旧poll失效，旧job�
    if(url==='/sessions/a/jobs') return response({session:'a',running:[],queued:[],recent:[{id:'j',status:terminal,text:'same',error:terminal==='failed'?'exit error':undefined}]});
    return frontendFetch(url);
   }); b.context.setTimeout=fn=>{fn();return 1;};
-  b.run('renderMain=()=>{}; view={project:"/p",session:"a"}; curPanel={type:"conv",key:"a"}; convState={id:"a",msgs:[],total:0,cursor:0,start:0}; bindSendBox("a",{hosted:true})');
+  b.run('renderMain=()=>{}; view={project:"/p",session:"a"}; curPanel={type:"conv",key:"a"}; convState={id:"a",msgs:[],total:0,cursor:0,start:0}; bindSendBox("a",{hosted:true,hosted_id:"h"})');
   typeDraft(b,'same'); const send=b.node('sendbtn').onclick(); await flush();
   await b.run('loadQueue("a")');
   finish(response({status:'running'})); await send;
@@ -2323,7 +2336,7 @@ test('effort 下拉即切并软同步服务端值', async () => {
     return response({effort:'high', approval:'auto', commands:[]});
   });
   b.context.setTimeout=()=>0; b.context.clearTimeout=()=>{};   // 瞬时提示的回落定时器不真的排
-  b.run('bindSendBox("sid", {})');
+  b.run('view={session:"sid"}; curPanel={type:"conv",key:"sid"}; bindSendBox("sid", {})');
   const sel=b.node('effortsel');
   sel.value='high';
   sel.dispatchEvent({type:'change'});
@@ -2357,7 +2370,7 @@ test('fast 开关 POST /fast，失败回滚勾选；detail 软同步', async () 
     return response({});
   });
   b.context.setTimeout=()=>0; b.context.clearTimeout=()=>{};   // 瞬时提示的回落定时器不真的排
-  b.run('bindSendBox("sid", {hosted:true})');
+  b.run('view={session:"sid"}; curPanel={type:"conv",key:"sid"}; bindSendBox("sid", {hosted:true})');
   const cb=b.node('fastcb');
   assert.ok(cb, '会话页应有 fast 开关');
   assert.equal(cb.disabled, false);
@@ -2373,7 +2386,7 @@ test('fast 开关 POST /fast，失败回滚勾选；detail 软同步', async () 
     return response({});
   });
   b2.context.setTimeout=()=>0; b2.context.clearTimeout=()=>{};
-  b2.run('bindSendBox("sid", {hosted:true})');
+  b2.run('view={session:"sid"}; curPanel={type:"conv",key:"sid"}; bindSendBox("sid", {hosted:true})');
   const cb2=b2.node('fastcb');
   cb2.checked=true;
   cb2.dispatchEvent({type:'change'});
@@ -3333,7 +3346,7 @@ test('子代理会话只读：不装配发送框，可返回父会话', async ()
 // 预览页（templates/preview.html）是自执行 IIFE：只注入它用到的最小 DOM
 const previewHtml = fs.readFileSync(path.join(__dirname, '../templates/preview.html'), 'utf8');
 const settle = async () => { for(let i=0;i<30;i++) await Promise.resolve(); };
-function bootPreview(meta){
+function bootPreview(meta, text = '', windowExtra = {}){
   const source = previewHtml.match(/<script>([\s\S]*?)<\/script>/)[1].replace(/\r\n/g, '\n');
   const nodes = new Map(), created = [];
   const node = id => {
@@ -3350,8 +3363,9 @@ function bootPreview(meta){
         setAttribute(n, v){this.attrs[n] = v;},
         addEventListener(type, listener){(this.listeners[type] ||= []).push(listener);}};
         created.push(el); return el;},
-    }, window:{confirm:()=>true}, location:{search:'?path=' + encodeURIComponent(meta.path)},
-    URLSearchParams, fetch:async () => ({ok:true, status:200, json:async () => meta}), console});
+    }, window:{confirm:()=>true, ...windowExtra}, location:{search:'?path=' + encodeURIComponent(meta.path)},
+    URLSearchParams, fetch:async () => ({ok:true, status:200, json:async () => meta, text:async () => text}), console});
+  vm.runInContext(localPaths, context);
   vm.runInContext(source, context);
   return {node, created};
 }
@@ -3389,7 +3403,7 @@ test('预览页：浏览器解不了码或读取失败时回退为提示与下�
     video.error = {code};
     for (const listener of video.listeners.error) listener();
     assert.match(b.node('pv-main').innerHTML, new RegExp(text));
-    assert.match(b.node('pv-main').innerHTML, /href="\/file\?path=F%3A%5Cv%5Cc\.mov"/);
+    assert.match(b.node('pv-main').innerHTML, /href="\/file\?path=F%3A%5Cv%5Cc\.mov&amp;download=1"/);
     assert.equal(b.node('pv-raw').textContent, '下载');
   }
 });
@@ -3401,7 +3415,7 @@ test('预览页：空的媒体文件不建播放器，直接说明文件为空',
   await settle();
   assert.equal(b.created.length, 0);
   assert.match(b.node('pv-main').innerHTML, /文件为空/);
-  assert.match(b.node('pv-main').innerHTML, /href="\/file\?path=F%3A%5Cv%5Cempty\.mp4"/);
+  assert.match(b.node('pv-main').innerHTML, /href="\/file\?path=F%3A%5Cv%5Cempty\.mp4&amp;download=1"/);
 });
 
 test('预览页：meta 缺少 mime 时类型 chip 回落到「音视频」', async () => {
@@ -4050,7 +4064,7 @@ test('续跑：被中断的会话卡片有标记，会话头有横幅、续跑�
   const calls = [];
   const interrupted = {started_at:1730000000, prompt:'跑到一半的活', approval:'full', effort:null, model:'opus'};
   const b = boot(async (url, opts={}) => {
-    calls.push([url, opts.method]);
+    calls.push([url, opts.method, opts.body && JSON.parse(opts.body)]);
     if(url === '/sessions') return response([{id:'sid',title:'半截活',project:'/p',cwd:'/p',state:'idle',tokens:{},interrupted}]);
     if(url.startsWith('/sessions/sid/messages')) return response({messages:[],total:0,end:0,size:0});
     if(url.endsWith('/jobs')) return response({session:'sid',running:[],queued:[],recent:[]});
@@ -4081,6 +4095,7 @@ test('续跑：被中断的会话卡片有标记，会话头有横幅、续跑�
   b.node('dismissintbtn').click();
   await flush();
   assert.ok(calls.some(c => c[0] === '/sessions/sid/dismiss-interrupted' && c[1] === 'POST'));
+  assert.deepEqual(calls.filter(c=>c[1]==='POST').map(c=>c[2]), [{started_at:interrupted.started_at},{started_at:interrupted.started_at}]);
   assert.equal(b.node('interruptedbox').innerHTML, '');
   b.run('renderInterrupted({id:"sid",interrupted:null})');
   assert.equal(b.node('interruptedbox').innerHTML, '', '没有被打断的回合时不显示横幅');
@@ -4098,7 +4113,7 @@ test('续跑：请求进行中按钮禁用且跨重画保留，失败时横幅�
   });
   b.context.setTimeout = () => 0;
   b.context.clearTimeout = () => {};
-  b.run('curPanel={type:"conv",key:"sid"}; convState.id="sid"; convState.detail={id:"sid",interrupted:'
+  b.run('view={session:"sid"}; curPanel={type:"conv",key:"sid"}; convState.id="sid"; convState.detail={id:"sid",interrupted:'
     + JSON.stringify(interrupted) + '}; renderInterrupted(convState.detail)');
   b.node('resumebtn').click();
   await flush();
@@ -4376,7 +4391,7 @@ test('增量刷新：有新消息时连同前面一小段一起重取，已加�
     const b = boot(async url => {
       if(url === '/sessions/a/messages?limit=100')
         return page({size:20, total:2, end:2, start:0, messages:server.messages});
-      if(url === '/sessions/a/messages?from=2&limit=500'){
+      if(url === '/sessions/a/messages?from=2&limit=500&reconcile=t1'){
         // 命令跑完：结果合并进那条工具消息，随后模型给出最终回复
         server.messages[1].parts[0].result = {kind:'text', text:'ok'};
         server.messages.push({role:'assistant', ts:3, parts:[{type:'text', text:'DONE'}]});
@@ -4431,13 +4446,240 @@ function convBoot(reply){
   return b;
 }
 
+test('修复：切换会话撤销旧定时器，旧面板点击和异步入口不能打断 B 加载', async () => {
+  const timers = new Map(), posts = [];
+  let finish;
+  const b = boot(async (url, opts={}) => {
+    if(opts.method) posts.push(url);
+    if(url === '/sessions/b') return new Promise(r => { finish = r; });
+    return frontendFetch(url);
+  });
+  b.context.setTimeout = (fn, ms) => { timers.set(fn,ms); return fn; };
+  b.context.clearTimeout = fn => timers.delete(fn);
+  b.run('navigate({project:"/p",session:"a"})'); await flush();
+  typeDraft(b, '勿发送');
+  const old = ['sendbtn','intbtn','unhostbtn','approvalsel','effortsel','fastcb'].map(id=>b.node(id).onclick || b.node(id).onchange);
+  b.run('scheduleConvRefresh("a")');
+  const timer = b.run('convTimer');
+  b.run('navigate({project:"/p",session:"b"})');
+  const request = b.run('convRequestGeneration');
+  assert.equal(timers.has(timer), false);
+  timer();
+  for(const click of old) await click();
+  await b.run('renderConversation("a",true)');
+  assert.equal(b.run('convRequestGeneration'),request);
+  assert.deepEqual(posts, []);
+  finish(response(detailData('b'))); await flush();
+  assert.equal(b.run('convState.id'), 'b');
+  assert.equal(b.run('messageDrafts.get("a").text'), '勿发送');
+});
+
+test('修复：审批按 SID 排队，等待最后确认，失败阻止恢复并还原最后确认值', async () => {
+  for(const fail of [false,true]){
+    const calls = [], saves = [];
+    const b = boot(async (url, opts={}) => {
+      if(opts.method) calls.push([url,JSON.parse(opts.body)]);
+      if(url.endsWith('/approval')) return new Promise(r=>saves.push(r));
+      return {ok:false,status:500,json:async()=>({error:'停止'})};
+    });
+    b.context.setTimeout = ()=>0;
+    b.run('view={session:"a"}; curPanel={type:"conv",key:"a"}; bindSendBox("a",{approval:"full"})');
+    b.node('hostcb').checked = true;
+    const sel = b.node('approvalsel');
+    sel.value='ask'; sel.onchange(); sel.value='plan'; sel.onchange();
+    typeDraft(b, '继续');
+    const sending = b.node('sendbtn').onclick(); await flush();
+    assert.equal(calls.length,1);
+    b.run('updateHostedControls({id:"a",approval:"full"})');
+    assert.equal(sel.value,'plan');
+    saves.shift()(response({approval:'ask'})); await flush();
+    assert.deepEqual(calls.map(x=>x[1].approval), ['ask','plan']);
+    saves.shift()(fail ? {ok:false,status:409,json:async()=>({error:'保存失败'})} : response({approval:'plan'}));
+    await sending;
+    assert.equal(sel.value,fail?'ask':'plan');
+    assert.equal(calls.length,fail?2:3);
+    if(!fail) assert.deepEqual(calls[2],['/hosted',{resume_id:'a',model:null,text:'继续',force:true,approval:'plan'}]);
+    else assert.match(b.node('sendst').textContent,/保存失败/);
+    assert.equal(b.node('msgbox').value,'继续');
+    b.run('updateHostedControls({id:"a",approval:"full"},0)');
+    assert.equal(sel.value,fail?'ask':'plan','早于保存发出的详情不回退档位');
+  }
+});
+
+test('修复：详情软切换托管身份，发送限定目标，退出只作用于新进程，损坏审批不恢复', async () => {
+  const calls=[];
+  const b=boot(async (url,opts={})=>{
+    if(!opts.method) return frontendFetch(url);
+    calls.push([url,opts.body && JSON.parse(opts.body)]);
+    return {ok:false,status:500,json:async()=>({error:'停止'})};
+  });
+  b.context.setTimeout=()=>0;
+  b.run('renderMain=()=>{}; view={session:"a"}; curPanel={type:"conv",key:"a"}; bindSendBox("a",{hosted:true,hosted_id:"h1"})');
+  typeDraft(b,'继续');
+  b.run('applySessionDetail({id:"a",hosted:true,hosted_id:"h2",approval:"ask"})');
+  assert.equal(b.node('hostcb').disabled,true);
+  assert.equal(b.node('unhostbtn').hidden,false);
+  assert.match(b.node('hostchips').innerHTML,/托管中/);
+  await b.node('sendbtn').onclick();
+  assert.equal(calls[0][1].expected_hosted_id,'h2');
+  await b.node('unhostbtn').onclick();
+  assert.equal(calls[1][0],'/hosted/h2');
+  b.run('applySessionDetail({id:"a",hosted:false,approval_error:"损坏"})');
+  assert.equal(b.node('unhostbtn').hidden,true);
+  assert.equal(b.node('hostcb').disabled,false);
+  assert.match(b.node('approvalerr').textContent,/损坏/);
+  await b.node('sendbtn').onclick();
+  assert.equal(calls.length,2);
+  b.node('hostcb').checked=false;
+  await b.node('sendbtn').onclick();
+  assert.equal(calls[2][1].expected_hosted_id,null);
+});
+
+test('修复：恢复托管后详情尚未刷新，立即追发仍用已确认的进程', async () => {
+  const posts=[];
+  const b=boot(async (url,opts={})=>{
+    if(opts.method) posts.push([url,JSON.parse(opts.body)]);
+    if(url==='/hosted') return {status:202,json:async()=>({hosted_id:'new',job_id:'j'})};
+    if(url==='/jobs/j') return response({status:'done'});
+    if(url.endsWith('/message')) return {status:500,json:async()=>({error:'停止'})};
+    return frontendFetch(url);
+  });
+  b.context.setTimeout=fn=>{fn();return 1;};
+  b.run('renderMain=()=>{}; view={session:"a"}; curPanel={type:"conv",key:"a"}; bindSendBox("a",{approval:"ask"})');
+  b.node('hostcb').checked=true;
+  typeDraft(b,'恢复'); await b.node('sendbtn').onclick();
+  typeDraft(b,'追发'); await b.node('sendbtn').onclick();
+  assert.equal(posts[0][1].approval,'ask');
+  assert.equal(posts[1][0],'/sessions/a/message');
+  assert.equal(posts[1][1].expected_hosted_id,'new');
+});
+
+test('修复：409 只对账不换执行方式重发，新建 job 已有 SID 就不取托管列表', async () => {
+  const calls=[];
+  const b=boot(async (url,opts={})=>{
+    calls.push([url,opts.method]);
+    if(url==='/sessions/a/message') return {ok:false,status:409,json:async()=>({error:'进程已变更'})};
+    if(url==='/hosted' && opts.method==='POST') return {status:202,json:async()=>({job_id:'j',hosted_id:'h'})};
+    if(url==='/jobs/j') return response({status:'done',session:'created'});
+    return frontendFetch(url);
+  });
+  b.context.setTimeout=fn=>{fn();return 1;};
+  b.run('sessions=[{id:"a",project:"/p"}]; navigate({project:"/p",session:"a"})'); await flush();
+  typeDraft(b,'继续'); calls.length=0;
+  await b.node('sendbtn').onclick(); await flush();
+  assert.equal(calls.filter(([,method])=>method==='POST').length,1);
+  assert.ok(calls.some(([url])=>url==='/sessions/a'));
+  assert.equal(b.node('msgbox').value,'继续');
+  b.run('navigate({project:"/p",new:true})');
+  typeDraft(b,'新建'); b.node('hostcb').checked=true;
+  await b.node('sendbtn').onclick(); await flush();
+  assert.equal(b.run('view.session'),'created');
+  assert.equal(calls.some(([url,method])=>url.startsWith('/hosted') && method!=='POST'),false);
+});
+
+test('修复：SSE 重建接受低序号，旧连接的迟到帧与错误无效', () => {
+  const sources=[];
+  class Source {
+    constructor(){ this.events={}; sources.push(this); }
+    addEventListener(type,fn){ this.events[type]=fn; }
+    close(){}
+    send(seq,text){this.events.turn_delta({data:JSON.stringify({type:'turn_delta',seq,session:'a',data:{text}})});}
+  }
+  const b=boot(undefined,{EventSource:Source});
+  b.context.setTimeout=()=>0;
+  b.run('view={session:"a"}; connectSessionSse("a")');
+  for(const [i,connect] of [[0,'connectGlobalSse()'],[1,'connectSessionSse("a")']]){
+    const old=sources[i]; old.send(900,'旧');
+    b.run(connect);
+    const fresh=sources.at(-1); fresh.onopen(); fresh.send(1,'重建');
+    old.onopen(); old.onerror(); old.send(901,'迟到');
+    assert.equal(b.run('liveText'),'重建');
+    assert.equal(b.run('sseDown.session || sseDown.global'),false);
+    fresh.send(2,'继续'); assert.equal(b.run('liveText'),'继续');
+  }
+});
+
+test('修复：上一轮终态迟到不清除新 job 的文本、工具和思考', () => {
+  const b=boot(); b.context.setTimeout=()=>0;
+  b.run(`view={session:"a"}; updateLiveBubble("新内容","B");
+    applyStreamPart({id:"old",phase:"start",job:"A"});
+    applyStreamPart({id:"new",phase:"start",job:"B"});
+    applyToolOutput({tool_use_id:"t",job:"B",text:"hello",bytes:5});
+    handleSseMessage({session:"a",type:"hosted_turn_done",data:{job:"A"}});
+    handleSseMessage({session:"a",type:"turn_delta",data:{job:"A",text:"迟到"}})`);
+  assert.equal(b.run('liveText'),'新内容');
+  assert.equal(b.run('liveParts.has("old")'),false);
+  assert.equal(b.run('liveParts.has("new") && liveOutputs.has("t")'),true);
+  b.run('handleSseMessage({session:"a",type:"hosted_turn_done",data:{job:"B"}})');
+  assert.equal(b.run('liveText.length + liveParts.size + liveOutputs.size'),0);
+});
+
+test('修复：文件只追加旧工具结果也能更新，代次变化时即使等长也整页重取', async () => {
+  const tool={type:'tool',name:'Bash',tool_use_id:'old'};
+  const messages=[{role:'assistant',ts:1,parts:[tool]}, ...Array.from({length:30},(_,i)=>say('user','m'+i,i+2))];
+  const calls=[];
+  let generation='v1';
+  const b=convBoot(url=>{
+    if(!url.includes('/messages?')) return;
+    calls.push(url);
+    const page={generation,start:0,total:31,end:31,size:100};
+    if(url.endsWith('?limit=100')) return pageOf({...page,messages:generation==='v1'?messages:[say('user','新版',1)]});
+    return pageOf({...page,size:110,messages:[],updates:[{...tool,result:{text:'ok'}}]});
+  });
+  await b.run('renderConversation("a",true)');
+  await b.run('renderConversation("a",false)');
+  assert.equal(calls.length,2);
+  assert.match(calls[1],/&reconcile=old$/);
+  assert.equal(b.run('convState.msgs[0].parts[0].result.text'),'ok');
+  generation='v2';
+  await b.run('renderConversation("a",false)');
+  assert.equal(calls.length,4);
+  assert.equal(b.run('convState.generation'),'v2');
+  assert.equal(b.run('convState.msgs[0].parts[0].text'),'新版');
+});
+
+test('修复：历史回填不建未读基线；用量警告与统计进度并存', () => {
+  const b=boot();
+  b.run('renderMain=()=>{}; applySessions([{id:"a",backfilling:true,last_turn_end_at:1}])');
+  assert.equal(b.run('turnEndHighWater.has("a")'),false);
+  b.run('applySessions([{id:"a",last_turn_end_at:20}])');
+  assert.equal(b.run('unreadSessions.has("a")'),false);
+  b.run('applySessions([{id:"a",last_turn_end_at:21}])');
+  assert.equal(b.run('unreadSessions.has("a")'),true);
+  assert.match(b.run('usageHtml({pending:2,warning:"<旧历史>"})'),/统计中.*&lt;旧历史&gt;/);
+});
+
+test('修复：两页缺任一 Markdown 依赖时只显示转义文本，保留原始下载', async () => {
+  const meta={ok:true,name:'x.md',kind:'markdown',path:'/x.md',size:2000000};
+  const text='<img src=x onerror=bad>';
+  for(const extra of [{marked:{parse(){throw Error('不能调用');}}},{DOMPurify:{sanitize:s=>s}}]){
+    const b=boot(undefined,extra);
+    const preview=bootPreview(meta,text,extra); await settle();
+    assert.equal(b.run(`md(${JSON.stringify(text)})`),'<pre>&lt;img src=x onerror=bad&gt;</pre>');
+    assert.equal(preview.node('pv-main').innerHTML,'<pre>&lt;img src=x onerror=bad&gt;</pre>');
+    assert.equal(preview.node('pv-raw').href,'/file?path=%2Fx.md&download=1');
+  }
+});
+
+test('修复：两页路径拼接保留 POSIX 根、盘符及 UNC 共享根', () => {
+  const b=boot();
+  for(const page of [html,previewHtml]) assert.match(page,/src="\/static\/local-path.js"/);
+  for(const [p,cwd,want] of [
+    ['./a.md','/','/a.md'],['../a.md','/tmp/docs','/tmp/a.md'],['/abs/a.md','/tmp','/abs/a.md'],
+    ['../../a.md','D:/tmp','D:/a.md'],['../../../a.md','//srv/share/a','//srv/share/a.md'],
+    ['\\\\srv\\share\\a.md','D:/tmp','//srv/share/a.md'],
+  ]) for(const fn of ['codePathFromText','localPathFromHref'])
+    assert.equal(b.run(`${fn}(${JSON.stringify(p)},${JSON.stringify(cwd)})`),want);
+  assert.equal(b.run('localPathFromHref("F:/a%20b.md", "/tmp")'),'F:/a b.md');
+});
+
 test('增量刷新：重取请求被拒时退回只追加', async () => {
   for(const fail of ['reject', 'not-json', 'http']){
     const server = {messages: [say('user', '跑个长命令', 1),
       {role:'assistant', ts:2, parts:[{type:'tool', name:'Bash', tool_use_id:'t1', input_data:{command:'sleep 9'}}]}]};
     const b = convBoot(url => {
       if(url === '/sessions/a/messages?limit=100') return pageOf({size:20, total:2, end:2, start:0, messages:server.messages});
-      if(url === '/sessions/a/messages?from=2&limit=500'){
+      if(url === '/sessions/a/messages?from=2&limit=500&reconcile=t1'){
         server.messages.push(say('assistant', 'DONE', 3));
         return pageOf({size:30, total:3, end:3, start:2, messages:[server.messages[2]]});
       }
@@ -4501,7 +4743,7 @@ test('增量刷新：本地最后一条在服务端找不到时退回只追加',
     {role:'assistant', ts:2, parts:[{type:'tool', name:'Bash', tool_use_id:'t1', input_data:{command:'sleep 9'}}]}]};
   const b = convBoot(url => {
     if(url === '/sessions/a/messages?limit=100') return pageOf({size:20, total:2, end:2, start:0, messages:server.messages});
-    if(url === '/sessions/a/messages?from=2&limit=500'){
+    if(url === '/sessions/a/messages?from=2&limit=500&reconcile=t1'){
       server.messages.push(say('assistant', 'DONE', 3));
       return pageOf({size:30, total:3, end:3, start:2, messages:[server.messages[2]]});
     }

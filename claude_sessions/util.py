@@ -10,6 +10,7 @@ import os
 import platform
 import re
 import shutil
+import sys
 import time
 from pathlib import Path
 
@@ -18,6 +19,22 @@ from . import config
 
 def now_ts():
     return time.time()
+
+
+def safe_log(text, *, flush=True):
+    """日志写失败不能打断任务收尾；旧代码页无法显示的字符改用转义。"""
+    out = sys.stdout
+    if out is None:
+        return
+    try:
+        try:
+            print(text, file=out, flush=flush)
+        except UnicodeEncodeError:
+            encoding = getattr(out, "encoding", None) or "ascii"
+            escaped = str(text).encode(encoding, "backslashreplace").decode(encoding)
+            print(escaped, file=out, flush=flush)
+    except (OSError, ValueError, LookupError, AttributeError):
+        pass
 
 
 def clip(s, n=300):
@@ -281,6 +298,11 @@ def message_content(text, images=None):
     """把网页消息整理成 CLI stream-json 的文本/图片 content blocks。"""
     if not isinstance(text, str):
         raise ValueError('body must contain string "text"')
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        # JSON 转义可带入孤立代理码点；在登记任务、启动进程之前拒绝。
+        raise ValueError("消息文本不是有效的 UTF-8") from exc
     images = [] if images is None else images
     if not isinstance(images, list):
         raise ValueError("images 必须是数组")

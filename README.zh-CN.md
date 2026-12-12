@@ -137,17 +137,24 @@ CLAUDE_CONFIG_DIR=/path/to/.claude uv run monitor.py --host 127.0.0.1
 | `GET /interactions` | 获取待处理的权限和提问交互。 |
 | `POST /sessions/<id>/message` | 使用 `{"text":"..."}` 发送或排队一条消息，可附带 `images`。 |
 | `POST /new` | 在项目目录中创建新的一次性会话。 |
-| `POST /hosted` | 创建或恢复常驻托管会话。 |
+| `POST /hosted` | 创建或恢复常驻托管会话；同一会话启动中再次请求返回 409。 |
+| `GET /hosted/list` | 托管进程 JSON 列表，包括最近退出的进程；`GET /hosted` 是网页。 |
+| `GET /usage/stats` | 按天、模型、项目汇总；`warning` 表示历史不可用或旧汇总无法精确对账。 |
+| `GET /file?path=…&download=1` | 下载完整的原始字节，不受文本预览截断限制。 |
 | `GET /sessions/<id>/jobs` | 查看执行中、排队中和最近结束的任务。 |
 | `POST /sessions/<id>/interrupt` | 中断当前托管回合并清空排队消息。 |
 | `POST /sessions/<id>/approval` | 设置 `ask`、`auto`、`full`、`plan` 或 `acceptEdits` 审批模式。 |
 | `POST /sessions/<id>/resume` | 重新托管没跑完的托管回合并发送续跑提示（同会话 5 分钟内最多 3 次）。 |
 | `POST /sessions/<id>/dismiss-interrupted` | 忽略会话的"没跑完的托管回合"标记。 |
-| `POST /sessions/<id>/effort` | 设置托管思考档位：`low`、`medium`、`high` 或 `default`。 |
+| `POST /sessions/<id>/effort` | 设置托管思考档位：`low`、`medium`、`high`、`xhigh`、`max` 或 `default`。 |
 | `GET /jobs/<id>` | 查询发消息任务。 |
-| `GET /healthz` | 健康检查。 |
+| `GET /healthz` | 轮询线程存活状态与最近一次成功扫描时间。 |
 | `GET /projects/starred` | 读取项目星标（含 `revision`）；`POST` `{"cwd":"...","starred":true}` 切换。 |
 | `GET /system` | 获取宿主机 CPU、内存、定时睡眠、推迟睡眠和残留进程状态。 |
+
+客户端可在 `/message` 传 `expected_hosted_id` 指定托管进程，传 `null` 要求一次性执行；不传沿用自动路由。模式不符会返回 409，不会切换执行方式。审批偏好损坏时须先修复文件并重启，再恢复托管。续跑和忽略可带 `started_at` 核对中断记录；历史回填期间不允许续跑。
+
+消息接口的 `generation` 变化时应重取最近页。`reconcile` 可传以逗号分隔的工具 ID（最多 100 个），从 `updates` 获取已合并的工具结果，即使消息总数没有增加。
 
 网页发送框支持选择或粘贴 PNG、JPEG、GIF、WebP 图片，新建、一次性和托管消息均可只发图片。
 API 通过 `images: [{"media_type":"image/png","data":"<纯 base64>"}]` 附件；每次最多 8 张，

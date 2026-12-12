@@ -65,6 +65,10 @@ HTTP_IMAGE_BODY_LIMIT = 28 * 1024 * 1024
 
 # 非托管会话的一次性消息排队上限；超出后返回 429
 REMOTE_QUEUE_LIMIT = 32
+# 保留最近退出的托管进程用于诊断；活动进程不受此限制
+EXITED_HOST_LIMIT = 32
+# 文件持续消失且项目目录仍可访问，才从在线列表移除并归档
+TRANSCRIPT_MISSING_GRACE = 30
 
 # 文件在线预览：文本截断到该字符数（内容模式只读头部字节），图片超限拒绝
 PREVIEW_TEXT_CHARS = 2_000_000

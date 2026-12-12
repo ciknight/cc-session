@@ -13,21 +13,21 @@ import secrets
 import shlex
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import urllib.request
+import weakref
 from collections import Counter, OrderedDict, deque
 from pathlib import Path
 
 from scan_cache import ScanCache
-from session_preferences import (APPROVAL_MODES, ApprovalPreferences, EFFORT_LEVELS,
+from session_preferences import (_atomic_json_dump, APPROVAL_MODES, ApprovalPreferences, EFFORT_LEVELS,
                                  EffortPreferences, ModelPreferences, ProjectStars,
                                  SessionMetadata, UNSET, default_model, effort_args,
                                  model_args, validate_effort, validate_model)
 from cc_switch import CCSwitch
 
-from . import config, liveness, system, usage, util
+from . import config, liveness, system, usage, usage_history, util
 from .util import clip, message_content, message_summary, _arg_present
 from .session import Session
 from .transcript import (AGENT_ID_RE, classify_user_line, TASK_TOOL_USE_ID_RE,
@@ -54,6 +54,7 @@ class Monitor:
         self.sessions = {}           # str(path) -> Session
         self.stale_after = stale_after
         self.webhook = webhook
+        self.shutdown_event = threading.Event()
         # webhook 单 worker 顺序发送：不再每个事件起线程，突发时线程数不受控
         self.webhook_queue = queue.Queue(maxsize=config.WEBHOOK_QUEUE_LIMIT) if webhook else None
         self.webhook_dropped = 0
@@ -71,7 +72,7 @@ class Monitor:
         self.msg_locks_guard = threading.Lock()
         # 每个转录路径一把扫描锁：同一文件的读取与 offset 提交串行化，
         # 但磁盘 I/O 不再占住 mon.lock（慢盘不阻塞 HTTP 与审批）
-        self.scan_locks = {}
+        self.scan_locks = weakref.WeakValueDictionary()  # 持有者与等待者都释放后自动回收
         self.scan_locks_guard = threading.Lock()
         self.lock = threading.Lock()
         self.subscribers = []      # list of queue.Queue
@@ -90,15 +91,25 @@ class Monitor:
         self.new_cwd_busy = set()  # 尚未取得 session id 的新会话目录
         self.hosted = {}           # hosted_id -> Hosted（服务托管的常驻进程）
         self.hosted_by_sid = {}    # session id -> Hosted
+        # 不同 cwd 的配置锁彼此独立，执行者的独占权必须按 sid 预约。
+        self.starting_sids = set()
+        self.changing_approvals = set()
+        self.history_lock = threading.RLock()
+        self.replay = threading.local()   # 只静音当前扫描线程，不能吞掉并发的实时事件
+        self.missing_since = {}
+        self.last_lazy_prune = 0.0
+        self.last_scan_success = None
+        self.scan_thread = None
+        self.maintenance_wakeup = threading.Event()
         # 正在执行的托管回合登记表：服务被杀后重启，表里残留的就是"没跑完"的回合
         self.turn_ledger = TurnLedger(config.CLAUDE_DIR / "claude-sessions" / "hosted-turns.json")
         self.resume_attempts = {}  # sid -> [续跑时刻…]：限流用，内存态、不跨重启
         if self.turn_ledger.error:
-            print(f"[hosted] {self.turn_ledger.error}", flush=True)
+            util.safe_log(f"[hosted] {self.turn_ledger.error}", flush=True)
         else:
             unfinished = len(self.turn_ledger.all())
             if unfinished:
-                print(f"[hosted] 上次运行有 {unfinished} 个托管回合没跑完", flush=True)
+                util.safe_log(f"[hosted] 上次运行有 {unfinished} 个托管回合没跑完", flush=True)
         self.preferences = ModelPreferences(config.CLAUDE_DIR / "claude-sessions" / "preferences.json")
         self.approvals = ApprovalPreferences(config.CLAUDE_DIR / "claude-sessions" / "approvals.json")
         self.efforts = EffortPreferences(config.CLAUDE_DIR / "claude-sessions" / "efforts.json")
@@ -132,13 +143,13 @@ class Monitor:
         self._unarchived_usage = {}
         # 本次运行是否已经检查过"转录被清理"的缓存条目（只在首轮扫描结束后做一次）
         self._usage_archive_checked = False
-        self.shutdown_event = threading.Event()
         # 定时睡眠：内存态 threading.Timer，服务重启不恢复
         self.sleep_timer_lock = threading.Lock()
         self.sleep_timer = None
         self.sleep_timer_deadline = None
         # 干活时推迟睡眠：仅跟随 working 状态持有，进程退出自动失效；
         # 开关本身持久化，默认关
+        self.power_lock = threading.Lock()
         self.keep_awake = self._load_keep_awake_pref()
         self.awake_held = False
         self.last_awake_check = 0.0
@@ -155,34 +166,30 @@ class Monitor:
     def _load_keep_awake_pref(self):
         try:
             data = json.loads(self._keep_awake_pref_path().read_text(encoding="utf-8"))
-            return bool(data.get("keep_awake"))
+            return isinstance(data, dict) and data.get("keep_awake") is True
         except (OSError, ValueError):
             return False
 
     def set_keep_awake(self, enabled):
-        """开关「有会话工作时阻止系统自动睡眠」；立即按当前状态评估一次。"""
+        """开关「有会话工作时阻止系统自动睡眠」；唤醒轮询线程重新评估。"""
         if enabled and not system.keep_awake_supported():
             return 400, {"error": "当前平台不支持推迟睡眠"}
-        self.keep_awake = bool(enabled)
-        path = self._keep_awake_pref_path()
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix(".tmp")
-            tmp.write_text(json.dumps({"keep_awake": self.keep_awake}), encoding="utf-8")
-            os.replace(tmp, path)
-        except OSError as e:
-            print(f"[system] 保存推迟睡眠开关失败: {e}", flush=True)
-        self._apply_keep_awake()
-        return 200, {"keep_awake": self.keep_awake, "awake_held": self.awake_held}
+        with self.power_lock:
+            self.keep_awake = bool(enabled)
+            try:
+                _atomic_json_dump(self._keep_awake_pref_path(), {"keep_awake": self.keep_awake}, "power-")
+            except OSError as e:
+                util.safe_log(f"[system] 保存推迟睡眠开关失败: {e}")
+            # Win32 的执行状态属于调用线程；HTTP 线程只能通知，不直接设置或解除。
+            self.maintenance_wakeup.set()
+            return 200, {"keep_awake": self.keep_awake, "awake_held": self.awake_held}
 
     def _keep_awake_needed(self):
         if not self.keep_awake:
             return False
-        now = util.now_ts()
         with self.lock:
-            return any(s.state == "working" and s.last_event_ts
-                       and now - s.last_event_ts <= self.stale_after
-                       for s in self.unique_sessions())
+            return any((s.state == "working" or s.active_agents) and s.last_event_ts
+                       and not s._is_stale(self.stale_after) for s in self.unique_sessions())
 
     def _apply_keep_awake(self):
         needed = self._keep_awake_needed()
@@ -191,9 +198,9 @@ class Monitor:
         try:
             system.set_keep_awake(needed)
             self.awake_held = needed
-            print(f"[system] 推迟睡眠 {'开启（有会话工作中）' if needed else '解除'}", flush=True)
+            util.safe_log(f"[system] 推迟睡眠 {'开启（有会话工作中）' if needed else '解除'}", flush=True)
         except (OSError, system.SystemInfoUnavailable) as e:
-            print(f"[system] 推迟睡眠设置失败: {e}", flush=True)
+            util.safe_log(f"[system] 推迟睡眠设置失败: {e}", flush=True)
 
     def with_metadata(self, summary):
         """仅装饰公开投影，不修改 Session/title/扫描缓存。"""
@@ -246,7 +253,7 @@ class Monitor:
         try:
             system.spawn_power("sleep")
         except (OSError, ValueError) as e:
-            print(f"[system] 定时睡眠执行失败：{e}", flush=True)
+            util.safe_log(f"[system] 定时睡眠执行失败：{e}", flush=True)
 
     def by_sid(self, sid):
         """按 session id 查找；同名取最近活跃的一个。"""
@@ -315,7 +322,8 @@ class Monitor:
         self.preferences.set(sid, model)
         return model
 
-    def send_message(self, sid, text, force=False, model=UNSET, images=None):
+    def send_message(self, sid, text, force=False, model=UNSET, images=None,
+                     expected_hosted_id=UNSET):
         try:
             content = message_content(text, images)
         except ValueError as e:
@@ -323,6 +331,8 @@ class Monitor:
         # 子代理默认懒加载；这里补加载以保留“只读、拒绝发送”的 400 语义
         self.ensure_subagent(sid)
         with self.lock:
+            if sid in self.starting_sids or sid in self.changing_approvals:
+                return 409, {"error": "托管或审批模式正在变更，请稍后重试"}
             h = self.hosted_by_sid.get(sid)
             sess = self.by_sid(sid)
         cwd = h.cwd if h and h.status != "exited" else sess.cwd if sess else None
@@ -333,18 +343,27 @@ class Monitor:
         if not cwd or not os.path.isdir(cwd):
             return 400, {"error": f"session cwd unavailable: {cwd}"}
         with self.cc_switch.operation(cwd):
-            return self._send_message_locked(sid, content, force, model)
+            return self._send_message_locked(sid, content, force, model, expected_hosted_id)
 
-    def _send_message_locked(self, sid, text, force=False, model=UNSET):
+    def _send_message_locked(self, sid, text, force=False, model=UNSET,
+                             expected_hosted_id=UNSET):
         """给会话发消息；model 是该会话后续发送的模型覆盖。"""
         try:
             selected = validate_model(self.preferences.get(sid) if model is UNSET else model)
         except ValueError as e:
             return 400, {"error": str(e)}
-        h = self.hosted_by_sid.get(sid)
+        with self.lock:
+            if sid in self.starting_sids or sid in self.changing_approvals:
+                return 409, {"error": "托管或审批模式正在变更，请稍后重试"}
+            h = self.hosted_by_sid.get(sid)
+            if expected_hosted_id is not UNSET:
+                actual = h.hid if h and h.alive() else None
+                if actual != expected_hosted_id:
+                    return 409, {"error": "托管状态已变化，请刷新确认后再发送"}
         if h and h.needs_rehost and h.status != "exited":
             return 409, {"error": "项目 local 配置已更改；请退出托管后重新托管以加载新配置"}
-        if h and h.status != "exited" and (h.alive() or h.control_failed or h.stopping):
+        if h and ((expected_hosted_id is not UNSET and expected_hosted_id is not None)
+                  or (h.status != "exited" and (h.alive() or h.control_failed or h.stopping))):
             try:
                 if model is not UNSET:
                     self.preferences.set(sid, selected)
@@ -365,7 +384,11 @@ class Monitor:
         job = self._new_job(sid, text, selected)
         with self.lock:
             queued = sid in self.busy
-            if queued and len(self.remote_queues.get(sid, ())) >= config.REMOTE_QUEUE_LIMIT:
+            # 在占用 busy 的同一临界区复核：检查目录/保存偏好期间可能已启动托管。
+            owner = self.hosted_by_sid.get(sid)
+            if sid in self.starting_sids or (owner and owner.status != "exited"):
+                error, code = "托管状态已变化，请刷新确认后再发送", 409
+            elif queued and len(self.remote_queues.get(sid, ())) >= config.REMOTE_QUEUE_LIMIT:
                 error, code = "remote message queue is full", 429
             elif not queued and sess.summary(self.stale_after)["state"] == "working" and not force:
                 error, code = "session is working; retry when idle, or pass force=true", 409
@@ -387,36 +410,41 @@ class Monitor:
         return 202, {"job_id": job["id"], "status": status}
 
     def _run_job(self, sess, job, text, selected_model=None):
-        self.emit(sess, "remote_message_sent", {"job": job["id"], "text": job["text"]})
-        cmd = [self.claude_bin, "-p", f"--resume={sess.id}", "--output-format", "json"]
-        cmd += model_args(self.claude_args, selected_model)
-        print(f"[msg] job {job['id']} 会话 {sess.id} 开始: {job['text']}", flush=True)
-        self._exec(job, cmd, sess.cwd, text)
-        with self.lock:
-            completed = self._job_public(job)
-        print(f"[msg] job {completed['id']} {completed['status']}"
-              + (f": {completed['error']}" if completed["error"] else f" {clip(completed['result'] or '', 120)}"), flush=True)
-        self.emit(sess, "remote_message_done", {"job": completed["id"], "status": completed["status"],
-                                                "error": completed["error"],
-                                                "result": clip(completed["result"] or "", 300)})
-        next_item = None
-        with self.lock:
-            pending = self.remote_queues.get(sess.id)
-            if pending:
-                next_item = pending.popleft()
-                next_item[0]["status"] = "running"
-                if not pending:
-                    self.remote_queues.pop(sess.id, None)
-            else:
-                self.busy.discard(sess.id)
-        with self.lock:
-            if job.get("finished_at") is not None:
-                self._register_terminal_locked(job)  # 兼容替换 _exec 的本地执行器
-        self.queue_changed(sess.id)
-        if next_item:
-            next_job, next_text, next_model = next_item
-            threading.Thread(target=self._run_job,
-                             args=(sess, next_job, next_text, next_model), daemon=True).start()
+        # 一个线程顺序消费这一批，出错也不能把后面的消息永久留在队列里。
+        while True:
+            try:
+                self.emit(sess, "remote_message_sent", {"job": job["id"], "text": job["text"]})
+                cmd = [self.claude_bin, "-p", f"--resume={sess.id}", "--output-format", "json"]
+                cmd += model_args(self.claude_args, selected_model)
+                util.safe_log(f"[msg] job {job['id']} 会话 {sess.id} 开始")
+                self._exec(job, cmd, sess.cwd, text)
+            except Exception as exc:
+                with self.lock:
+                    self._terminal_job_locked(job, "failed", error=str(exc))
+            finally:
+                with self.lock:
+                    if job.get("finished_at") is not None:
+                        self._register_terminal_locked(job)  # 兼容替换 _exec 的本地执行器
+                    completed = self._job_public(job)
+                    pending = self.remote_queues.get(sess.id)
+                    next_item = pending.popleft() if pending else None
+                    if not pending:
+                        self.remote_queues.pop(sess.id, None)
+                    if next_item:
+                        next_item[0]["status"] = "running"
+                    else:
+                        self.busy.discard(sess.id)
+            try:
+                util.safe_log(f"[msg] job {completed['id']} {completed['status']}")
+                self.emit(sess, "remote_message_done", {
+                    "job": completed["id"], "status": completed["status"], "error": completed["error"],
+                    "result": clip(completed["result"] or "", 300)})
+                self.queue_changed(sess.id)
+            except Exception as exc:
+                util.safe_log(f"[msg] 任务通知失败: {exc}")
+            if not next_item:
+                return
+            job, text, selected_model = next_item
 
     def _exec(self, job, cmd, cwd, text):
         """同步跑一轮；结果先存局部，最终在 owner 锁下一次提交。"""
@@ -517,7 +545,7 @@ class Monitor:
         try:
             cmd = [self.claude_bin, "-p", "--output-format", "json"]
             cmd += model_args(self.claude_args, selected_model)
-            print(f"[msg] job {job['id']} 新会话 (cwd={cwd}) 开始: {job['text']}", flush=True)
+            util.safe_log(f"[msg] job {job['id']} 新会话 (cwd={cwd}) 开始")
             self._exec(job, cmd, cwd, text)
             sid = job.get("result_session_id")
             if sid and selected_model is not None:
@@ -526,8 +554,11 @@ class Monitor:
                 except ValueError as e:
                     with self.lock:
                         job["preference_error"] = str(e)
-            print(f"[msg] job {job['id']} {job['status']} 新会话={sid}"
+            util.safe_log(f"[msg] job {job['id']} {job['status']} 新会话={sid}"
                   + (f": {job['error']}" if job["error"] else ""), flush=True)
+        except Exception as exc:
+            with self.lock:
+                self._terminal_job_locked(job, "failed", error=str(exc))
         finally:
             if cwd_key:
                 with self.lock:
@@ -657,17 +688,44 @@ class Monitor:
             content = message_content(text, images)
         except ValueError as e:
             return 400, {"error": str(e)}
-        # 子代理默认懒加载；补加载以保留“只读、拒绝托管”的 400 语义
+        if resume_id is not None and (not isinstance(resume_id, str) or not resume_id):
+            return 400, {"error": "resume_id 必须是非空字符串"}
         if resume_id:
             self.ensure_subagent(resume_id)
-        with self.lock:
-            sess = self.by_sid(resume_id) if resume_id else None
-        target = cwd or (sess.cwd if sess else None)
-        if not isinstance(target, str) or not target or not os.path.isdir(target):
-            return 400, {"error": f"cwd unavailable: {target}"}
-        with self.cc_switch.operation(target):
-            return self._host_session_locked(cwd, resume_id, content, force, model,
-                                             approval, effort, resume_source=resume_source)
+            with self.lock:
+                sess = self.by_sid(resume_id)
+                if not sess:
+                    return 404, {"error": "session not found"}
+                if sess.is_subagent:
+                    return 400, {"error": "子代理会话只读，不能托管"}
+                if resume_id in self.starting_sids or resume_id in self.busy:
+                    return 409, {"error": "会话正在启动托管或执行一次性消息"}
+                if self.approvals.error:
+                    return 503, {"error": self.approvals.error}
+                saved = self.approvals.get(resume_id, None)
+                if resume_id in self.changing_approvals or (
+                        approval in APPROVAL_MODES and saved is not None and approval != saved):
+                    return 409, {"error": "审批模式已变化，请刷新确认后再托管"}
+                if resume_source and (not self.interrupted_info(sess) or not self.turn_ledger.discard(
+                        resume_id, expected=resume_source["rec"])):
+                    return 409, {"error": "中断记录已变化，请刷新后重试"}
+                self.starting_sids.add(resume_id)
+                cwd = cwd or sess.cwd
+        started = False
+        try:
+            if not isinstance(cwd, str) or not cwd or not os.path.isdir(cwd):
+                return 400, {"error": f"cwd unavailable: {cwd}"}
+            with self.cc_switch.operation(cwd):
+                code, result = self._host_session_locked(cwd, resume_id, content, force, model,
+                                                         approval, effort, resume_source=resume_source)
+                started = code == 202
+                return code, result
+        finally:
+            if resume_id:
+                with self.lock:
+                    if resume_source and not started:
+                        self.turn_ledger.restore_if_absent(resume_id, resume_source["rec"])
+                    self.starting_sids.discard(resume_id)
 
     def _host_session_locked(self, cwd, resume_id, text, force=False, model=UNSET,
                              approval=None, effort=UNSET, resume_source=None):
@@ -734,7 +792,7 @@ class Monitor:
             if resume_id:
                 self.hosted_by_sid[resume_id] = h
         resp["hosted_id"] = h.hid
-        print(f"[hosted] {h.hid} 启动 (cwd={cwd}, resume={resume_id or '新会话'})", flush=True)
+        util.safe_log(f"[hosted] {h.hid} 启动 (cwd={cwd}, resume={resume_id or '新会话'})", flush=True)
         return code, resp
 
     # ---------- 没跑完的托管回合 ----------
@@ -747,6 +805,9 @@ class Monitor:
         列表与快照每次轮询都会调用：进程还活着时记录必须原样留着——那就是
         正在执行的这一轮，销掉它，服务随后被杀时就认不出来了。
         """
+        if ((self.scan_thread and not self.first_scan_done) or sess.backfilling or sess.scan_baseline
+                or sess.id in self.starting_sids or sess.id in self.busy):
+            return None
         rec = self.turn_ledger.get(sess.id)
         if not rec:
             return None
@@ -759,12 +820,12 @@ class Monitor:
         # 命令行不写前者）。被硬杀后残留的命令行会把正在跑的这一轮做完
         finished_at = max(sess.last_turn_end_ts or 0, sess.last_end_turn_ts or 0)
         if (finished_at or 0) >= rec["started_at"]:
-            self.turn_ledger.discard(sess.id)
+            self.turn_ledger.discard(sess.id, expected=rec)
             return None
         return {"started_at": rec["started_at"], "prompt": rec["prompt"], "approval": rec["approval"],
                 "effort": rec["effort"], "model": rec["model"]}
 
-    def resume_interrupted(self, sid):
+    def resume_interrupted(self, sid, started_at=UNSET):
         """重新托管被打断的会话并发续跑提示；按会话保存的模型、审批档、思考档来。
 
         返回 (code, resp)：404 会话不存在；409 没有被打断的回合；429 限流；
@@ -776,7 +837,9 @@ class Monitor:
             sess = self.by_sid(sid)
             if not sess:
                 return 404, {"error": "session not found"}
-            if not self.interrupted_info(sess):
+            rec = self.turn_ledger.get(sid)
+            if (not rec or not self.interrupted_info(sess)
+                    or (started_at is not UNSET and rec["started_at"] != started_at)):
                 return 409, {"error": "该会话没有被中断的托管回合"}
             now = util.now_ts()
             recent = [t for t in self.resume_attempts.get(sid, [])
@@ -784,24 +847,16 @@ class Monitor:
             if len(recent) >= RESUME_MAX_ATTEMPTS:
                 return 429, {"error": f"{RESUME_WINDOW_SECONDS // 60} 分钟内最多续跑 "
                                       f"{RESUME_MAX_ATTEMPTS} 次，稍后再试"}
-            rec = self.turn_ledger.get(sid)
             self.resume_attempts[sid] = recent + [now]
-            self.turn_ledger.discard(sid)      # 先销掉：新进程一开始执行就会登记新的回合
+            # 等到 host_session 成功预约此 sid 时再按身份销账。
             # 审批档优先用会话保存的；没保存过就沿用被打断那一轮实际在用的——
             # 回落成默认的"全部允许"等于悄悄放宽权限
             approval = self.approvals.get(sid, None)
             if approval is None and rec.get("approval") in APPROVAL_MODES:
                 approval = rec["approval"]
-        try:
-            code, resp = self.host_session(rec["cwd"], sid, RESUME_PROMPT, force=True,
-                                           approval=approval,
-                                           resume_source={"sid": sid, "rec": rec})
-        except Exception:
-            self.turn_ledger.begin(sid, rec)   # 启动过程本身抛了错：同样把记录放回去
-            raise
-        if code != 202:
-            self.turn_ledger.begin(sid, rec)   # 没续上：记录放回去，横幅还在
-        elif approval is not None and self.approvals.get(sid, None) is None:
+        code, resp = self.host_session(rec["cwd"], sid, RESUME_PROMPT, force=True,
+                                       approval=approval, resume_source={"sid": sid, "rec": rec})
+        if code == 202 and approval is not None and self.approvals.get(sid, None) is None:
             # 审批档来自登记而不是偏好：记下来，下拉显示的才是续跑真正在用的那一档
             try:
                 self.approvals.bind(sid, approval)
@@ -809,11 +864,14 @@ class Monitor:
                 pass
         return code, resp
 
-    def dismiss_interrupted(self, sid):
-        """用户点"忽略"：销掉记录。只看登记表，不查会话。"""
-        if self.turn_ledger.discard(sid):
-            return 200, {"ok": True}
-        return 409, {"error": "该会话没有被中断的托管回合"}
+    def dismiss_interrupted(self, sid, started_at=UNSET):
+        with self.lock:
+            sess = self.by_sid(sid)
+            rec = self.turn_ledger.get(sid)
+            if (sess and rec and (started_at is UNSET or rec["started_at"] == started_at)
+                    and self.interrupted_info(sess) and self.turn_ledger.discard(sid, expected=rec)):
+                return 200, {"ok": True}
+        return 409, {"error": "该会话没有匹配的中断回合，请刷新后重试"}
 
     def _prune_turn_ledger(self):
         """清掉认不出归属的回合记录（转录已被清理、进程刚起就没了）：没人能再续跑它，
@@ -831,11 +889,10 @@ class Monitor:
                 hosted = self.hosted_by_sid.get(sid)
                 if hosted and hosted.alive():
                     continue
-                stale.append(sid)
-            for sid in stale:
-                self.turn_ledger.discard(sid)
+                if sid not in self.starting_sids and self.turn_ledger.discard(sid, expected=rec):
+                    stale.append(sid)
         if stale:
-            print(f"[hosted] 清掉 {len(stale)} 条认不出归属的回合记录（转录已不在）", flush=True)
+            util.safe_log(f"[hosted] 清掉 {len(stale)} 条认不出归属的回合记录（转录已不在）", flush=True)
 
     # ---------- 权限审批 ----------
     def hook_command(self):
@@ -873,13 +930,42 @@ class Monitor:
             return 409, {"error": "fast 仅托管会话支持"}
         return h.set_fast(on)
 
+    def _preference_target(self, sid):
+        self.ensure_subagent(sid)
+        with self.lock:
+            sess = self.by_sid(sid)
+            h = self.hosted_by_sid.get(sid)
+            if sid in self.starting_sids:
+                return None, (409, {"error": "正在启动托管，请刷新后重试"})
+            if not sess and not (h and h.alive()):
+                return None, (404, {"error": "session not found"})
+            if sess and sess.is_subagent:
+                return None, (400, {"error": "子代理会话只读，不能修改偏好"})
+            return h, None
+
     def set_approval(self, sid, mode):
         """先切换活动托管进程，成功后再持久化，避免失败时磁盘与内存不一致。"""
         if mode not in APPROVAL_MODES:
             return 400, {"error": "approval 必须是 ask / auto / full / plan / acceptEdits"}
         with self.lock:
-            h = self.hosted_by_sid.get(sid)
+            if sid in self.changing_approvals or sid in self.starting_sids:
+                return 409, {"error": "托管或审批模式正在变更，请稍后重试"}
+            self.changing_approvals.add(sid)
+        try:
+            return self._change_approval(sid, mode)
+        finally:
+            with self.lock:
+                self.changing_approvals.discard(sid)
+
+    def _change_approval(self, sid, mode):
+        h, error = self._preference_target(sid)
+        if error:
+            return error
+        if self.approvals.error:
+            return 503, {"error": self.approvals.error}
+        previous = None
         if h and h.alive():
+            previous = getattr(h, "approval", None)
             try:
                 h.set_approval(mode)
             except (RuntimeError, TimeoutError) as e:
@@ -887,6 +973,11 @@ class Monitor:
         try:
             self.approvals.set(sid, mode)
         except ValueError as e:
+            if previous and previous != mode and h.alive() and h.approval == mode:
+                try:
+                    h.set_approval(previous)
+                except (RuntimeError, TimeoutError):
+                    return 500, {"error": f"{e}；实时档位无法恢复，请重新核对托管状态"}
             return 500, {"error": str(e)}
         return 200, {"approval": mode}
 
@@ -896,8 +987,9 @@ class Monitor:
             normalized = validate_effort(level)
         except ValueError as e:
             return 400, {"error": str(e)}
-        with self.lock:
-            h = self.hosted_by_sid.get(sid)
+        h, error = self._preference_target(sid)
+        if error:
+            return error
         warning = None
         if h and h.alive():
             try:
@@ -960,24 +1052,27 @@ class Monitor:
             return self.event_seq
 
     def emit(self, sess, kind, data, transient=False):
-        if not self.first_scan_done:   # 首次扫描只回放历史状态，不推送
+        if not self.first_scan_done or getattr(self.replay, "active", False):
             return
-        ev = {"ts": util.now_ts(), "seq": self.next_seq(),
-              "session": sess.id if sess else None, "type": kind, "data": data}
-        if not transient and sess is not None:
-            sess.recent.append(ev)
-        for q in list(self.subscribers):
-            try:
-                q.put_nowait(ev)
-            except queue.Full:
-                # 不再静默丢事件：客户端无法察觉缺口，看板会悄悄过期。
-                # 标记溢出让 SSE 循环断开连接，客户端重连后走 snapshot 全量对账
-                q.overflowed = True
-        if self.webhook and not transient:
-            try:
-                self.webhook_queue.put_nowait(ev)
-            except queue.Full:
-                self._note_webhook_drop()
+        # 序号分配、非阻塞入队不可分割，避免不同线程把较小序号投到后面。
+        with self.event_lock:
+            self.event_seq += 1
+            ev = {"ts": util.now_ts(), "seq": self.event_seq,
+                  "session": sess.id if sess else None, "type": kind, "data": data}
+            if not transient and sess is not None:
+                sess.recent.append(ev)
+            for q in list(self.subscribers):
+                try:
+                    q.put_nowait(ev)
+                except queue.Full:
+                    # 不再静默丢事件：客户端无法察觉缺口，看板会悄悄过期。
+                    # 标记溢出让 SSE 循环断开连接，客户端重连后走 snapshot 全量对账
+                    q.overflowed = True
+            if self.webhook and not transient:
+                try:
+                    self.webhook_queue.put_nowait(ev)
+                except queue.Full:
+                    self._note_webhook_drop()
 
     def _note_webhook_drop(self):
         """队列满时丢弃新事件；计数限频打印，避免日志刷屏。"""
@@ -986,7 +1081,7 @@ class Monitor:
         if now - self.webhook_dropped_logged > 60:
             dropped = self.webhook_dropped
             self.webhook_dropped_logged = now
-            print(f"[webhook] 队列已满，累计丢弃 {dropped} 个事件", flush=True)
+            util.safe_log(f"[webhook] 队列已满，累计丢弃 {dropped} 个事件", flush=True)
 
     def _webhook_worker(self):
         while True:
@@ -1008,7 +1103,7 @@ class Monitor:
             )
             urllib.request.urlopen(req, timeout=5).read()
         except Exception as e:
-            print(f"[webhook] 失败: {e}")
+            util.safe_log(f"[webhook] 失败: {e}")
 
     # ---------- 解析一行转录 ----------
     def _set_working(self, sess):
@@ -1019,6 +1114,8 @@ class Monitor:
             return
         sess.state = "idle"
         sess.activity = None
+        if sess.is_subagent:
+            return  # 独立子代理的正常结束不应伪装成父会话的新回复
         # 回合时长近似为最后用户输入到回合结束；供前端过滤短回合通知。
         # api_error 让前端区分"正常完成"和"重试耗尽后的错误收尾"，
         # 后者不能立刻清掉刚显示的错误横幅。
@@ -1046,6 +1143,8 @@ class Monitor:
         判断“新回复”，不能把一次失败当成新回复。后台异步子代理不随回合结束收敛。"""
         if mark_turn_end:
             sess.last_turn_end_ts = ts_epoch or util.now_ts()
+            if sess.state != "idle" or not sess.last_reply_ts:
+                sess.last_reply_ts = sess.last_turn_end_ts
         # 权威结束标记：清掉可能因中断而没有结果的 tool id
         sess.pending_tools.clear()
         # 中断的 Agent 调用不会再有 tool_result：运行中的子代理条目一并收尾，
@@ -1082,7 +1181,7 @@ class Monitor:
             records = liveness.read_cli_sessions()
         except Exception as e:      # 探测失败不能影响扫描
             records = {}
-            print(f"[liveness] 读取 CLI 会话注册表失败: {e}", flush=True)
+            util.safe_log(f"[liveness] 读取 CLI 会话注册表失败: {e}", flush=True)
         live_ids = set(records)
         with self.lock:
             # 本服务自己发起的一次性远程任务不在 CLI 注册表里：
@@ -1103,7 +1202,10 @@ class Monitor:
             obj = json.loads(line)
         except json.JSONDecodeError:
             return
-        sess.cwd = obj.get("cwd") or sess.cwd
+        if not isinstance(obj, dict):
+            return
+        if isinstance(obj.get("cwd"), str) and obj["cwd"]:
+            sess.cwd = obj["cwd"]
         if obj.get("gitBranch"):
             sess.git_branch = obj["gitBranch"]
         if obj.get("version"):
@@ -1116,7 +1218,7 @@ class Monitor:
             if sess.first_ts is None or ts_epoch < sess.first_ts:
                 sess.first_ts = ts_epoch
             sess.last_event_ts = max(sess.last_event_ts, ts_epoch)
-        elif self.first_scan_done:
+        elif self.first_scan_done and not getattr(self.replay, "active", False):
             sess.last_event_ts = util.now_ts()
         typ = obj.get("type")
 
@@ -1131,10 +1233,10 @@ class Monitor:
                 sess.title = sess.custom_title or sess.ai_title or sess.title
             return
         if typ == "system":
+            if obj.get("isSidechain") and not sess.is_subagent:
+                return
             subtype = obj.get("subtype")
             if subtype == "turn_duration":
-                if obj.get("isSidechain"):
-                    return
                 sess.saw_turn_duration = True
                 self._end_turn(sess, ts_epoch, clear_api_error=True)
             elif subtype == "compact_boundary":
@@ -1176,7 +1278,7 @@ class Monitor:
                 return
             for b in blocks:
                 if isinstance(b, dict) and b.get("type") == "tool_result":
-                    self._on_tool_result(sess, b, obj.get("toolUseResult"), sidechain)
+                    self._on_tool_result(sess, b, obj.get("toolUseResult"), sidechain and not sess.is_subagent)
             if kind == "system" and any(
                     (b.get("text") or "").lstrip().startswith("<task-notification>")
                     for b in blocks if isinstance(b, dict)):
@@ -1233,7 +1335,7 @@ class Monitor:
                     sess.pending_tools.clear()
                 # 主转录里夹带的 sidechain 错误属于子代理，不影响主会话
                 return
-            if not sidechain:
+            if not sidechain or sess.is_subagent:
                 model = msg.get("model")
                 # <synthetic> 是错误/占位消息的模型名，不能覆盖真实模型
                 if isinstance(model, str) and model and not model.startswith("<synthetic"):
@@ -1241,27 +1343,33 @@ class Monitor:
             # 上下文 token 沿用去重时清洗过的数值：类型异常的用量当 0，不让这一行中途抛错
             values = self._count_usage(sess, obj, sidechain, ts_epoch)
             ctx = sum(values) if values else 0
-            if ctx > 0 and not sidechain:
+            if ctx > 0 and (not sidechain or sess.is_subagent):
                 sess.context_tokens = ctx
             blocks = content if isinstance(content, list) else []
             for b in blocks:
                 if not isinstance(b, dict):
                     continue
-                if b.get("type") == "text" and b.get("text") and not sidechain:
+                if b.get("type") == "text" and b.get("text") and (not sidechain or sess.is_subagent):
                     sess.last_assistant = clip(b["text"])
                     sess.last_api_error = None   # 重试成功，已有正常输出
                     self._set_activity(sess, "output", "模型输出中")
                     self.emit(sess, "assistant_message", {"text": sess.last_assistant})
                 elif b.get("type") == "tool_use":
-                    self._on_tool_use(sess, b, sidechain)
-            if sidechain:
+                    self._on_tool_use(sess, b, sidechain and not sess.is_subagent)
+            if sidechain and not sess.is_subagent:
                 # 子代理（sidechain）在跑：即使它本回合 end_turn，主对话仍在等它的结果
                 self._set_working(sess)
             elif msg.get("stop_reason") == "end_turn" and not sess.pending_tools:
                 # 助手正常收尾。没见过 turn_duration 的会话（托管/SDK 模式的命令行不写它）
                 # 以这条消息为准判定回合结束
                 sess.last_end_turn_ts = ts_epoch or util.now_ts()
-                if not sess.saw_turn_duration:
+                # 终端历史不决定本轮是否为 SDK；托管从不补写 turn_duration。
+                h = self.hosted_by_sid.get(sess.id)
+                sdk = (obj.get("entrypoint") == "sdk-cli" or sess.id in self.busy
+                       or (h and h.started_at <= sess.last_end_turn_ts
+                           and (h.exited_at is None or sess.last_end_turn_ts <= h.exited_at)))
+                if not sess.saw_turn_duration or sess.is_subagent or sdk:
+                    sess.last_reply_ts = sess.last_end_turn_ts
                     self._set_idle(sess)
 
     def _count_usage(self, sess, obj, sidechain, ts_epoch=None):
@@ -1324,12 +1432,11 @@ class Monitor:
             # 直接引用会让已入队/入 recent 的 start 事件也变成最终状态
             self.emit(sess, "subagent_start", dict(sub))
         elif name == "TaskCreate":
-            sess.pending_create[tid] = inp.get("subject", "")
             sess.task_seq += 1
             task_id = str(sess.task_seq)  # Claude Code 任务 id 从 1 递增；若有 tasks 目录会被覆盖校正
             sess.tasks[task_id] = {"id": task_id, "subject": inp.get("subject", ""),
                                    "description": inp.get("description", ""), "status": "pending"}
-            self.emit(sess, "task_created", sess.tasks[task_id])
+            self.emit(sess, "task_created", dict(sess.tasks[task_id]))
         elif name == "TaskUpdate":
             task = sess.tasks.get(str(inp.get("taskId")))
             if task is not None:
@@ -1399,9 +1506,9 @@ class Monitor:
             self.scan_cache = ScanCache(config.CLAUDE_DIR / "claude-sessions" / "scan-cache.json")
             self.scan_cache_entries = self.scan_cache.load()
             if self.scan_cache.error:
-                print(f"[scan-cache] {self.scan_cache.error}", flush=True)
+                util.safe_log(f"[scan-cache] {self.scan_cache.error}", flush=True)
             else:
-                print(f"[scan-cache] 已加载 {len(self.scan_cache_entries)} 个会话状态", flush=True)
+                util.safe_log(f"[scan-cache] 已加载 {len(self.scan_cache_entries)} 个会话状态", flush=True)
         return self.scan_cache_entries
 
     def _archive_cleaned_transcripts(self):
@@ -1490,40 +1597,46 @@ class Monitor:
         """
         key = str(path)
         try:
-            size = path.stat().st_size
+            stat = path.stat()
         except OSError:
             return
+        size = stat.st_size
+        stamp = (getattr(stat, "st_dev", None), getattr(stat, "st_ino", None),
+                 getattr(stat, "st_mtime_ns", None), size)
         with self.lock:
             sess = self.sessions.get(key)
-        if sess is None:
-            entry = (self.scan_cache_entries or {}).get(key)
-            if entry and size < entry["offset"]:
-                # 缓存比当前文件还长（截断，常见于清空文件）：丢弃缓存并标记落盘
+        old = sess.file_stamp if sess else None
+        rewritten = bool(sess and size < sess.offset)
+        if old and stamp != old and sess.offset:
+            # 原地等长替换、文件轮换、或在两次采样之间截断并重新长到旧 offset 以上。
+            rewritten = rewritten or old[:2] != stamp[:2] or size <= old[3]
+            if not rewritten:
+                tail = self._read_tail(path, sess.offset)
+                if tail is None:
+                    return
+                rewritten = tail != sess.tail_sample
+        if sess is None or rewritten:
+            if rewritten:
                 sess = self._new_session(sid, path, parent_id, is_subagent)
-                with self.lock:
-                    self.sessions[key] = sess
-                    self.emit(sess, "session_discovered", {"path": str(path)})
-                    self.cache_dirty = True
             else:
-                # 缓存命中校验（尾部读取）是磁盘 I/O：在锁外构造 Session
                 sess = self._restore_or_new(path, sid, parent_id, is_subagent, size)
-                with self.lock:
-                    self.sessions[key] = sess
+            # 按文件启动时的字节边界静音，不影响回填过程中追加的实时行。
+            if not self.first_scan_done or rewritten or is_subagent:
+                sess.replay_until = size
+            sess.backfilling = size > sess.offset or b"\n" in sess.buf
+            with self.lock:
+                self.sessions[key] = sess
+                if rewritten or (not sess.offset and key in self.scan_cache_entries):
+                    self.cache_dirty = True
+                if not rewritten:
                     self.emit(sess, "session_discovered", {"path": str(path)})
-                if sess.usage_v != config.USAGE_VERSION:
-                    # 旧缓存条目的用量是按行累计的虚高值：只重算缓存 offset 之前的部分，
-                    # 之后的新行已由新口径解析；截断分支走不到这里（新会话直接是新版本）
-                    self._schedule_usage_recount(sess, entry["offset"])
-        with self.lock:
-            if size < sess.offset:
-                # 文件被截断/重写：丢弃全部派生状态，避免二次累计
-                sess = self.sessions[key] = self._new_session(
-                    sid, path, parent_id, is_subagent)
-                self.cache_dirty = True
-            # buf 里可能还有上一轮因行数预算未解析的整行：文件没有增长时也要继续消化
-            unchanged = size == sess.offset and not sess.buf
-            offset = sess.offset
-            buffered = len(sess.buf)
+            if sess.usage_v != config.USAGE_VERSION:
+                # offset 是已读位置，buf 中的整行尚未计入旧统计。
+                self._schedule_usage_recount(sess, max(0, sess.offset - len(sess.buf)))
+        sess.file_stamp = stamp
+        offset = sess.offset
+        buffered = len(sess.buf)
+        unchanged = size == offset and b"\n" not in sess.buf
         if unchanged:
             # 父转录没有新增：子代理目录按节奏看一次
             self._follow_agent_usage(sess, path, force=False)
@@ -1542,27 +1655,9 @@ class Monitor:
             except OSError:
                 # 文件在 stat 与 open 之间被删除/轮转：跳过本次，下轮重试
                 return
+        # 只切出本轮要处理的行，其余原封不动留在缓冲；无需在全局锁里复制大行。
+        *lines, pending_buf = (sess.buf + chunk).split(b"\n", config.SCAN_MAX_LINES_PER_TICK)
         with self.lock:
-            # scan_lock 已保证同路径串行：sess 不会被并发重置。
-            # offset 表示"已读到的文件位置"，buf 里是尚未解析的整行/半行；
-            # 预算只限制解析量，不改变读取位置，下一轮从 buf 继续。
-            data = sess.buf + chunk
-            parts = data.split(b"\n")
-            tail = parts.pop()                  # 最后一段可能是半行
-            budget = config.SCAN_MAX_LINES_PER_TICK
-            if len(parts) > budget:
-                rest = b"\n".join(parts[budget:])
-                if tail:
-                    rest = rest + b"\n" + tail if rest else tail
-                elif rest:
-                    # 原文件以换行结尾：保留行尾换行，否则下一轮会把最后一行
-                    # 当成没有结束的半行，永远留在 buf 里
-                    rest += b"\n"
-                lines = parts[:budget]
-                pending_buf = rest
-            else:
-                lines = parts
-                pending_buf = tail
             # 解析前快照：若别的线程此刻落盘扫描缓存，必须写入旧状态与旧 offset，
             # 否则重启后会从已推进的 offset 开始、丢掉尚在解析中的行
             sess.scan_baseline = {
@@ -1576,16 +1671,23 @@ class Monitor:
         # 网页请求与审批仍能及时读到（略旧但完整的）累计状态。
         # 单行异常必须隔离：否则该行会让整个文件每轮从同一位置反复回放，
         # 已应用的状态被重复累计
-        for ln in lines:
-            if not ln.strip():
-                continue
-            try:
-                self.handle_line(sess, ln.decode("utf-8", "replace"))
-            except Exception as e:
-                print(f"[scan] 解析转录行失败 ({path}:{offset}): {e}", flush=True)
+        parsed = offset - buffered
+        try:
+            for ln in lines:
+                parsed += len(ln) + 1
+                if not ln.strip():
+                    continue
+                self.replay.active = parsed <= sess.replay_until
+                try:
+                    self.handle_line(sess, ln.decode("utf-8", "replace"))
+                except Exception as e:
+                    util.safe_log(f"[scan] 解析转录行失败 ({path}:{parsed}): {e}")
+        finally:
+            self.replay.active = False
         with self.lock:
             sess.offset = offset + len(chunk)
             sess.buf = pending_buf
+            sess.backfilling = sess.offset < size or b"\n" in pending_buf
             if chunk:
                 if len(chunk) >= config.SCAN_TAIL_SAMPLE_BYTES:
                     sess.tail_sample = chunk[-config.SCAN_TAIL_SAMPLE_BYTES:]
@@ -1620,11 +1722,72 @@ class Monitor:
                 parent_id, sid = None, path.stem
             self._scan_path(path, sid, parent_id, is_subagent)
         self._archive_cleaned_transcripts()
+        self._retire_missing({str(path) for path in paths}, include_subagents)
         self._prune_turn_ledger()
         if self._merge_task_dirs():
             self.cache_dirty = True
         self._refresh_liveness()
         self.maybe_save_cache(force=not self.first_scan_done)
+
+    def _retire_missing(self, present, include_subagents):
+        """只移除连续缺失且项目目录仍在线的会话；归档失败保留原状态重试。"""
+        now = util.now_ts()
+        # 懒加载的子代理不在 paths 中，只低频核对已经打开过的文件，不枚举整棵目录。
+        check_subagents = include_subagents or now - self.last_lazy_prune >= config.TRANSCRIPT_MISSING_GRACE
+        if check_subagents:
+            self.last_lazy_prune = now
+        with self.lock:
+            candidates = [(key, sess) for key, sess in self.sessions.items()
+                          if key not in present and (not sess.is_subagent or check_subagents)]
+        for key in self.missing_since.keys() & present:
+            self.missing_since.pop(key)
+        dead = {}
+        for key, sess in candidates:
+            try:
+                sess.path.stat()
+            except FileNotFoundError:
+                project_dir = sess.path.parent
+                if sess.is_subagent:
+                    project_dir = project_dir.parent.parent
+                if not project_dir.is_dir():
+                    self.missing_since.pop(key, None)
+                    continue
+            except OSError:
+                continue
+            else:
+                self.missing_since.pop(key, None)
+                continue
+            if now - self.missing_since.setdefault(key, now) < config.TRANSCRIPT_MISSING_GRACE:
+                continue
+            with self.lock:
+                h = self.hosted_by_sid.get(sess.id)
+                if (self.sessions.get(key) is not sess or sess.scan_baseline or sess.cli_live
+                        or sess.id in self.busy or sess.id in self.starting_sids or (h and h.alive())):
+                    continue
+                dead[key] = {"session": sess.cache_state(), "offset": sess.offset,
+                             "tail_sha256": hashlib.sha256(sess.tail_sample).hexdigest()}
+        if not dead:
+            return
+        with self.history_lock:
+            # 子代理用量已经计入父会话，不因懒加载缓存回收而创建历史文件。
+            parents = {key: dead[key] for key, sess in candidates if key in dead and not sess.is_subagent}
+            if parents and not self._archive_dead_usage(parents):
+                return
+            with self.lock:
+                for key, sess in candidates:
+                    if key in dead and self.sessions.get(key) is sess and not sess.scan_baseline:
+                        del self.sessions[key]
+                        self.resume_attempts.pop(sess.id, None)
+                        self.scan_cache_entries.pop(key, None)
+                        self._unarchived_usage.pop(key, None)
+                        self.missing_since.pop(key, None)
+                        self.cache_dirty = True
+        with self.msg_locks_guard:
+            for key in dead:
+                if key not in self.msg_active:
+                    self.msg_cache.pop(key, None)
+                    self.msg_locks.pop(key, None)
+                    self.msg_lru.pop(key, None)
 
     def scan_subagents_once(self, force=False):
         """显式请求子代理时一次性加载；默认轮询不会走到这里。"""
@@ -1743,7 +1906,8 @@ class Monitor:
                     "session": sess.cache_state(),
                 }
             # 转录已清理、但用量还没并进历史的条目照原样留着，下次启动再并
-            entries.update(self._unarchived_usage)
+            for key, entry in self._unarchived_usage.items():
+                entries.setdefault(key, entry)
             self.cache_dirty = False
             self.last_cache_save = util.now_ts()
         try:
@@ -1751,7 +1915,7 @@ class Monitor:
             self.scan_cache_entries = self.scan_cache.files
         except (OSError, TypeError, ValueError) as e:
             self.cache_dirty = True
-            print(f"[scan-cache] 保存失败: {e}", flush=True)
+            util.safe_log(f"[scan-cache] 保存失败: {e}", flush=True)
 
     # ---------- 旧缓存条目的用量重算 ----------
     def _schedule_usage_recount(self, sess, limit):
@@ -1807,13 +1971,13 @@ class Monitor:
                     self._run_usage_recount(job)
             except Exception as e:
                 where = job[2] if is_agent else job[1]
-                print(f"[usage] 重算失败 ({where}): {e.__class__.__name__}: {e}", flush=True)
+                util.safe_log(f"[usage] 重算失败 ({where}): {e.__class__.__name__}: {e}", flush=True)
             finally:
                 self.usage_recount_queue.task_done()
         if self.usage_recounted:
-            print(f"[usage] 已校正 {self.usage_recounted} 个旧会话的用量", flush=True)
+            util.safe_log(f"[usage] 已校正 {self.usage_recounted} 个旧会话的用量", flush=True)
         if self.agent_usage_scanned:
-            print(f"[usage] 已统计 {self.agent_usage_scanned} 份子代理转录的用量", flush=True)
+            util.safe_log(f"[usage] 已统计 {self.agent_usage_scanned} 份子代理转录的用量", flush=True)
 
     def _run_usage_recount(self, job):
         """重算缓存 offset 之前的文件前缀并并回会话；服务关闭时中止、不改动会话。
@@ -1866,7 +2030,7 @@ class Monitor:
                 # 桶与数字同一个口径：新桶 = 重算桶 + (当前桶 - 基线桶) - 跨边界消息在
                 # 轮询线程那一侧的桶计入量（那条消息的前半在重算范围里、后半已被轮询
                 # 线程当成新消息计过）。carried_buckets 读的是 merge_tail 之前的
-                # usage_seen 记录，必须先算
+                # usage_seen 记录，必须先算；跨日差值回补首次出现的桶。
                 carried_b = usage.carried_buckets(sess.usage_seen, result["tail"])
                 merged_buckets = {}
                 for source, sign in ((usage.buckets_from_list(result.get("buckets")), 1),
@@ -1969,9 +2133,12 @@ class Monitor:
                     schedule.append(name)
                     changed = True
                     continue
-                if size < au.pos:
-                    au.pos = au.offset     # 在未封口消息之内变短：从 offset 重读
-                if size > au.pos:
+                rebuild = size < au.pos or au.needs_replay
+                start = au.offset if rebuild else au.pos
+                if rebuild and size == start:
+                    au.reset_open()  # 已确认未封口的消息被整个截掉
+                    changed = True
+                if size > start:
                     if budget <= 0:
                         # 本轮额度用完：余下的下一轮接着读（agent_checked_at 保持 0）
                         sess.agent_more = True
@@ -1979,6 +2146,8 @@ class Monitor:
                     # 增量解析在 usage_lock 内进行：落盘快照读不到封口一半的状态。
                     # 先喂给副本、读完再整体替换：读失败时原状态不动
                     trial = au.copy()
+                    if rebuild:
+                        trial.reset_open()
                     step = config.AGENT_USAGE_CHUNK_BYTES
                     while True:
                         end = usage.scan_usage_lines(
@@ -1987,12 +2156,12 @@ class Monitor:
                         # 窗口里没有完整行（单行比窗口还长）：放大窗口再读，
                         # 直到有进展或读到文件末尾，不能永远停在同一个位置
                         if end is None or end is usage.RECOUNT_ABORTED \
-                                or end != au.pos or end >= size or step >= size:
+                                or end != start or end >= size or step >= size:
                             break
                         step *= 8
-                    if end is None or end is usage.RECOUNT_ABORTED or end == au.pos:
+                    if end is None or end is usage.RECOUNT_ABORTED or (end == start and not rebuild):
                         continue
-                    budget -= end - au.pos
+                    budget -= end - start
                     trial.pos = end
                     sess.agent_usage[name] = trial
                     changed = True
@@ -2029,7 +2198,7 @@ class Monitor:
                                         should_stop=self.shutdown_event.is_set,
                                         pause=self.shutdown_event.wait)
         if result is None:
-            print(f"[usage] 子代理用量统计失败 ({path})", flush=True)
+            util.safe_log(f"[usage] 子代理用量统计失败 ({path})", flush=True)
             return False
         if result is usage.RECOUNT_ABORTED:
             return False
@@ -2065,203 +2234,13 @@ class Monitor:
         return config.CLAUDE_DIR / "claude-sessions" / "usage-history.json"
 
     def _load_usage_history(self):
-        """已并入历史的转录路径、汇总行与项目根：
-        {"merged": set, "rows": dict, "projects": set[str]}。
-
-        rows 的键是 (日期, 模型, 项目)，值是 [input, output, cache_read, cache_creation,
-        messages]；projects 是并入过的会话的项目根（没有这个键的旧文件按空集读，下次
-        写入补上）。文件不存在或损坏时返回空的；加载成功后留在内存里。
-        """
-        if self._usage_history is not None:
-            return self._usage_history
-        merged, rows, projects = set(), {}, set()
-        try:
-            data = json.loads(self._usage_history_path().read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            data = None
-        if isinstance(data, dict) and data.get("version") == 1:
-            paths = data.get("merged")
-            if isinstance(paths, list):
-                merged = {p for p in paths if isinstance(p, str) and p}
-            known = data.get("projects")
-            if isinstance(known, list):
-                projects = {p for p in known if isinstance(p, str) and p}
-            items = data.get("rows")
-            if isinstance(items, list):
-                for item in items:
-                    if not isinstance(item, list) or len(item) != 8 \
-                            or not all(isinstance(v, str) for v in item[:3]) \
-                            or not all(usage._is_count(v) and v >= 0 for v in item[3:]):
-                        continue
-                    row = rows.setdefault(tuple(item[:3]), [0, 0, 0, 0, 0])
-                    for i in range(5):
-                        row[i] += item[3 + i]
-        history = {"merged": merged, "rows": rows, "projects": projects}
-        if data is not None:
-            self._usage_history = history
-        return history
+        return usage_history.load_usage_history(self)
 
     def _archive_dead_usage(self, dead):
-        """把转录已被清理的缓存条目的用量桶并进历史文件；返回是否已经记下。
-
-        dead 是 {转录路径: 缓存条目}。子代理会话自己的条目只记路径、不并桶（它的用量
-        已经在父会话的子代理转录里）；其余条目并进主转录的桶、名下子代理转录的桶与
-        未封口的那条消息。历史文件记着已并入的路径，同一条只并一次；原子写入，失败
-        只记一行日志、不抛出（条目留在缓存里，下次启动再并）。
-
-        项目归并与在线会话同一套规则，但参与归并的是在线会话、本批全部条目与历史里
-        记下的项目根（文件的 projects），整批只算一次映射：祖先与子目录里的会话一起
-        被清理，或祖先早先被清理，子目录会话才认得出该归到哪一行。
-        """
-        history = self._load_usage_history()
-        merged = set(history["merged"])
-        rows = {k: list(v) for k, v in history["rows"].items()}
-        known = set(history["projects"])
-        fresh = []
-        for key, entry in dead.items():
-            if key not in merged and isinstance(entry, dict):
-                merged.add(key)
-                fresh.append((key, entry))
-        if not fresh:
-            return True
-
-        def root_of(entry):
-            """条目所属会话的项目根；子代理会话自己的条目与没有 cwd 的不算。"""
-            state = entry.get("session")
-            cwd = state.get("cwd") if isinstance(state, dict) else None
-            return util.project_root(cwd) if isinstance(cwd, str) and cwd else None
-
-        for key, entry in fresh:
-            if Path(key).parent.name != "subagents":
-                root = root_of(entry)
-                if root:
-                    known.add(root)
-        pmap = {}
-        if known:
-            with self.lock:
-                pmap = self.project_map(known)
-        for key, entry in fresh:
-            if Path(key).parent.name == "subagents":
-                continue
-            state = entry.get("session")
-            if not isinstance(state, dict):
-                continue
-            root = root_of(entry)
-            project = pmap.get(root) if root else None
-            project = str(project or root or Path(key).parent.name)
-            pairs = list(usage.buckets_from_list(state.get("usage_buckets")).items())
-            for au in usage.AgentUsage.from_list(state.get("agent_usage")).values():
-                pairs.extend(au.buckets.items())
-                pending = au.pending_row()
-                if pending is not None:
-                    pairs.append(pending)
-            for bucket_key, vals in pairs:
-                day, _, model = bucket_key.partition("|")
-                row = rows.setdefault((day or "?", model, project), [0, 0, 0, 0, 0])
-                for i in range(5):
-                    row[i] += vals[i]
-        payload = {"version": 1, "merged": sorted(merged), "projects": sorted(known),
-                   "rows": [[*key, *vals] for key, vals in sorted(rows.items())]}
-        path = self._usage_history_path()
-        temp = None
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            fd, temp = tempfile.mkstemp(prefix="usage-history-", suffix=".tmp", dir=path.parent)
-            with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                json.dump(payload, stream, ensure_ascii=False, separators=(",", ":"))
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temp, path)
-        except OSError as e:
-            print(f"[usage] 用量历史保存失败: {e}", flush=True)
-            return False
-        finally:
-            if temp and os.path.exists(temp):
-                try:
-                    os.unlink(temp)
-                except OSError:
-                    pass
-        self._usage_history = {"merged": merged, "rows": rows, "projects": known}
-        return True
+        return usage_history.archive_dead_usage(self, dead)
 
     def usage_report(self, days=None):
-        """按天、模型、项目汇总用量，结构见接口文档；days 是 1–365 的整数或 None（全部）。
-
-        主会话各取自己的桶加名下子代理转录的桶与未封口的那条消息（子代理会话自己的
-        用量已在父会话里，不重复取），再加上被清理的转录留在历史文件里的行。
-        持有 mon.lock 时只取项目映射与会话清单，逐个会话在它自己的 usage_lock 内取数。
-        """
-        if days is not None:
-            days = max(1, min(365, int(days)))
-            now = util.now_ts()
-            today = usage.local_day(now)
-            since = usage.local_day(now - (days - 1) * 86400)
-        else:
-            today, since = usage.local_day(util.now_ts()), None
-        tables = {"day": {}, "model": {}, "project": {}}
-
-        def add(name_kind, name, vals):
-            row = tables[name_kind].setdefault(
-                name, {"input": 0, "output": 0, "cache_read": 0, "cache_creation": 0, "messages": 0})
-            for i, channel in enumerate(usage.CHANNELS):
-                row[channel] += vals[i]
-            row["messages"] += vals[4]
-
-        def in_range(day):
-            # 有范围时只算最近 N 天（含今天）；日期未知的行不计
-            return since is None or (day != "?" and day >= since)
-
-        pending = 0
-        first_day = None        # 全部数据里最早的一天（不受 days 范围影响）
-        with self.lock:
-            pmap = self.project_map()
-            targets = []
-            for sess in self.sessions.values():
-                if sess.is_subagent:
-                    continue
-                project = self.project_of(sess, pmap) or util.project_root(sess.cwd) \
-                    or sess.path.parent.name
-                targets.append((sess, str(project)))
-        for sess, project in targets:
-            with sess.usage_lock:
-                rows = list(sess.usage_buckets.items())
-                migrating = sess.usage_v != config.USAGE_VERSION or bool(sess.agent_pending)
-                for au in sess.agent_usage.values():
-                    rows.extend(au.buckets.items())
-                    open_row = au.pending_row()      # 未封口的那条消息：不在桶里，单独取
-                    if open_row is not None:
-                        rows.append(open_row)
-                    migrating = migrating or not au.has_buckets
-            if migrating:
-                pending += 1
-            for key, vals in rows:
-                day, _, model = key.partition("|")
-                day = day or "?"
-                if day != "?" and (first_day is None or day < first_day):
-                    first_day = day
-                if in_range(day):
-                    add("day", day, vals)
-                    add("model", model, vals)
-                    add("project", project, vals)
-        for (day, model, project), vals in self._load_usage_history()["rows"].items():
-            if day != "?" and (first_day is None or day < first_day):
-                first_day = day
-            if in_range(day):
-                add("day", day, vals)
-                add("model", model, vals)
-                add("project", project, vals)
-
-        def by_input(item):     # 按输入量降序，同量按名称，保证稳定
-            return (-item[1]["input"], item[0])
-
-        return {
-            "today": today, "first_day": first_day, "pending": pending,
-            "days": [{"day": name, **row} for name, row in sorted(tables["day"].items())],
-            "models": [{"model": name, **row}
-                       for name, row in sorted(tables["model"].items(), key=by_input)],
-            "projects": [{"project": name, **row}
-                         for name, row in sorted(tables["project"].items(), key=by_input)],
-        }
+        return usage_history.usage_report(self, days)
 
     def _merge_task_dirs(self):
         """~/.claude/tasks/<sid>/*.json 若存在，以它为准校正任务列表。
@@ -2299,29 +2278,55 @@ class Monitor:
                     changed = True
         return changed
 
+    def _sample_processes(self):
+        with self.lock:
+            snapshot = dict(self.hosted)
+        self.orphans.sample(snapshot)
+        # 保留最近的退出摘要供查询；历史 job 另持有 owner，不依赖注册表。
+        exited = sorted((h for h in snapshot.values() if h.status == "exited"),
+                        key=lambda h: getattr(h, "exited_at", None) or 0)
+        with self.lock:
+            expired = {h.hid for h in exited[:max(0, len(exited) - config.EXITED_HOST_LIMIT)]}
+            for hid in expired:
+                self.hosted.pop(hid, None)
+            # init 校正可能同时留下 resume_id 与实际 sid 的路由，不能删掉新 owner。
+            for sid, h in list(self.hosted_by_sid.items()):
+                if h.hid in expired:
+                    del self.hosted_by_sid[sid]
+
     def run(self, interval):
-        while not self.shutdown_event.is_set():
-            try:
-                self.scan_once()
-            except Exception as e:
-                print(f"[scan] 错误: {e}")
-            if not self.first_scan_done:
-                self.first_scan_done = True
-                print(f"[monitor] 初次扫描完成，发现 {len(self.sessions)} 个会话")
-            # 推迟睡眠每 15 秒评估一次；开关切换时 set_keep_awake 会立即评估
-            if util.now_ts() - self.last_awake_check >= 15:
-                self.last_awake_check = util.now_ts()
-                self._apply_keep_awake()
-            # 孤儿进程每 60 秒采样一次后代树（退出时 ppid 可能已断链）
-            if util.now_ts() - self.last_orphan_sample >= 60:
-                self.last_orphan_sample = util.now_ts()
-                self.orphans.sample(self.hosted)
-            self.shutdown_event.wait(interval)
-        self.maybe_save_cache(force=True)
-        # 服务退出：解除推迟睡眠（进程退出本身也会失效，这里尽早恢复正常）
-        if self.awake_held:
-            try:
-                system.set_keep_awake(False)
-                self.awake_held = False
-            except (OSError, system.SystemInfoUnavailable):
-                pass
+        self.scan_thread = threading.current_thread()
+        try:
+            while not self.shutdown_event.is_set():
+                try:
+                    self.scan_once()
+                    self.last_scan_success = util.now_ts()
+                    if not self.first_scan_done:
+                        self.first_scan_done = True
+                        util.safe_log(f"[monitor] 初次扫描完成，发现 {len(self.sessions)} 个会话")
+                except Exception as e:
+                    util.safe_log(f"[scan] 错误: {e}")
+                now = util.now_ts()
+                if self.maintenance_wakeup.is_set() or now - self.last_awake_check >= 15:
+                    self.maintenance_wakeup.clear()
+                    self.last_awake_check = now
+                    try:
+                        self._apply_keep_awake()
+                    except Exception as e:
+                        util.safe_log(f"[system] 推迟睡眠评估失败: {e}")
+                if now - self.last_orphan_sample >= 60:
+                    self.last_orphan_sample = now
+                    try:
+                        self._sample_processes()
+                    except Exception as e:
+                        util.safe_log(f"[system] 残留进程采样失败: {e}")
+                if not self.shutdown_event.is_set():
+                    self.maintenance_wakeup.wait(interval)
+        finally:
+            if self.awake_held:
+                try:
+                    system.set_keep_awake(False)
+                    self.awake_held = False
+                except (OSError, system.SystemInfoUnavailable):
+                    pass
+            self.maybe_save_cache(force=True)

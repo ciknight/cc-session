@@ -14,6 +14,8 @@ import tempfile
 import threading
 from pathlib import Path
 
+from . import util
+
 
 # 登记时写下的字段；落盘与对外读取只认这些
 FIELDS = ("cwd", "started_at", "prompt", "approval", "effort", "model", "hosted_id")
@@ -91,18 +93,26 @@ class TurnLedger:
         with self.lock:
             self.turns[sid] = rec
             self._save()
+            return dict(rec)
 
-    def finish(self, sid):
-        """这一轮从命令行拿到了终态：销掉登记。返回之前是否确有记录。"""
-        return self._remove(sid)
+    def finish(self, sid, expected=None):
+        """只清理当前 job 登记过的回合，不覆盖接管后的登记。"""
+        return self._remove(sid, expected)
 
-    def discard(self, sid):
-        """这条记录不算"没跑完"了（已失效、被忽略或即将续跑）：销掉。返回之前是否确有记录。"""
-        return self._remove(sid)
-
-    def _remove(self, sid):
+    def restore_if_absent(self, sid, info):
+        """启动失败时只恢复空槽；不能覆盖后来登记的回合。"""
         with self.lock:
             if sid not in self.turns:
+                self.turns[sid] = _normalize(info)
+                self._save()
+
+    def discard(self, sid, expected=None):
+        """忽略或续跑时只销掉核对过的那一轮。"""
+        return self._remove(sid, expected)
+
+    def _remove(self, sid, expected=None):
+        with self.lock:
+            if sid not in self.turns or (expected is not None and self.turns[sid] != expected):
                 return False
             del self.turns[sid]
             self._save()
@@ -129,7 +139,7 @@ class TurnLedger:
         except (OSError, TypeError, ValueError) as e:
             # TypeError/ValueError：记录里有落不了盘的值。无论哪种，内存表照常有效
             self.error = f"托管回合登记保存失败: {e}"
-            print(f"[hosted] 托管回合登记保存失败: {e}", flush=True)
+            util.safe_log(f"[hosted] 托管回合登记保存失败: {e}")
         finally:
             if temp is not None:
                 try:

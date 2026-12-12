@@ -141,6 +141,9 @@ class ManagementAPITests(unittest.TestCase):
         h.status = "running"
         h.last_rate_limit = {"status": "allowed_warning", "resets_at": 4102444800}
         h.last_conversation_reset = {"new_conversation_id": "next-conv"}
+        h.approval = "plan"
+        h.stream_job = {"id": "job-1"}
+        h.stream_text = "片段"
         self.mon.hosted[h.hid] = h
         self.mon.hosted_by_sid["sid-1"] = h
 
@@ -152,11 +155,23 @@ class ManagementAPITests(unittest.TestCase):
         detail = json.load(self.request("/sessions/sid-1"))
         self.assertEqual(detail["hosted_conversation_reset"]["new_conversation_id"],
                          "next-conv")
+        self.assertEqual(detail["approval"], "plan")
+        self.assertEqual(detail["hosted_id"], h.hid)
+        self.assertEqual((detail["hosted_stream_job"], detail["hosted_stream_text"]), ("job-1", "片段"))
+        live = self.snapshot_data("sid-1")["live"]
+        self.assertEqual((live["job"], live["text"]), ("job-1", "片段"))
         self.assertEqual(self.snapshot()[0]["hosted_rate_limit"]["status"],
                          "allowed_warning")
 
         h.last_rate_limit = {"status": "rejected", "resets_at": 1}
         self.assertIsNone(json.load(self.request("/sessions/sid-1"))["hosted_rate_limit"])
+        h.status = "exited"
+        with patch.object(self.mon.approvals, "error", "存储损坏", create=True):
+            detail = json.load(self.request("/sessions/sid-1"))
+        self.assertEqual(detail["approval_error"], "存储损坏")
+        self.assertIsNone(detail["hosted_id"])
+        self.assertIsNone(detail["hosted_stream_job"])
+        self.assertIsNone(self.snapshot_data("sid-1")["live"]["job"])
 
     def test_detail_and_session_snapshot_carry_live_outputs(self):
         # 中途打开页面、SSE 断开时靠轮询兜底：详情接口与会话级快照都带正在执行的命令的实时输出
@@ -174,6 +189,17 @@ class ManagementAPITests(unittest.TestCase):
         self.assertEqual(self.snapshot_data("sid-1")["live_outputs"], live)
         fake.status = "exited"
         self.assertEqual(json.load(self.request("/sessions/sid-1"))["live_outputs"], [])
+
+    def test_model_allows_live_host_without_transcript(self):
+        self.mon.hosted_by_sid["unscanned"] = SimpleNamespace(alive=lambda: True)
+        response = self.request("/sessions/unscanned/model", {"model": "m"},
+                                {"Content-Type": "application/json"})
+        self.assertEqual(json.load(response)["selected_model"], "m")
+        self.mon.starting_sids.add("sid-1")
+        with self.assertRaises(HTTPError) as error:
+            self.request("/sessions/sid-1/model", {"model": "m"}, {"Content-Type": "application/json"})
+        self.assertEqual(error.exception.code, 409)
+        self.assertIsNone(self.mon.preferences.get("sid-1"))
 
     def test_management_write_validation_and_queue_without_transcript(self):
         host = monitor.Hosted(self.mon, str(self.project), 'unscanned')
@@ -216,6 +242,8 @@ class ManagementAPITests(unittest.TestCase):
             ('/sessions/sid-1/jobs/' + job['id'] + '/cancel', {}, headers, 409),
             ('/sessions/parent::agent-child/jobs/' + job['id'] + '/cancel', {}, headers, 400),
             ('/sessions/parent::agent-child/metadata', {'alias': 'x'}, headers, 400),
+            ('/sessions/parent%3A%3Aagent-child/model', {'model': 'm'}, headers, 400),
+            ('/sessions/missing/model', {'model': 'm'}, headers, 404),
             ('/sessions/missing/metadata', {'alias': 'x'}, headers, 404),
             ('/sessions/sid-1/metadata', {'alias': 'x'}, {}, 415),
             ('/sessions/sid-1/metadata', {'alias': 'x'}, {**headers, 'Origin': 'http://evil.invalid'}, 403),
@@ -267,6 +295,36 @@ class ManagementAPITests(unittest.TestCase):
         self.assertEqual(send.call_args.args[1], '')
         self.assertEqual(send.call_args.args[4], images)
 
+    def test_message_expected_hosted_id_and_resume_approval(self):
+        headers = {"Content-Type": "application/json"}
+        path = "/sessions/sid-1/message"
+        with patch.object(self.mon, "send_message", return_value=(202, {})) as send:
+            for kwargs in ({}, {"expected_hosted_id": None}, {"expected_hosted_id": "h1"}):
+                self.request(path, {"text": "x", **kwargs}, headers).read()
+                self.assertEqual(send.call_args.kwargs, kwargs)
+            for invalid in (False, {}, ""):
+                with self.assertRaises(HTTPError) as error:
+                    self.request(path, {"text": "x", "expected_hosted_id": invalid}, headers)
+                self.assertEqual(error.exception.code, 400)
+            self.assertEqual(send.call_count, 3)
+        with patch.object(self.mon, "host_session", return_value=(202, {})) as host:
+            self.request("/hosted", {"resume_id": "sid-1", "approval": "ask"}, headers).read()
+            self.assertEqual(host.call_args.args[5], "ask")
+
+    def test_interrupted_operations_forward_record_identity_only_if_present(self):
+        headers = {"Content-Type": "application/json"}
+        for action, method in (("resume", "resume_interrupted"), ("dismiss-interrupted", "dismiss_interrupted")):
+            path = "/sessions/sid-1/" + action
+            with patch.object(self.mon, method, return_value=(200, {})) as call:
+                for body in ({}, {"started_at": 123.456}):
+                    self.request(path, body, headers).read()
+                    call.assert_called_with("sid-1", **body)
+                for bad in (None, True, "123", float("nan")):
+                    with self.assertRaises(HTTPError) as error:
+                        self.request(path, {"started_at": bad}, headers)
+                    self.assertEqual(error.exception.code, 400)
+                self.assertEqual(call.call_count, 2)
+
     def test_hosted_delete_rejects_cross_site_before_stopping(self):
         hosted = SimpleNamespace(stop=lambda *a: None,
                                  info=lambda: {"hosted_id": "h1"})
@@ -313,6 +371,13 @@ class ManagementAPITests(unittest.TestCase):
             response = self.request(path)
             self.assertEqual(response.headers.get_content_type(), "text/html")
             self.assertIn("Claude Sessions", response.read().decode("utf-8"))
+
+    def test_hosted_list_is_json_not_spa(self):
+        row = {"hosted_id": "h1", "session_id": "sid-1"}
+        self.mon.hosted["h1"] = SimpleNamespace(info=lambda: row)
+        response = self.request("/hosted/list")
+        self.assertEqual(response.headers.get_content_type(), "application/json")
+        self.assertEqual(json.load(response), [row])
 
     def test_cc_switch_api_restricts_unknown_cwd(self):
         with patch.object(self.mon.cc_switch, "status") as status:
@@ -511,6 +576,57 @@ class ManagementAPITests(unittest.TestCase):
         self.assertEqual(self._message_texts(first), ["one", "two"])
         self.assertEqual(self._message_texts(second), ["one", "two"])
 
+    def test_messages_rewrite_changes_generation_but_append_does_not(self):
+        path = self.sess.path
+        def fetch():
+            return json.load(self.request("/sessions/sid-1/messages"))
+        path.write_bytes(self._message_line("old").encode())
+        old = fetch()
+        self.assertIsInstance(old["generation"], str)
+        path.write_bytes(self._message_line("new").encode())
+        new = fetch()
+        self.assertEqual(self._message_texts(new), ["new"])
+        self.assertNotEqual(old["generation"], new["generation"])
+        path.write_bytes((self._message_line("replacement") + self._message_line("2")).encode())
+        grown = fetch()
+        self.assertEqual(self._message_texts(grown), ["replacement", "2"])
+        self.assertNotEqual(new["generation"], grown["generation"])
+        with path.open("ab") as f:
+            f.write(self._message_line("3").encode())
+        append = fetch()
+        self.assertEqual(self._message_texts(append), ["replacement", "2", "3"])
+        self.assertEqual(grown["generation"], append["generation"])
+        # 轮换到新文件，即使前缀完全一样也不沿用旧游标。
+        tmp = path.with_suffix(".new")
+        tmp.write_bytes(path.read_bytes() + self._message_line("4").encode())
+        tmp.replace(path)
+        self.assertNotEqual(fetch()["generation"], append["generation"])
+
+    def test_messages_reconcile_updates_old_tool_without_new_message(self):
+        tool = {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "pwd"}}
+        rows = json.dumps({"type": "assistant", "message": {"content": [tool]}}) + "\n"
+        rows += "".join(self._message_line(str(i)) for i in range(25))
+        self.sess.path.write_bytes(rows.encode())
+        endpoint = "/sessions/sid-1/messages"
+        first = json.load(self.request(endpoint))
+        note = {"type": "user", "isMeta": True, "sourceToolUseID": "t1", "message": {"content": "n"}}
+        result = {"type": "tool_result", "tool_use_id": "t1", "content": "/work"}
+        with self.sess.path.open("ab") as f:
+            for row in (note, {"type": "user", "message": {"content": [result]}}):
+                f.write((json.dumps(row) + "\n").encode())
+        update = json.load(self.request(endpoint + "?from=26&reconcile=t1,missing,t1"))
+        self.assertEqual(update["messages"], [])
+        self.assertEqual(update["total"], first["total"])
+        self.assertEqual(update["generation"], first["generation"])
+        current = json.load(self.request(endpoint))["messages"][0]["parts"][0]
+        self.assertEqual(update["updates"], [current])
+        self.assertEqual(current["notes"], ["n"])
+        self.assertEqual(current["result"]["text"], "/work")
+        self.assertEqual(current["tool_use_id"], "t1")
+        with self.assertRaises(HTTPError) as error:
+            self.request(endpoint + "?reconcile=" + ",".join(map(str, range(101))))
+        self.assertEqual(error.exception.code, 400)
+
     def test_tool_full_text_after_partial_line_and_rewrite(self):
         path = self.sess.path
         prefix = self._message_line("正文" * 6000).encode()
@@ -590,6 +706,39 @@ class ManagementAPITests(unittest.TestCase):
         part = older["messages"][0]["parts"][0]
         self.assertEqual(part["type"], "tool")
         self.assertEqual(part["result"]["text"], "/work")
+
+    def test_messages_older_chunk_absorbs_orphan_note(self):
+        tool = json.dumps({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "t1", "name": "Skill"}]}}) + "\n"
+        note = json.dumps({"type": "user", "isMeta": True, "sourceToolUseID": "t1",
+                           "message": {"content": "n"}}) + "\n"
+        self.sess.path.write_bytes((tool + note).encode())
+        with patch.object(config, "MSG_TAIL_BYTES", len(note.encode())):
+            first = json.load(self.request("/sessions/sid-1/messages"))
+            self.assertEqual(first["messages"][0]["parts"], [
+                {"type": "tool_note", "tool_use_id": "t1", "text": "n"}])
+            older = json.load(self.request("/sessions/sid-1/messages?before=0"))
+        self.assertEqual(older["generation"], first["generation"])
+        self.assertEqual((older["total"], older["shift"]), (1, 0))
+        self.assertEqual(older["messages"][0]["parts"][0]["notes"], ["n"])
+
+    def test_messages_cache_skips_active_oldest_when_evicting(self):
+        paths = []
+        for i in range(3):
+            path = self.project / f"s{i}.jsonl"
+            path.write_bytes(self._message_line(str(i)).encode())
+            self.mon.sessions[str(path)] = monitor.Session(f"s{i}", path)
+            paths.append(str(path))
+        for i in range(2):
+            json.load(self.request(f"/sessions/s{i}/messages"))
+        with self.mon.msg_locks_guard:
+            self.mon.msg_active[paths[0]] += 1
+            lock = self.mon.msg_locks[paths[0]]
+        with patch.object(config, "MSG_CACHE_SESSION_LIMIT", 2):
+            json.load(self.request("/sessions/s2/messages"))
+        self.assertEqual(set(self.mon.msg_cache), {paths[0], paths[2]})
+        self.assertIs(self.mon.msg_locks[paths[0]], lock)
+        self.assertNotIn(paths[1], self.mon.msg_locks)
 
     def test_messages_cache_evicts_least_recently_used_file(self):
         for index in range(9):
@@ -679,7 +828,18 @@ class ManagementAPITests(unittest.TestCase):
     def test_json_responses_use_compact_separators(self):
         body = urlopen(self.base + "/healthz").read().decode("utf-8")
         self.assertNotIn("\n", body)
-        self.assertEqual(json.loads(body), {"ok": True, "sessions": 1})
+        self.assertEqual(json.loads(body), {"ok": True, "sessions": 1,
+                                            "scan_alive": None, "last_scan_success": None})
+        self.mon.scan_thread = self.thread
+        self.mon.last_scan_success = 123.5
+        self.assertEqual(json.load(self.request("/healthz")), {
+            "ok": True, "sessions": 1, "scan_alive": True, "last_scan_success": 123.5})
+        self.mon.scan_thread = SimpleNamespace(is_alive=lambda: False)
+        with self.assertRaises(HTTPError) as error:
+            self.request("/healthz")
+        self.assertEqual(error.exception.code, 503)
+        self.assertEqual(json.load(error.exception), {
+            "ok": False, "sessions": 1, "scan_alive": False, "last_scan_success": 123.5})
 
     def test_sse_snapshot_seq_precedes_events_during_collection(self):
         # snapshot 的 seq 必须在采集数据前分配：采集期间发出的事件 seq
