@@ -145,7 +145,7 @@ def _image_part(block):
             "image_id": hashlib.sha256(data.encode("utf-8")).hexdigest()}
 
 
-def parse_tool_result(o, block):
+def parse_tool_result(o, block, *, full=False):
     """把 tool_result 与行级 toolUseResult 合并成可展示结果。"""
     tur = o.get("toolUseResult")
     text = _result_text(block)
@@ -192,7 +192,10 @@ def parse_tool_result(o, block):
                 file_path = f["filePath"]
     result = {"type": "tool_result", "tool_use_id": block.get("tool_use_id"),
               "is_error": bool(block.get("is_error")), "kind": kind,
-              "text": clip(text, 8000)}
+              "text": text}
+    if not full and len(text) > config.TOOL_RESULT_PREVIEW_CHARS:
+        result["text"] = clip(text, config.TOOL_RESULT_PREVIEW_CHARS)
+        result["truncated"] = True
     if stats is not None:
         result["stats"] = stats
     if isinstance(file_path, str) and file_path:
@@ -221,21 +224,28 @@ def _align_line_start(f, offset, size):
     return 0
 
 
-def _parse_message_chunk(data, tools, include_sidechain=False):
-    """解析一段字节数据，返回 (messages, 末尾半行)。"""
+def _parse_message_chunk(data, tools, include_sidechain=False, *, base=0):
+    """解析从文件字节位置 base 开始的数据，返回 (messages, 末尾半行)。"""
     *lines, tail = data.split(b"\n")
     msgs = []
     for ln in lines:
+        offset = base
+        base += len(ln) + 1
         m = parse_msg_line(ln, include_sidechain=include_sidechain)
         if not m:
             continue
         keep = []
-        for part in m["parts"]:
+        digest = None
+        for index, part in enumerate(m["parts"]):
             if part.get("type") == "tool":
                 if part.get("tool_use_id"):
                     tools[part["tool_use_id"]] = part
                 keep.append(part)
             elif part.get("type") == "tool_result":
+                # 按合并前的行内位置定位，前插旧页、吸收独立结果或缓存淘汰都不影响链接。
+                if part.get("truncated"):
+                    digest = digest or hashlib.sha256(ln).hexdigest()
+                    part["full_ref"] = f"{offset}-{index}-{digest}"
                 target = tools.get(part.get("tool_use_id"))
                 if target is not None:
                     target["result"] = part
@@ -283,7 +293,30 @@ def _absorb_orphan_tool_parts(msgs, tools):
     return [msg for msg in msgs if msg["parts"]], absorbed
 
 
-def parse_msg_line(ln, clip_len=8000, include_sidechain=False):
+def read_tool_result(path, ref, include_sidechain=False):
+    """只读引用指向的完整转录行。文件被替换或改写时返回 None，不展示别的结果。"""
+    match = re.fullmatch(r"([0-9]{1,19})-([0-9]{1,10})-([0-9a-f]{64})", ref)
+    if not match:
+        raise ValueError("无效的工具结果引用")
+    offset, index = int(match[1]), int(match[2])
+    with open(path, "rb") as f:
+        if offset:
+            if offset >= f.seek(0, 2):
+                return None
+            f.seek(offset - 1)
+            if f.read(1) != b"\n":
+                return None
+        line = f.readline()
+    if not line.endswith(b"\n") or hashlib.sha256(line[:-1]).hexdigest() != match[3]:
+        return None
+    msg = parse_msg_line(line, include_sidechain=include_sidechain, full_tool_results=True)
+    if not msg or index >= len(msg["parts"]):
+        return None
+    part = msg["parts"][index]
+    return part["text"] if part["type"] == "tool_result" else None
+
+
+def parse_msg_line(ln, clip_len=None, include_sidechain=False, *, full_tool_results=False):
     """把一行转录解析为一条消息；无内容返回 None。
 
     返回 {role: user/assistant/tool/system, ts, parts: [...]}。
@@ -342,7 +375,7 @@ def parse_msg_line(ln, clip_len=8000, include_sidechain=False):
             stripped = text.lstrip()
             # 压缩摘要单独成卡，前端折叠展示，避免把整段摘要塞进普通系统消息
             if kind == "system" and o.get("isCompactSummary"):
-                parts.append({"type": "compact_summary", "text": clip(text, 8000)})
+                parts.append({"type": "compact_summary", "text": text})
                 continue
             if kind == "system" and stripped.startswith("<command-name>"):
                 m = COMMAND_NAME_RE.search(text)
@@ -363,9 +396,9 @@ def parse_msg_line(ln, clip_len=8000, include_sidechain=False):
                               "tool_use_id": o.get("sourceToolUseID"),
                               "text": clip(text, 3000)})
             else:
-                # 系统文本（任务通知/命令输出等）截短即可，不需要全文
-                parts.append({"type": "text",
-                              "text": clip(text, 500 if role == "system" else clip_len)})
+                # 正文默认保留全文；系统注入仍只展示摘要，兼容调用者显式指定的正文上限。
+                limit = 500 if role == "system" else clip_len
+                parts.append({"type": "text", "text": text if limit is None else clip(text, limit)})
         elif bt == "image":
             image = _image_part(b)
             if image:
@@ -373,7 +406,7 @@ def parse_msg_line(ln, clip_len=8000, include_sidechain=False):
         elif bt == "thinking":
             thought = b.get("thinking") or b.get("text") or ""
             if isinstance(thought, str) and thought.strip():
-                parts.append({"type": "thinking", "text": clip(thought, 8000)})
+                parts.append({"type": "thinking", "text": thought})
         elif bt == "tool_use":
             inp = b.get("input") or {}
             part = {"type": "tool", "tool_use_id": b.get("id"),
@@ -385,7 +418,7 @@ def parse_msg_line(ln, clip_len=8000, include_sidechain=False):
                     part["summary"] = summary
             parts.append(part)
         elif bt == "tool_result":
-            parts.append(parse_tool_result(o, b))
+            parts.append(parse_tool_result(o, b, full=full_tool_results))
     if parts:
         return {"role": role, "ts": _parse_iso(o.get("timestamp")), "parts": parts}
     return None

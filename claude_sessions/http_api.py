@@ -18,7 +18,8 @@ from cc_switch import SwitchError
 from . import config, fileview, system, util
 from .commands import scan_slash_commands
 from .interactions import Interaction
-from .transcript import _align_line_start, _parse_message_chunk, _absorb_orphan_tool_parts
+from .transcript import (_align_line_start, _parse_message_chunk, _absorb_orphan_tool_parts,
+                         read_tool_result)
 from .util import path_is_within
 
 _jinja = Environment(
@@ -220,6 +221,24 @@ def make_handler(mon, refresh_interval):
             if len(parts) == 3 and parts[0] == "sessions" and parts[2] == "jobs":
                 code, payload = mon.session_jobs(parts[1])
                 return self._json(payload, code)
+            if len(parts) == 3 and parts[0] == "sessions" and parts[2] == "tool-result":
+                sid = parts[1]
+                mon.ensure_subagent(sid)
+                with mon.lock:
+                    s = mon.by_sid(sid)
+                if not s:
+                    return self._json({"error": "会话不存在"}, 404)
+                ref = parse_qs(u.query).get("ref", [""])[0]
+                try:
+                    text = read_tool_result(s.path, ref, include_sidechain=s.is_subagent)
+                except ValueError as e:
+                    return self._json({"error": str(e)}, 400)
+                except OSError:
+                    return self._json({"error": "无法读取转录文件"}, 404)
+                if text is None:
+                    return self._json({"error": "工具结果已变更，请刷新会话后重试"}, 409)
+                return self._raw(text.encode("utf-8", "replace"), ctype="text/plain; charset=utf-8",
+                                 headers=(("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff")))
             if u.path.startswith("/sessions/") and u.path.endswith("/messages"):
                 sid = u.path.split("/")[2]
                 qs = parse_qs(u.query)
@@ -268,7 +287,7 @@ def make_handler(mon, refresh_interval):
                                 raw = f.read()
                             data = st["buf"] + raw
                             msgs, st["buf"] = _parse_message_chunk(
-                                data, st["tools"], include_sidechain)
+                                data, st["tools"], include_sidechain, base=st["off"] - len(st["buf"]))
                             st["msgs"].extend(msgs)
                             st["off"] += len(raw)
                             size = st["off"]
@@ -288,7 +307,7 @@ def make_handler(mon, refresh_interval):
                                     data = f.read(st["base"] - new_base)
                                     chunk_tools = {}
                                     chunk_msgs, _ = _parse_message_chunk(
-                                        data, chunk_tools, include_sidechain)
+                                        data, chunk_tools, include_sidechain, base=new_base)
                                     if chunk_tools:
                                         st["msgs"], _ = _absorb_orphan_tool_parts(
                                             st["msgs"], chunk_tools)

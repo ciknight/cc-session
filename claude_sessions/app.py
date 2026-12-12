@@ -11,6 +11,7 @@
   GET /sessions               所有会话概览（?full=1 时含任务、子代理、最近事件等完整信息）
   GET /sessions/<id>          按 id 取单个会话完整信息
   GET /sessions/<id>/messages 按需解析对话；?limit=100&before=N 向前分页，?from=N 增量追加
+  GET /sessions/<id>/tool-result?ref=<full_ref> 读取长工具结果全文（纯文本）
   GET /interactions           待审批的权限请求（?session=<id> 可过滤）
   POST /interactions/<id>/respond 审批 {"behavior":"allow|deny","scope":"once|always"}
   GET /projects/starred       项目星标列表（含 revision）

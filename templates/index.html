@@ -73,6 +73,7 @@ h4,h5{margin:10px 0 2px;font-size:12px;color:var(--mut);font-weight:600;text-tra
 #err{color:#dc2626;font-size:12px}
 .back{background:none;border:1px solid var(--bd);border-radius:6px;color:var(--fg);padding:3px 12px;cursor:pointer;font-size:13px}
 .back:hover{border-color:var(--acc)}
+.tool-full{display:inline-block;margin:3px 0;color:var(--acc);font-size:12px;text-decoration:none}
 /* 对话 */
 .msg{margin:10px 0}
 .mhead{font-size:11px;color:var(--mut);margin-bottom:2px}
@@ -1094,8 +1095,8 @@ function rewriteConvLinks(node, cwd){
   if(!node || !cwd || !node.querySelectorAll) return;
   for(const a of node.querySelectorAll("a[href]")){
     const href = a.getAttribute("href");
-    // 已重写过的预览链接不再参与（/view?path= 以 / 开头，会再被拼到 cwd 上）
-    if(!href || href.indexOf("/view?path=") === 0) continue;
+    // 预览链接和工具全文链接是看板内部地址，不能再拼到 cwd 上。
+    if(!href || href.startsWith("/view?path=") || a.classList?.contains("tool-full")) continue;
     const p = localPathFromHref(href, cwd);
     if(p){
       a.setAttribute("href", viewFileUrl(p));
@@ -2722,10 +2723,19 @@ function diffStatsHtml(stats){
   return `<span class="tool-stats">${added ? "+" + added : ""}` +
     `${added && removed ? " " : ""}${removed ? '<span class="del">-' + removed + "</span>" : ""}</span>`;
 }
+function toolFullLink(r){
+  if(!r?.full_ref || !convState.id) return "";
+  // 新标签按纯文本读取，避免把整份日志塞进会话 DOM 和刷新签名。
+  const url = `/sessions/${encodeURIComponent(convState.id)}/tool-result?ref=${encodeURIComponent(r.full_ref)}`;
+  return `<a class="back tool-full" href="${esc(url)}" target="_blank" rel="noopener" title="在新标签页查看完整工具结果">查看全文 ↗</a>`;
+}
 function toolResultHtml(p){
   // 已合并到工具卡时结果在 p.result；缓存从中间开始时可能是独立的 tool_result part
   const r = p.result || (p.type === "tool_result" ? p : null);
   if(!r) return "";
+  return toolResultBody(r) + toolFullLink(r);
+}
+function toolResultBody(r){
   if(r.kind === "diff") return `<pre class="tool-out">${diffHtml(r.text)}</pre>`;
   if(r.kind === "image"){
     const images = (r.images || []).map(image => imageHtml(image)).join("");
@@ -2748,7 +2758,7 @@ function agentCardHtml(p){
   const agentId = sub.agent_id || (p.result && p.result.agent_id) || "";
   const launchAck = /Async agent launched/i.test(String(p.result && p.result.text || ""));
   const resultText = p.result && p.result.text && p.result.text !== "图片" && !launchAck
-    ? `<div class="agent-body">${esc(clipText(p.result.text, 2000))}</div>` : "";
+    ? `<div class="agent-body">${esc(p.result.text)}</div>` : "";
   const link = agentId && convState.id
     ? `<button class="back" data-open-subagent="${esc(convState.id + "::agent-" + agentId)}">查看子代理</button>` : "";
   // 运行中的卡默认展开；完成后切回旧 key 自动收起（用户手动状态按 key 记忆）
@@ -2763,7 +2773,7 @@ function agentCardHtml(p){
     `</summary><div class="agent-body">` +
     (model ? `<div class="mut">模型：${esc(model)}</div>` : "") +
     (prompt ? `<div class="agent-prompt">${esc(clipText(prompt, 2000))}</div>` : "") +
-    resultText + (link ? `<div class="agent-actions">${link}</div>` : "") +
+    resultText + toolFullLink(p.result) + (link ? `<div class="agent-actions">${link}</div>` : "") +
     `</div></details>`;
 }
 /* ---------- 降噪标记 ---------- */

@@ -511,6 +511,66 @@ class ManagementAPITests(unittest.TestCase):
         self.assertEqual(self._message_texts(first), ["one", "two"])
         self.assertEqual(self._message_texts(second), ["one", "two"])
 
+    def test_tool_full_text_after_partial_line_and_rewrite(self):
+        path = self.sess.path
+        prefix = self._message_line("正文" * 6000).encode()
+        stdout = "<script>" + "输出🌟" * 4000 + "末尾"
+        record = {"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "t1", "content": "短摘要"}]},
+            "toolUseResult": {"stdout": stdout, "stderr": "警告"}}
+        raw = json.dumps(record, ensure_ascii=False).encode() + b"\r\n"
+        path.write_bytes(prefix + raw[:200])
+        page = json.load(self.request("/sessions/sid-1/messages"))
+        self.assertEqual(self._message_texts(page), ["正文" * 6000])
+        with path.open("ab") as stream:
+            stream.write(raw[200:])
+        page = json.load(self.request("/sessions/sid-1/messages?from=1"))
+        part = page["messages"][0]["parts"][0]
+        self.assertEqual(part["text"], stdout[:8000] + "…")
+        self.assertNotIn("末尾", str(page))
+        url = "/sessions/sid-1/tool-result?ref=" + part["full_ref"]
+        with self.request(url) as res:
+            self.assertEqual(res.headers.get_content_type(), "text/plain")
+            self.assertEqual(res.headers["X-Content-Type-Options"], "nosniff")
+            self.assertEqual(res.headers["Cache-Control"], "no-store")
+            self.assertEqual(res.read().decode(), stdout + "\n[stderr]\n警告")
+        path.write_bytes(prefix + raw.replace("末尾".encode(), "改写".encode()))
+        with self.assertRaises(HTTPError) as err:
+            self.request(url)
+        self.assertEqual(err.exception.code, 409)
+        with self.assertRaises(HTTPError) as err:
+            self.request("/sessions/sid-1/tool-result?ref=bad")
+        self.assertEqual(err.exception.code, 400)
+
+    def test_tool_full_text_older_page_and_multiple_results(self):
+        texts = ["a" * 8000, "b" * 8001, "c" * 8002]
+        results = [{"type": "tool_result", "tool_use_id": str(i), "content": text}
+                   for i, text in enumerate(texts)]
+        row = json.dumps({"type": "user", "message": {"content": results}}) + "\n"
+        self.sess.path.write_bytes((self._message_line("前") + row + self._message_line("后")).encode())
+        with patch.object(config, "MSG_TAIL_BYTES", 10), patch.object(config, "MSG_CHUNK_BYTES", 10):
+            json.load(self.request("/sessions/sid-1/messages"))
+            older = json.load(self.request("/sessions/sid-1/messages?before=0"))
+        parts = older["messages"][0]["parts"]
+        self.assertNotIn("full_ref", parts[0])
+        for part, text in zip(parts[1:], texts[1:], strict=True):
+            url = "/sessions/sid-1/tool-result?ref=" + part["full_ref"]
+            self.assertEqual(self.request(url).read().decode(), text)
+
+    def test_tool_full_text_merged_subagent_diff(self):
+        self.sess.is_subagent = True
+        tool = {"type": "assistant", "isSidechain": True, "message": {"content": [
+            {"type": "tool_use", "id": "t", "name": "Edit"}]}}
+        diff = "+" + "x" * 8100
+        result = {"type": "user", "isSidechain": True, "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "t"}]},
+            "toolUseResult": {"structuredPatch": [{"lines": [diff]}]}}
+        self.sess.path.write_text(json.dumps(tool) + "\n" + json.dumps(result) + "\n", encoding="utf-8")
+        page = json.load(self.request("/sessions/sid-1/messages"))
+        merged = page["messages"][0]["parts"][0]["result"]
+        url = "/sessions/sid-1/tool-result?ref=" + merged["full_ref"]
+        self.assertEqual(self.request(url).read().decode(), "@@ -0,0 +0,0 @@\n" + diff)
+
     def test_messages_older_chunk_absorbs_orphan_tool_result(self):
         tool = json.dumps({"type": "assistant", "message": {"content": [
             {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "pwd"}}]}}) + "\n"

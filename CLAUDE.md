@@ -161,7 +161,11 @@ uv run monitor.py --webhook http://localhost:3000/hook
   旧窗口里因 tool_use 在窗口外而独立展示的结果/备注此时并入对应工具条目；
   缓存最多保留 8 个最近使用的文件（LRU，活动请求不淘汰，超限允许暂时），并限制
   估算 payload 总量 64 MiB；文件数或字节超限时都淘汰最久未用缓存。每个文件有独立解析锁。
-  跳过 sidechain（子代理对话）。工具结果合并行级 `toolUseResult`（diff/stdout/图片），
+  跳过 sidechain（子代理对话）。用户和助手正文、思考与压缩摘要保留全文。工具结果文本超过
+  `config.TOOL_RESULT_PREVIEW_CHARS`（8000 字符）时只缓存预览，附 `truncated` 和 `full_ref`；
+  「查看全文」在新标签页打开 `GET /sessions/<id>/tool-result?ref=<full_ref>`（纯文本），
+  按字节偏移只重读对应行，核对行哈希后按合并前的 part 下标取结果，转录改写时返回 409。
+  工具结果合并行级 `toolUseResult`（diff/stdout/图片），
   用户与工具结果中的 base64 `image` block 保留为图片 part，并附 SHA-256 `image_id`
   供前端做轻量 DOM 签名；`toolUseResult.file.base64` 只是同图元数据，不重复渲染。
   `isMeta` 分 boilerplate / sourceToolUseID / origin 注入三种语义。

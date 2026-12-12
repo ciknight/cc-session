@@ -2635,6 +2635,27 @@ test('连续同名工具折叠成一组，并汇总增删行数', () => {
   assert.match(html, /c\.py/);
 });
 
+test('长工具结果按需打开纯文本，合并、独立和子代理卡都保留全文入口', () => {
+  const b = boot();
+  b.run(`convState.id = 'parent::agent-abc';
+    const longResult = {type:'tool_result', kind:'text', text:'字'.repeat(8000)+'…', full_ref:'42-1-abc'};`);
+  for(const expr of ['longResult', '{type:"tool", name:"Read", result:longResult}',
+                     '{type:"tool", name:"Agent", result:longResult}',
+                     '{...longResult,kind:"diff"}', '{...longResult,kind:"error"}']){
+    const markup = b.run(`toolPartHtml(${expr})`);
+    assert.match(markup, /查看全文/);
+    assert.match(markup, /href="\/sessions\/parent%3A%3Aagent-abc\/tool-result\?ref=42-1-abc"/);
+    assert.match(markup, /target="_blank" rel="noopener"/);
+    assert.ok(markup.includes('字'.repeat(8000)));
+  }
+  assert.doesNotMatch(b.run('toolResultHtml({type:"tool_result",text:"本来就有省略号…"})'), /查看全文/);
+  const link = {getAttribute:()=>'/sessions/sid/tool-result?ref=42-1-abc',
+    classList:makeClassList(), setAttribute(){assert.fail('全文链接不应被改成文件预览');}};
+  link.classList.add('tool-full');
+  b.context.group = {querySelectorAll:sel => sel==='a[href]' ? [link] : []};
+  b.run('rewriteConvLinks(group, "/work")');
+});
+
 test('压缩边界、压缩摘要与思考过程折叠渲染', () => {
   const b = boot();
   const compact = b.run(`convGroupHtml({role:"system",ts:0,parts:[

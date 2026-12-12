@@ -32,6 +32,21 @@ class UserLineClassifyTests(unittest.TestCase):
 
 
 class ParseMessageTests(unittest.TestCase):
+    def test_long_conversation_parts_keep_full_text(self):
+        text = "原文🌟" * 10000 + "最后一行"
+        for role, block, extra, expected in [
+            ("user", text, {}, "text"),
+            ("assistant", [{"type": "text", "text": text}], {}, "text"),
+            ("assistant", [{"type": "thinking", "thinking": text}], {}, "thinking"),
+            ("user", text, {"isCompactSummary": True}, "compact_summary"),
+        ]:
+            with self.subTest(role=role, part=expected):
+                record = line({"type": role, "message": {"content": block}, **extra})
+                self.assertEqual(monitor.parse_msg_line(record)["parts"],
+                                 [{"type": expected, "text": text}])
+        record = line({"type": "assistant", "message": {"content": text}})
+        self.assertEqual(monitor.parse_msg_line(record, clip_len=2)["parts"][0]["text"], "原文…")
+
     def test_edit_result_uses_structured_patch(self):
         obj = {
             "type": "user",

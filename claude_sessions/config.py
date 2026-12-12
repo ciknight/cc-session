@@ -14,6 +14,7 @@ STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 # 首次打开大转录时只解析尾部窗口，向前翻页时再按块加载
 MSG_TAIL_BYTES = 2 * 1024 * 1024
 MSG_CHUNK_BYTES = 1 * 1024 * 1024
+TOOL_RESULT_PREVIEW_CHARS = 8000  # 长工具结果只缓存预览，全文按需重读转录行
 
 # 扫描缓存：保存每个转录已读到的 offset 和累计状态，重启时只解析新增字节。
 # 子代理默认不扫描；开启全量扫描时缓存体积较大，降低落盘频率。
