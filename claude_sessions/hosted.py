@@ -15,6 +15,7 @@ from session_preferences import (APPROVAL_MODES, EFFORT_LEVELS, default_model,
 from . import config, util
 from .util import clip, _arg_present, _arg_index, _merge_hook_settings
 from .interactions import Interaction
+from .secret_display import StreamMask, mask_text
 from .tool_tasks import ToolTaskTracker
 from .transcript import _tool_input_data
 
@@ -36,6 +37,17 @@ APPROVAL_OF_CLI_MODE = {"default": "ask", "bypassPermissions": "full", "auto": "
                         "plan": "plan", "acceptEdits": "acceptEdits"}
 # 服务自己刚切换过档位后的宽限：这段时间里到达的状态帧可能是切换前的旧状态，不回写
 _STATUS_GRACE_SECONDS = 0.5
+
+
+def _mask_error_value(value):
+    """错误字段可能是字符串或 {message/formatted/connection} 结构：递归打码展示副本。"""
+    if isinstance(value, str):
+        return mask_text(value)
+    if isinstance(value, dict):
+        return {key: _mask_error_value(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_mask_error_value(item) for item in value]
+    return value
 
 
 def _terminate_process(proc, grace=5.0, lock=None):
@@ -164,9 +176,15 @@ class Hosted:
         self.fast_mode_reason = None   # CLI 上报的不可用原因（sdk_opt_in_required 等，开放集合）
         self.last_conversation_reset = None  # /clear 等场景的 conversation_reset
         self.pending_conversation_reset = None  # 等下一帧 session_id 出现后迁移会话
-        self.stream_text = ""          # 当前 job 的流式文本聚合
+        self.stream_text = ""          # 当前 job 的流式文本聚合（已打码的安全前缀）
         self.stream_job = None
+        self.stream_revision = 0    # 流式文本每次变化的递增版本；前端不按长度择新
+        self.part_revision = 0      # thinking / tool 预览块每次发出的递增版本
         self.last_delta_emit = 0.0
+        self._last_delta_revision = 0
+        self._stream_closed = False  # 回合被接管后，迟到的文本增量不再写进聚合
+        self._stderr_mask = StreamMask()
+        self._stderr_buf = ""
         # 流式预览块（thinking / tool_use）：id -> 状态。只发给网页做临时展示，
         # 转录落盘后前端按 tool_use_id / 文本对账移除。
         self.stream_blocks = {}
@@ -435,9 +453,20 @@ class Hosted:
         job["status"] = "running"
         job["_turn_owner"] = job["id"]
         self.stream_text = ""
+        self.stream_revision += 1
+        self._last_delta_revision = self.stream_revision
+        self._stream_closed = False
         self.last_delta_emit = 0.0
         self._reset_stream_parts_locked()
         self._register_turn_locked(job)
+
+    def _set_stream_text_locked(self, text):
+        """更新流式聚合（调用方持有 ready）；返回是否有变化。"""
+        if text == self.stream_text:
+            return False
+        self.stream_text = text
+        self.stream_revision += 1
+        return True
 
     def _release_turn_locked(self, job):
         """CLI 已给终态：释放执行槽，不等 result，也不让迟到的收尾清掉下一轮。"""
@@ -449,7 +478,7 @@ class Hosted:
             self.processing = False
             self._finish_turn(job)
         if self.stream_job is job:
-            self.stream_text = ""
+            self._set_stream_text_locked("")
             self.stream_job = None
             self._reset_stream_parts_locked()
         self.ready.notify_all()
@@ -580,8 +609,9 @@ class Hosted:
                 retry = {"attempt": obj.get("attempt"),
                          "max_retries": obj.get("max_retries"),
                          "error_status": obj.get("error_status"),
-                         "error": obj.get("error"),
+                         "error": _mask_error_value(obj.get("error")),
                          "ts": util.now_ts()}
+                # /hosted/list 与详情直接投影这条记录：错误文本先打码
                 with self.ready:
                     self.last_api_retry = retry
                 # 事件里带上归一化后的 text/kind：网页无需再猜是网络、限流还是服务端
@@ -669,7 +699,7 @@ class Hosted:
             self.processing = False
             self.interrupting = False
             self.interrupt_target = None
-            self.stream_text = ""
+            self._set_stream_text_locked("")
             self.stream_job = None
             self._reset_stream_parts_locked()
             dead = []
@@ -708,7 +738,19 @@ class Hosted:
     def _read_err(self):
         try:
             for raw in self.proc.stderr:
-                self.stderr_tail.append(raw.decode("utf-8", "replace").rstrip())
+                line = raw.decode("utf-8", "replace").rstrip()
+                if not line:
+                    continue
+                # 跨行的私钥必须整段隐藏：遮罩跟着 stderr 连续输入走，
+                # 不能逐行独立打码（payload 行单独看没有任何特征）
+                self._stderr_buf += self._stderr_mask.feed(line + "\n")
+                while "\n" in self._stderr_buf:
+                    part, self._stderr_buf = self._stderr_buf.split("\n", 1)
+                    self.stderr_tail.append(part)
+            self._stderr_buf += self._stderr_mask.finish()
+            if self._stderr_buf:
+                self.stderr_tail.append(self._stderr_buf)
+                self._stderr_buf = ""
         finally:
             try:
                 self.proc.stderr.close()
@@ -806,7 +848,8 @@ class Hosted:
                 owner = job is self.current
                 wait = state == "completed" and not job.get("_result_seen")
                 if wait:
-                    final_text = self.stream_text if self.stream_job is job else ""
+                    final_text = self._final_text_locked(job)
+                    final_revision = self.stream_revision
                     self.awaiting_result[cu] = job
                     self.pending = deque(it for it in self.pending if it[1] is not job)
                     self._release_turn_locked(job)
@@ -817,7 +860,8 @@ class Hosted:
             # 最终文本在释放时发，不能让迟到 result 把上一轮文本写回新回合。
             if final_text:
                 self._emit_session_event("turn_delta", {
-                    "hosted": self.hid, "job": job["id"], "text": final_text}, transient=True)
+                    "hosted": self.hid, "job": job["id"], "text": final_text,
+                    "revision": final_revision}, transient=True)
             # 生命周期与回复是两个信号；等待期间不占队列、不参与中断。
             threading.Timer(3.0, lambda: self._finish_job(job, state, notify=owner)).start()
         else:
@@ -940,6 +984,21 @@ class Hosted:
                     job["_preempted"] = True
             if not uuids and self.current is not None:
                 self.current["_preempted"] = True
+            # 只有被接管的正是当前回合时才清空聚合：已完成回合的迟到 preempt 帧
+            # 不能清掉下一轮正在输出的文本
+            cleared = self.current is not None and self.current.get("_preempted")
+            job = revision = None
+            if cleared:
+                self._stream_closed = True
+                self._reset_stream_parts_locked()
+                self._set_stream_text_locked("")
+                job = self.current
+                revision = self.stream_revision
+                self._last_delta_revision = revision
+        if job is not None:
+            self._emit_session_event("turn_delta", {
+                "hosted": self.hid, "job": job.get("id"), "text": "",
+                "revision": revision}, transient=True)
 
     def _on_result(self, obj):
         uuid_list = obj.get("user_message_uuids")
@@ -1026,7 +1085,8 @@ class Hosted:
             self.mon._terminal_job_locked(job, status, error=error)
             self.pending = deque(item for item in self.pending if item[1] is not job)
             self.awaiting_result.pop(job.get("command_uuid"), None)
-            final_text = self.stream_text if self.stream_job is job else ""
+            final_text = self._final_text_locked(job)
+            final_revision = self.stream_revision
             self._release_turn_locked(job)
             # 续跑消息在写进命令行之前就有了终态（写失败、被取消、被接管）：旧记录放回去，
             # 不论它是否已被领取——握手完成前取消排队中的续跑消息时它还不是当前回合。
@@ -1043,8 +1103,8 @@ class Hosted:
               + (" 失败: " + error if error else ""))
         if final_text:
             self._emit_session_event("turn_delta", {
-                "hosted": self.hid, "job": job.get("id"), "text": final_text},
-                transient=True)
+                "hosted": self.hid, "job": job.get("id"), "text": final_text,
+                "revision": final_revision}, transient=True)
         self._emit_session_event("hosted_turn_done", {
             "hosted": self.hid, "job": job.get("id"), "status": status,
             "result": clip(job.get("result") or "", 300),
@@ -1070,6 +1130,9 @@ class Hosted:
             with self.ready:
                 if self._stream_job_locked() is None:
                     return
+                # 新消息开始：上一条消息若没收到 stop，先把它未判定的正文尾巴收口，
+                # 占位符要落在旧消息末尾，不能拼到新消息文本后面
+                self._finalize_text_blocks_locked()
                 self.stream_msg_id = msg_id if isinstance(msg_id, str) else ""
                 self.stream_index = {}
             return
@@ -1082,7 +1145,9 @@ class Hosted:
                 # 模型开始调用工具：上一段流式文本已经作为 assistant 消息落盘，
                 # 清掉临时气泡，否则网页会一直停在“助手正在输入…”的旧文本上
                 self._clear_stream_text()
-            if btype in ("tool_use", "thinking"):
+            if btype == "text":
+                self._start_text_block(event.get("index"), block)
+            elif btype in ("tool_use", "thinking"):
                 self._start_stream_block(event.get("index"), block)
             return
         if etype == "content_block_delta":
@@ -1091,22 +1156,7 @@ class Hosted:
                 return
             dtype = delta.get("type")
             if dtype == "text_delta":
-                text = delta.get("text")
-                if not text:
-                    return
-                with self.ready:
-                    job = self.current
-                    if job is None or self.stream_job is not job:
-                        return
-                    self.stream_text += text
-                    should_emit = util.now_ts() - self.last_delta_emit >= 0.08
-                    full_text = self.stream_text
-                    if should_emit:
-                        self.last_delta_emit = util.now_ts()
-                if should_emit:
-                    self._emit_session_event("turn_delta", {
-                        "hosted": self.hid, "job": job.get("id"), "text": full_text},
-                        transient=True)
+                self._append_text(event.get("index"), delta.get("text"))
             elif dtype == "thinking_delta":
                 self._append_thinking(event.get("index"),
                                       delta.get("thinking") or delta.get("text") or "")
@@ -1116,6 +1166,84 @@ class Hosted:
             return
         if etype == "content_block_stop":
             self._finish_stream_block(event.get("index"))
+
+    def _start_text_block(self, index, block):
+        """独立的正文块：每块自己的遮罩，块结束时把未判定的候选前缀收口。"""
+        with self.ready:
+            if self._stream_closed:
+                return
+            state = self._ensure_text_block_locked(index)
+            initial = block.get("text") if state is not None else None
+            if not isinstance(initial, str):
+                initial = ""
+        if initial:
+            self._append_text(index, initial)
+
+    def _ensure_text_block_locked(self, index):
+        """当前 index 的正文块；没有就建一个（旧版/合成帧不一定发 block_start）。"""
+        job = self._stream_job_locked()
+        if job is None:
+            return None
+        bid = self.stream_index.get(index)
+        state = self.stream_blocks.get(bid) if bid else None
+        if state is not None and state.get("kind") == "text" and not state.get("done"):
+            return state
+        bid = f"{self.stream_msg_id or job.get('id') or 'm'}:text:{index}"
+        state = self.stream_blocks.get(bid)
+        if state is None or state.get("done"):
+            state = self.stream_blocks[bid] = {
+                "id": bid, "kind": "text", "index": index, "mask": StreamMask(),
+                "text": "", "started_mono": time.monotonic(), "done": False,
+            }
+        self.stream_index[index] = bid
+        return state
+
+    def _append_text(self, index, text):
+        if not isinstance(text, str) or not text:
+            return
+        with self.ready:
+            job = self.current
+            if job is None or self.stream_job is not job or self._stream_closed:
+                return
+            state = self._ensure_text_block_locked(index)
+            if state is None:
+                return
+            shown = state["mask"].feed(text)
+            if shown:
+                state["text"] = state.get("text", "") + shown
+                self._set_stream_text_locked(self.stream_text + shown)
+            now = util.now_ts()
+            should_emit = (self.stream_revision > self._last_delta_revision
+                           and now - self.last_delta_emit >= 0.08)
+            full_text = self.stream_text
+            revision = self.stream_revision
+            if should_emit:
+                self.last_delta_emit = now
+                self._last_delta_revision = revision
+        if should_emit:
+            self._emit_session_event("turn_delta", {
+                "hosted": self.hid, "job": job.get("id"), "text": full_text,
+                "revision": revision}, transient=True)
+
+    def _final_text_locked(self, job):
+        """回合结束时的最终流式文本：先把未收口的正文块打码收尾。"""
+        if self.stream_job is not job:
+            return ""
+        self._finalize_text_blocks_locked()
+        return self.stream_text
+
+    def _finalize_text_blocks_locked(self):
+        """回合收尾：把还没收到 stop 的正文块遮罩收口（未判定前缀只出占位）。"""
+        for bid, state in list(self.stream_blocks.items()):
+            if state.get("kind") != "text" or state.get("done"):
+                continue
+            state["done"] = True
+            tail = state["mask"].finish()
+            if self.stream_index.get(state.get("index")) == bid:
+                self.stream_index.pop(state.get("index"), None)
+            self.stream_blocks.pop(bid, None)
+            if tail:
+                self._set_stream_text_locked(self.stream_text + tail)
 
     def _stream_job_locked(self):
         """当前 stream_job（调用方需持有 self.ready）；没有活动回合时返回 None。"""
@@ -1127,6 +1255,13 @@ class Hosted:
         self.stream_index.clear()
         self.stream_msg_id = ""
         self.last_part_emit = 0.0
+
+    def _emit_stream_part(self, data):
+        """预览块事件带实例内单调递增的 revision；前端按版本对账，不按长度。"""
+        with self.ready:
+            self.part_revision += 1
+            data["revision"] = self.part_revision
+        self._emit_session_event("stream_part", data, transient=True)
 
     def _start_stream_block(self, index, block):
         """登记 thinking / tool_use 预览块并发 start；前端按 id 幂等处理。"""
@@ -1157,17 +1292,22 @@ class Hosted:
                     "name": block.get("name") if kind == "tool" else "",
                     "tool_use_id": tool_use_id,
                     "text": "", "partial_json": "",
+                    "mask": StreamMask() if kind == "thinking" else None,
                     "initial_input": initial_input if isinstance(initial_input, dict) else None,
                     "started_mono": time.monotonic(),
                     "done": False, "truncated": False,
                 }
+                if kind == "thinking":
+                    initial = block.get("thinking") or block.get("text") or ""
+                    if isinstance(initial, str) and initial:
+                        state["text"] = state["mask"].feed(initial)[: _STREAM_TEXT_LIMIT]
             self.stream_index[index] = bid
         data = {"hosted": self.hid, "job": job.get("id"), "id": bid,
                 "kind": kind, "phase": "start"}
         if kind == "tool":
             data["name"] = state["name"]
             data["tool_use_id"] = tool_use_id
-        self._emit_session_event("stream_part", data, transient=True)
+        self._emit_stream_part(data)
 
     def _append_thinking(self, index, text):
         if not text:
@@ -1181,16 +1321,17 @@ class Hosted:
             if len(state["text"]) >= _STREAM_TEXT_LIMIT:
                 state["truncated"] = True
                 return
-            state["text"] += text[:_STREAM_TEXT_LIMIT - len(state["text"])]
+            # 先按连续输入打码，再套预览上限：截断点不会落在候选主体中间
+            shown = state["mask"].feed(text)
+            state["text"] += shown[:_STREAM_TEXT_LIMIT - len(state["text"])]
             should_emit = util.now_ts() - self.last_part_emit >= 0.08
             full_text = state["text"]
             if should_emit:
                 self.last_part_emit = util.now_ts()
         if should_emit:
-            self._emit_session_event("stream_part", {
+            self._emit_stream_part({
                 "hosted": self.hid, "job": job.get("id"), "id": bid,
-                "kind": "thinking", "phase": "delta", "text": full_text},
-                transient=True)
+                "kind": "thinking", "phase": "delta", "text": full_text})
 
     def _append_input_json(self, index, chunk):
         # 半截 JSON 只累积不发送：参数完整后再一次性展示（官方 Claude Code 同样做法）
@@ -1210,12 +1351,31 @@ class Hosted:
     def _finish_stream_block(self, index):
         with self.ready:
             job = self._stream_job_locked()
-            bid = self.stream_index.pop(index, None)
+            bid = self.stream_index.get(index)
             state = self.stream_blocks.get(bid) if bid else None
-            if job is None or state is None or state["done"]:
+            if state is None:
+                self.stream_index.pop(index, None)   # 只清理已不存在的旧映射
                 return
+            if job is None or state["done"]:
+                return
+            if self.stream_index.get(index) == bid:
+                self.stream_index.pop(index, None)
             state["done"] = True
             kind = state["kind"]
+            if kind == "text":
+                # 块结束时未判定的候选前缀只出占位，不并进下一块
+                self.stream_blocks.pop(bid, None)
+                tail = state["mask"].finish()
+                if tail:
+                    self._set_stream_text_locked(self.stream_text + tail)
+                full_text = self.stream_text
+                revision = self.stream_revision
+                if revision > self._last_delta_revision:
+                    self._last_delta_revision = revision
+                else:
+                    revision = None
+            else:
+                full_text = revision = None
             duration_ms = None
             text = ""
             input_data = {}
@@ -1223,7 +1383,9 @@ class Hosted:
             if kind == "thinking":
                 duration_ms = max(
                     0, int((time.monotonic() - state["started_mono"]) * 1000))
-                text = state["text"]
+                text = state["text"] + state["mask"].finish()
+            elif kind == "text":
+                pass
             else:
                 parsed = None
                 if not state["truncated"]:
@@ -1238,6 +1400,12 @@ class Hosted:
                 if isinstance(parsed, dict):
                     input_data = _tool_input_data(parsed)
                     input_ok = True
+        if kind == "text":
+            if revision is not None:
+                self._emit_session_event("turn_delta", {
+                    "hosted": self.hid, "job": job.get("id"),
+                    "text": full_text, "revision": revision}, transient=True)
+            return
         data = {"hosted": self.hid, "job": job.get("id"), "id": bid,
                 "kind": kind, "phase": "done"}
         if kind == "thinking":
@@ -1247,17 +1415,29 @@ class Hosted:
             data.update(name=state["name"], tool_use_id=state["tool_use_id"],
                         input=input_data, input_ok=input_ok,
                         truncated=state["truncated"])
-        self._emit_session_event("stream_part", data, transient=True)
+        self._emit_stream_part(data)
 
     def _clear_stream_text(self):
         """清空当前回合的流式预览（工具轮开始/回合收尾时调用）。"""
         with self.ready:
             job = self.current
-            if job is None or self.stream_job is not job or not self.stream_text:
+            if job is None or self.stream_job is not job:
                 return
-            self.stream_text = ""
+            has_text = bool(self.stream_text) or any(
+                s.get("kind") == "text" for s in self.stream_blocks.values())
+            if not has_text:
+                return
+            for bid, state in list(self.stream_blocks.items()):
+                if state.get("kind") == "text":
+                    self.stream_blocks.pop(bid, None)
+                    if self.stream_index.get(state.get("index")) == bid:
+                        self.stream_index.pop(state.get("index"), None)
+            self._set_stream_text_locked("")
+            revision = self.stream_revision
+            self._last_delta_revision = revision
         self._emit_session_event("turn_delta", {
-            "hosted": self.hid, "job": job.get("id"), "text": ""}, transient=True)
+            "hosted": self.hid, "job": job.get("id"), "text": "",
+            "revision": revision}, transient=True)
 
     # ---------- 命令的实时输出 ----------
 
@@ -1609,6 +1789,7 @@ class Hosted:
             interrupting = self.interrupting
             turns = self.turns
             stream_text = self.stream_text
+            stream_revision = self.stream_revision
             streaming = self.stream_job is not None
         return {"hosted_id": self.hid, "session_id": self.session_id, "cwd": self.cwd,
                 "status": self.status, "pid": self.proc.pid if self.proc else None,
@@ -1616,7 +1797,8 @@ class Hosted:
                 "approval": approval, "interrupting": interrupting,
                 "permission_mode": permission_mode,
                 "current_job": current.get("id") if current else None,
-                "stream_text": stream_text, "streaming": streaming,
+                "stream_text": stream_text, "stream_revision": stream_revision,
+                "streaming": streaming,
                 "last_api_retry": self.last_api_retry,
                 "last_rate_limit": util.active_rate_limit(self.last_rate_limit),
                 "fast_mode": self.fast_mode,

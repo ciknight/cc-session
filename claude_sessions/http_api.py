@@ -1,11 +1,14 @@
 """HTTP/SSE 层：REST 路由、AskUserQuestion hook 回调、SSE 事件流与静态资源。"""
 import hmac
+import io
+import itertools
 import json
 import math
 import os
 import queue
 import secrets
 import threading
+import time
 from collections import Counter
 from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler
@@ -17,7 +20,8 @@ from jinja2 import Environment, FileSystemLoader, select_autoescape
 from session_preferences import PreferenceStoreError, UNSET, validate_metadata_patch
 from cc_switch import SwitchError
 
-from . import config, fileview, system, util
+from . import config, fileview, system, tool_tasks, util
+from .secret_display import mask_text
 from .commands import scan_slash_commands
 from .interactions import Interaction
 from .transcript import (_align_line_start, _parse_message_chunk, _absorb_orphan_tool_parts,
@@ -28,6 +32,9 @@ _jinja = Environment(
     loader=FileSystemLoader(str(config.TEMPLATE_DIR)),
     autoescape=select_autoescape(["html"]),
 )
+
+# 会话内容是按展示打码后的副本给出的，且随新事件实时变化：不让代理/浏览器缓存
+_NO_STORE = (("Cache-Control", "no-store"),)
 
 
 def decode_url_path(path):
@@ -80,17 +87,22 @@ def merge_hosted_retry(mon, sid, detail):
         "error_status": retry.get("error_status"),
         "attempt": retry.get("attempt"),
         "max_retries": retry.get("max_retries"),
-    })
+    }, text_transform=mask_text)
     detail["last_api_error"] = {"ts": ts, **data}
 
 
 def _stream_snapshot(h):
-    """在同一个托管锁内取流式文本及其所属 job，避免回合交接时错配。"""
+    """在同一个托管锁内取流式文本、版本及其所属 job，避免回合交接时错配。
+
+    文本已经是打码后的安全前缀；revision 让前端按版本对账（较短/为空的新帧
+    也能覆盖旧显示），不能用长度猜新旧。
+    """
     if not h:
-        return None, ""
+        return None, "", None
     with getattr(h, "ready", nullcontext()):
         job = getattr(h, "stream_job", None)
-        return (job.get("id") if job else None), getattr(h, "stream_text", "")
+        return ((job.get("id") if job else None), getattr(h, "stream_text", ""),
+                getattr(h, "stream_revision", None))
 
 
 def _payload_bytes(value):
@@ -106,11 +118,12 @@ def _payload_bytes(value):
 
 def _read_message_window(path, st, before, include_sidechain):
     """持每文件锁更新消息缓存。身份变化、等长改写或已读边界不一致时换代。"""
-    stat = path.stat()
-    size = stat.st_size
-    identity = (getattr(stat, "st_dev", None), getattr(stat, "st_ino", None))
-    mtime = getattr(stat, "st_mtime_ns", None)
     with open(path, "rb") as f:
+        # 原子脱敏可能在路径 stat 和打开之间换文件，身份必须取自实际读取的句柄。
+        stat = os.fstat(f.fileno())
+        size = stat.st_size
+        identity = (stat.st_dev, stat.st_ino)
+        mtime = stat.st_mtime_ns
         if st and (identity != st["identity"] or size < st["off"]
                    or (size == st["off"] and mtime != st["mtime"])):
             st = None
@@ -164,7 +177,151 @@ def _read_message_window(path, st, before, include_sidechain):
     return st, before, shift
 
 
+def _project_secret_scope(mon, project):
+    """只采集监控已经登记的文件；不根据请求路径枚举磁盘。"""
+    from .secret_report import project_contains, valid_sid
+
+    limit = config.SECRET_SCAN_ENTRY_LIMIT
+    with mon.lock:
+        incomplete = mon.scan_thread is not None and not mon.first_scan_done
+        rows = [(s.path, s.id, s.cwd, s.last_event_ts, s.is_subagent, s.backfilling)
+                for s in itertools.islice(mon.sessions.values(), limit + 1)]
+    # 与项目看板用相同归并键，但另用原生路径组件约束文件的实际范围。
+    if not project_contains(project, project):
+        return None
+    if len(rows) > limit:
+        return [], set(), {}, True
+    best = {}
+    copies = Counter()
+    for row in rows:
+        _path, sid, _cwd, ts, _agent, _filling = row
+        copies[sid] += 1
+        if sid not in best or ts > best[sid][3]:
+            best[sid] = row
+    pmap = _report_project_map(cwd for _, _, cwd, _, _, _ in rows if cwd)
+    if not any(not row[4] and row[2] and pmap.get(util.project_root(row[2])) == project
+               and project_contains(project, row[2]) for row in best.values()):
+        return None
+    paths = []
+    linkable = set()
+    unknown_dirs = set()
+    registered_agents = {}
+    for path, sid, cwd, _ts, agent, filling in rows:
+        if agent:
+            registered_agents.setdefault(sid, []).append(path)
+            continue
+        if not cwd:
+            unknown_dirs.add(path.parent)
+            continue
+        if pmap.get(util.project_root(cwd)) != project:
+            continue
+        if not project_contains(project, cwd):
+            incomplete = True
+            continue
+        if filling:
+            incomplete = True
+        paths.append(path)
+        if copies[sid] == 1 and valid_sid(sid):
+            linkable.add(sid)
+    return paths, linkable, registered_agents, incomplete or any(p.parent in unknown_dirs for p in paths)
+
+
+def _report_project_map(cwds):
+    """同 Monitor.project_map 的归并口径；逐段找最外层，避免请求触发项目间两两比较。"""
+    roots = {util.project_root(cwd) for cwd in cwds}
+    normalized = {cwd: cwd.replace("\\", "/").rstrip("/").lower() for cwd in roots}
+    by_path = {}
+    for cwd in normalized:
+        by_path.setdefault(normalized[cwd], cwd)
+    result = {}
+    for cwd, norm in normalized.items():
+        ancestor = None
+        for offset, char in enumerate(norm):
+            if char == "/" and norm[:offset] in by_path:
+                ancestor = by_path[norm[:offset]]
+                break
+        result[cwd] = ancestor if ancestor is not None else cwd
+    return result
+
+
+def _project_key_valid(project):
+    return (isinstance(project, str) and 0 < len(project) <= 4096 and "\x00" not in project
+            and Path(project).is_absolute() and Path(project).parent != Path(project))
+
+
+def _scoped_session(mon, sid, project, *, keep_content):
+    """报告链接失败关闭：只使用本请求已核验归属的快照。"""
+    from .secret_report import (checked_transcript_identity, project_contains,
+                                read_scoped_snapshot, valid_sid)
+
+    if not valid_sid(sid) or not _project_key_valid(project) or not project_contains(project, project):
+        return 400, None, None
+    parent_id, sep, agent = sid.partition("::")
+
+    def choose(allow_missing_agent):
+        if len(mon.sessions) > config.SECRET_SCAN_ENTRY_LIMIT:
+            return 503, None, None
+        parents = [s for s in mon.sessions.values() if s.id == parent_id and not s.is_subagent]
+        if len(parents) > 1:
+            return 409, None, None
+        if not parents:
+            return 404, None, None
+        parent = parents[0]
+        if not parent.cwd or not project_contains(project, parent.cwd):
+            return 404, None, None
+        pmap = _report_project_map(s.cwd for s in mon.sessions.values() if s.cwd)
+        if pmap.get(util.project_root(parent.cwd)) != project:
+            return 404, None, None
+        if not sep:
+            return 200, parent, parent
+        matches = [s for s in mon.sessions.values() if s.id == sid]
+        expected = parent.path.parent / parent.id / "subagents" / f"{agent}.jsonl"
+        if len(matches) > 1 or (matches and matches[0].path != expected):
+            return 409, None, None
+        if matches:
+            child = matches[0]
+            if child.cwd and not project_contains(project, child.cwd):
+                return 404, None, None
+            return 200, child, parent
+        return (200 if allow_missing_agent else 404), None, parent
+
+    with mon.lock:
+        code, sess, parent = choose(True)
+        parent_stamp = parent.file_stamp if parent else None
+    if code != 200:
+        return code, None, None
+    if not parent_stamp:
+        return 409, None, None
+    try:
+        target = parent.path if not sep else parent.path.parent / parent.id / "subagents" / f"{agent}.jsonl"
+        if sep:
+            read_scoped_snapshot(config.CLAUDE_DIR, parent.path, project, parent_stamp[:2], keep_content=False)
+        identity = checked_transcript_identity(config.CLAUDE_DIR, target)
+        if sess is not None and (not sess.file_stamp or identity != sess.file_stamp[:2]):
+            return 409, None, None
+        snapshot = read_scoped_snapshot(config.CLAUDE_DIR, target, project, identity, keep_content=keep_content)
+        if sess is None:
+            # 不用 ensure_subagent 的跨目录兜底。先核验子文件，才允许按确切路径懒加载。
+            mon._scan_path(target, sid, parent.id, True)
+        with mon.lock:
+            code, current, current_parent = choose(False)
+            stamp = current.file_stamp if current else None
+        if code != 200:
+            return code, None, None
+        if (current_parent is not parent or (sess is not None and current is not sess)
+                or not stamp or stamp[:2] != identity):
+            return 409, None, None
+    except FileNotFoundError:
+        return 404, None, None
+    except (OSError, ValueError, RecursionError):
+        return 409, None, None
+    return 200, current, snapshot
+
+
 def make_handler(mon, refresh_interval):
+    secret_scan_slot = threading.Lock()
+    scoped_read_slots = threading.BoundedSemaphore(2)  # 同页详情和消息可并发，限制快照内存
+
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):
             pass
@@ -175,6 +332,12 @@ def make_handler(mon, refresh_interval):
                 # 请求行解析失败时 stdlib 只设置 command（None），没有 path，
                 # 回退到 requestline（它在版本校验前就已赋值）
                 path = getattr(self, "path", None) or getattr(self, "requestline", "?")
+                route, _, query = path.partition("?")
+                decoded = decode_url_path(route)
+                if decoded == "/projects/secret-scan":
+                    path = "/projects/secret-scan"
+                elif decoded.startswith("/sessions/") and "project" in parse_qs(query, keep_blank_values=True):
+                    path = "/sessions/（项目限定）"
                 print(f"[http] {self.command} {path} -> {code}", flush=True)
 
         def _json(self, obj, code=200, headers=()):
@@ -198,9 +361,109 @@ def make_handler(mon, refresh_interval):
             self._raw(body, ctype="text/html; charset=utf-8")
 
         def _preview(self):
-            # 预览壳不校验参数：文件是否存在由页面 JS 调 /file 呈现错误
+            # 预览壳不校验参数存在性（由页面 JS 调 /file 呈现错误），
+            # 但内部记录目录的路径直接拒绝：不把原文件旁路带进预览页
+            raw = (parse_qs(urlparse(self.path).query).get("path") or [""])[0]
+            if raw:
+                fp = Path(raw)
+                if fp.is_absolute():
+                    try:
+                        resolved = fp.resolve()
+                    except OSError:
+                        resolved = None
+                    if resolved is not None and self._internal_file_path(resolved):
+                        return self._json({"ok": False,
+                                           "error": "内部记录不作为普通文件预览"}, 403)
             body = _jinja.get_template("preview.html").render().encode()
             self._raw(body, ctype="text/html; charset=utf-8")
+
+        def _get_session(self, sid):
+            mon.ensure_subagent(sid)
+            with mon.lock:
+                return mon.by_sid(sid)
+
+        def _scoped_get(self, path, query, projects):
+            from .secret_report import SCOPED_TRANSCRIPT_MAX_BYTES
+
+            parts = path.strip("/").split("/")
+            if len(projects) != 1 or len(parts) not in (2, 3):
+                return self._report_session_error(400)
+            sid = parts[1]
+            action = parts[2] if len(parts) == 3 else "detail"
+            if action not in ("detail", "messages", "tool-result"):
+                return self._report_session_error(404)
+            if not scoped_read_slots.acquire(blocking=False):
+                return self._report_session_error(503)
+            headers = (("Cache-Control", "no-store"),)
+            response = None
+            try:
+                project = projects[0]
+                code, sess, snapshot = _scoped_session(mon, sid, project, keep_content=action != "detail")
+                if not sess:
+                    return self._report_session_error(code)
+                raw, generation = snapshot
+                if action == "detail":
+                    with mon.lock:
+                        data = sess.detail(mon.stale_after, project)
+                    mon.with_metadata(data)
+                    data.pop("recent_events", None)
+                    data.update(report_readonly=True, interactions=[], subagent_session_ids=[])
+                    response = (json.dumps(data, ensure_ascii=False).encode("utf-8", "replace"),
+                                "application/json; charset=utf-8")
+                elif action == "tool-result":
+                    ref = query.get("ref", [""])[0]
+                    text = read_tool_result(sess.path, ref, include_sidechain=sess.is_subagent,
+                                            source=io.BytesIO(raw))
+                    if text is None:
+                        return self._report_session_error(409)
+                    response = (text.encode("utf-8", "replace"), "text/plain; charset=utf-8")
+                    headers += (("X-Content-Type-Options", "nosniff"),)
+                else:
+                    limit = int(query.get("limit", ["100"])[0])
+                    before = int(query["before"][0]) if "before" in query else None
+                    start_at = int(query["from"][0]) if "from" in query else None
+                    if (not 1 <= limit <= 500 or (before is not None and before < 0)
+                            or (start_at is not None and start_at < 0)
+                            or (before is not None and start_at is not None)):
+                        return self._report_session_error(400)
+                    reconcile = [tid for tid in query.get("reconcile", [""])[0].split(",") if tid]
+                    if len(reconcile) > 100:
+                        return self._report_session_error(400)
+                    tools = {}
+                    messages, _ = _parse_message_chunk(raw, tools, sess.is_subagent)
+                    total = len(messages)
+                    if before is not None:
+                        start, end = max(0, before - limit), min(before, total)
+                    elif start_at is not None:
+                        start, end = min(start_at, total), min(start_at + limit, total)
+                    else:
+                        start, end = max(0, total - limit), total
+                    data = {"id": sid, "project": project, "report_readonly": True,
+                            "size": len(raw), "total": total, "start": start, "end": end,
+                            "has_more": start > 0, "shift": 0, "generation": generation,
+                            "updates": [tools[tid] for tid in dict.fromkeys(reconcile) if tid in tools],
+                            "messages": messages[start:end]}
+                    response = (json.dumps(data, ensure_ascii=False).encode("utf-8", "replace"),
+                                "application/json; charset=utf-8")
+                    if len(response[0]) > SCOPED_TRANSCRIPT_MAX_BYTES:
+                        return self._report_session_error(409)
+                # 保持预算槽直到响应释放；写超时避免慢客户端长期占用快照内存。
+                previous = self.connection.gettimeout()
+                try:
+                    self.connection.settimeout(10)
+                    return self._raw(response[0], ctype=response[1], headers=headers)
+                finally:
+                    self.connection.settimeout(previous)
+            except ValueError:
+                return self._report_session_error(400)
+            except OSError:
+                self.close_connection = True
+            finally:
+                scoped_read_slots.release()
+
+        def _report_session_error(self, code):
+            return self._json({"error": "会话不在该项目中、已变更或存在同名副本"}, code,
+                              headers=(("Cache-Control", "no-store"),))
 
         def do_GET(self):
             u = urlparse(self.path)
@@ -243,7 +506,7 @@ def make_handler(mon, refresh_interval):
                 return self._json(mon.usage_report(days))
             if u.path == "/interactions":
                 sid = parse_qs(u.query).get("session", [None])[0]
-                return self._json({"interactions": mon.pending_interactions(sid)})
+                return self._json({"interactions": mon.pending_interactions(sid)}, headers=_NO_STORE)
             if u.path == "/prompt-templates":
                 try:
                     return self._json({"templates": mon.prompts.list()})
@@ -271,6 +534,7 @@ def make_handler(mon, refresh_interval):
                     mon.scan_subagents_once()
                 with mon.lock:
                     pmap = mon.project_map()
+                    detected = mon.secret_projects_locked(pmap)
                     sessions = mon.unique_sessions(include_subagents)
                     items = sorted(((s.detail if full else s.summary)(mon.stale_after, mon.project_of(s, pmap))
                                     for s in sessions),
@@ -283,6 +547,7 @@ def make_handler(mon, refresh_interval):
                     interrupted = {s.id: info for s in sessions
                                    if (info := mon.interrupted_info(s))}
                 for it in items:
+                    it["project_secret_detected"] = it["project"] in detected
                     mon.with_metadata(it)
                     h = mon.hosted_by_sid.get(it["id"])
                     it["hosted"] = bool(h and h.alive())
@@ -293,16 +558,18 @@ def make_handler(mon, refresh_interval):
                     it["active_model"] = active_model(mon, it["id"], it.get("model"))
                     it["pending_interactions"] = counts.get(it["id"], 0)
                     it["interrupted"] = interrupted.get(it["id"])
-                return self._json(items)
+                return self._json(items, headers=_NO_STORE)
+            if u.path.startswith("/sessions/"):
+                query = parse_qs(u.query, keep_blank_values=True)
+                if "project" in query:
+                    return self._scoped_get(u.path, query, query["project"])
             parts = u.path.strip("/").split("/")
             if len(parts) == 3 and parts[0] == "sessions" and parts[2] == "jobs":
                 code, payload = mon.session_jobs(parts[1])
-                return self._json(payload, code)
+                return self._json(payload, code, headers=_NO_STORE)
             if len(parts) == 3 and parts[0] == "sessions" and parts[2] == "tool-result":
                 sid = parts[1]
-                mon.ensure_subagent(sid)
-                with mon.lock:
-                    s = mon.by_sid(sid)
+                s = self._get_session(sid)
                 if not s:
                     return self._json({"error": "会话不存在"}, 404)
                 ref = parse_qs(u.query).get("ref", [""])[0]
@@ -330,9 +597,7 @@ def make_handler(mon, refresh_interval):
                     return self._json({"error": "分页参数超出范围"}, 400)
                 if before is not None and frm is not None:
                     return self._json({"error": "before 与 from 不能同时使用"}, 400)
-                mon.ensure_subagent(sid)
-                with mon.lock:
-                    s = mon.by_sid(sid)
+                s = self._get_session(sid)
                 if not s:
                     return self._json({"error": "not found"}, 404)
                 # 子代理转录每一行都带 isSidechain；查看子代理时这些正是对话本身
@@ -372,7 +637,7 @@ def make_handler(mon, refresh_interval):
                         # 工具结果会原地合并：持锁完成序列化，网络写入仍在锁外。
                         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(
                             "utf-8", "replace")
-                    return self._raw(body)
+                    return self._raw(body, headers=_NO_STORE)
                 finally:
                     with mon.msg_locks_guard:
                         if mon.msg_active[cache_key] <= 1:
@@ -400,11 +665,10 @@ def make_handler(mon, refresh_interval):
                             mon.msg_locks.pop(oldest, None)
             if u.path.startswith("/sessions/"):
                 sid = u.path.split("/", 2)[2]
-                mon.ensure_subagent(sid)
+                s = self._get_session(sid)
+                if not s:
+                    return self._json({"error": "not found"}, 404)
                 with mon.lock:
-                    s = mon.by_sid(sid)
-                    if not s:
-                        return self._json({"error": "not found"}, 404)
                     d = s.detail(mon.stale_after, mon.project_of(s, mon.project_map()))
                 mon.with_metadata(d)
                 d["selected_model"] = mon.preferences.get(sid)
@@ -425,7 +689,7 @@ def make_handler(mon, refresh_interval):
                 d["hosted_id"] = h.hid if h else None
                 d["hosted_busy"] = bool(h and (h.current or h.pending or h.processing))
                 d["hosted_queued"] = h.queued_count() if h else 0
-                d["hosted_stream_job"], d["hosted_stream_text"] = _stream_snapshot(h)
+                d["hosted_stream_job"], d["hosted_stream_text"], d["hosted_stream_revision"] =                     _stream_snapshot(h)
                 d["hosted_streaming"] = d["hosted_stream_job"] is not None
                 d["hosted_rate_limit"] = util.active_rate_limit(h.last_rate_limit) if h else None
                 d["fast"] = h.fast_mode if h else None
@@ -436,7 +700,7 @@ def make_handler(mon, refresh_interval):
                 d["live_outputs"] = h.live_outputs() if h else []
                 # 命令行最近上报的权限模式；未托管时没有进程可问
                 d["permission_mode"] = h.cli_permission_mode if h else None
-                return self._json(d)
+                return self._json(d, headers=_NO_STORE)
             if u.path.startswith("/static/"):
                 return self._static(u.path[len("/static/"):])
             if u.path == "/commands":
@@ -456,10 +720,11 @@ def make_handler(mon, refresh_interval):
             if u.path == "/hosted/list":
                 with mon.lock:
                     hosts = list(mon.hosted.values())
-                return self._json([h.info() for h in hosts])
+                return self._json([h.info() for h in hosts], headers=_NO_STORE)
             if u.path.startswith("/jobs/"):
                 job = mon.job_snapshot(u.path.split("/", 2)[2])
-                return self._json(job) if job else self._json({"error": "not found"}, 404)
+                return (self._json(job, headers=_NO_STORE) if job
+                        else self._json({"error": "not found"}, 404))
             if u.path == "/events":
                 return self._sse(parse_qs(u.query).get("session", [None])[0])
             self._json({"error": "not found"}, 404)
@@ -471,17 +736,20 @@ def make_handler(mon, refresh_interval):
             except (ValueError, json.JSONDecodeError):
                 return None
 
-        def _safe_write_origin(self):
+        def _safe_write_origin(self, headers=()):
             site = self.headers.get("Sec-Fetch-Site", "").lower()
             if site == "cross-site":
-                self._json({"error": "拒绝跨站写入请求"}, 403)
+                self._json({"error": "拒绝跨站请求"}, 403, headers=headers)
                 return False
             origin = self.headers.get("Origin")
             if origin:
-                parsed = urlparse(origin)
-                host = self.headers.get("Host", "")
-                if parsed.netloc.lower() != host.lower():
-                    self._json({"error": "Origin 与当前服务不匹配"}, 403)
+                try:
+                    target = urlparse(origin).netloc.lower()
+                except ValueError:
+                    target = ""
+                host = self.headers.get("Host", "").lower()
+                if not target or target != host:
+                    self._json({"error": "Origin 与当前服务不匹配"}, 403, headers=headers)
                     return False
             return True
 
@@ -552,9 +820,92 @@ def make_handler(mon, refresh_interval):
                 "hookEventName": "PreToolUse", "permissionDecision": "deny",
                 "permissionDecisionReason": inter.message or "User skipped the question"}})
 
+        def _project_secret_scan(self):
+            from .secret_report import scan_project
+
+            headers = (("Cache-Control", "no-store"),)
+            try:
+                lengths = self.headers.get_all("Content-Length", [])
+                if len(lengths) != 1 or self.headers.get("Transfer-Encoding"):
+                    raise ValueError
+                raw = lengths[0]
+                if not raw.isascii() or not raw.isdecimal() or len(raw) > 6:
+                    raise ValueError
+                length = int(raw)
+            except ValueError:
+                self.close_connection = True
+                return self._json({"error": "无效的检查请求"}, 400, headers=headers)
+            if not 0 < length <= config.SECRET_SCAN_HTTP_BODY_LIMIT:
+                self.close_connection = True
+                return self._json({"error": "检查请求大小无效"}, 413, headers=headers)
+            deadline = time.monotonic() + 5
+            previous = self.connection.gettimeout()
+            try:
+                body = bytearray()
+                while len(body) < length:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError
+                    self.connection.settimeout(remaining)
+                    piece = self.rfile.read1(length - len(body))
+                    if not piece:
+                        raise ValueError
+                    body.extend(piece)
+                def unique(pairs):
+                    obj = dict(pairs)
+                    if len(obj) != len(pairs):
+                        raise ValueError
+                    return obj
+
+                payload = json.loads(body, object_pairs_hook=unique)
+            except TimeoutError:
+                self.close_connection = True
+                return self._json({"error": "读取检查请求超时"}, 408, headers=headers)
+            except (OSError, ValueError, RecursionError):
+                self.close_connection = True
+                return self._json({"error": "无效的检查请求"}, 400, headers=headers)
+            finally:
+                self.connection.settimeout(previous)
+            if (not isinstance(payload, dict) or payload.keys() != {"project"}
+                    or not _project_key_valid(payload["project"])):
+                return self._json({"error": "必须指定一个看板项目"}, 400, headers=headers)
+            project = payload["project"]
+            if not secret_scan_slot.acquire(blocking=False):
+                return self._json({"error": "已有密钥检查在运行，请稍后重试"}, 429, headers=headers)
+            try:
+                scope = _project_secret_scope(mon, project)
+                if scope is None:
+                    code, data = 404, {"error": "该项目未登记在看板中"}
+                else:
+                    paths, linkable, registered_agents, incomplete = scope
+                    data = scan_project(config.CLAUDE_DIR, project, paths, linkable,
+                                        registered_agents=registered_agents, incomplete=incomplete)
+                    code = 200
+            except (OSError, ValueError, RecursionError):
+                code, data = 503, {"error": "无法完成项目密钥检查"}
+            finally:
+                secret_scan_slot.release()
+            try:
+                return self._json(data, code, headers=headers)
+            except OSError:
+                self.close_connection = True
+
         def do_POST(self):
             u = urlparse(self.path)
             u = u._replace(path=decode_url_path(u.path))
+            if u.path == "/projects/secret-scan":
+                if not self._safe_write_origin(headers=(("Cache-Control", "no-store"),)):
+                    self.close_connection = True
+                    return
+                if self.headers.get("Content-Type", "").partition(";")[0].strip().lower() != "application/json":
+                    self.close_connection = True
+                    return self._json({"error": "Content-Type 必须为 application/json"}, 415,
+                                      headers=(("Cache-Control", "no-store"),))
+                if u.query:
+                    self.close_connection = True
+                    return self._json({"error": "检查请求不支持查询参数"}, 400,
+                                      headers=(("Cache-Control", "no-store"),))
+                return self._project_secret_scan()
             print(f"[http] {self.command} {self.path} 收到", flush=True)   # 请求到达即记录，响应见 log_request
             if u.path.startswith("/hook/"):
                 return self._handle_hook(u.path[len("/hook/"):])
@@ -562,6 +913,9 @@ def make_handler(mon, refresh_interval):
                 return
             if not self._safe_json_write():
                 return
+            if u.path == "/sessions/reload":
+                code, resp = mon.request_reload()
+                return self._json(resp, code)
             parts = u.path.strip("/").split("/")
             if (len(parts) == 3 and parts[0] == "sessions"
                     and parts[2] in ("resume", "dismiss-interrupted")):
@@ -732,7 +1086,11 @@ def make_handler(mon, refresh_interval):
                 except ValueError as e:
                     return self._json({"error": str(e)}, 500)
                 mon.emit(sess, "session_metadata_changed", {"id": parts[1], **metadata})
-                return self._json({"id": parts[1], **metadata})
+                # 写入响应同样只回展示口径：别名是唯一自由文本字段
+                reply = {"id": parts[1], **metadata}
+                if isinstance(reply.get("alias"), str):
+                    reply["alias"] = mask_text(reply["alias"])
+                return self._json(reply)
             if len(parts) == 3 and parts[0] == "sessions" and parts[2] == "model":
                 body = self._read_body()
                 if not isinstance(body, dict) or "model" not in body:
@@ -807,6 +1165,47 @@ def make_handler(mon, refresh_interval):
                 return self._json(h.info())
             self._json({"error": "not found"}, 404)
 
+        def _internal_file_path(self, fp):
+            """是否属于本服务的内部记录，不能走通用文件旁路。
+
+            会话展示打码不覆盖任意文件预览：转录、扫描缓存、凭据配置、
+            托管命令的实时输出根和标准 ~/.cc-switch 配置都拒绝。比较的是
+            解析后的真实路径（符号链接/目录联接已展开），URL 拼写不算数。
+            普通项目文件不受影响；也不保证识别已被复制到工作目录的副本。
+            """
+            # 配置目录与标准安装目录都可能是转录/凭据的落点，一并拒绝；
+            # 自定义 CLAUDE_CONFIG_DIR 不影响默认 ~/.claude 也不被通用预览读到。
+            roots = [config.CLAUDE_DIR, Path.home() / ".claude", Path.home() / ".cc-switch"]
+            roots.append(Path(config.TOOL_TASKS_ROOT) if config.TOOL_TASKS_ROOT
+                         else tool_tasks.tasks_root())
+            for root in roots:
+                try:
+                    root = root.resolve()
+                except OSError:
+                    continue
+                if path_is_within(fp, root):
+                    return True
+            return False
+
+        def _open_verified(self, fp):
+            """打开后核对句柄与名称仍指向同一文件：校验后换名/改指向的不能读。
+
+            st_ino 在 FAT/部分网络盘上可能恒为 0，句柄比对会退化；内部目录仍按
+            解析后的真实路径拒绝，这是平台能力的边界而不是鉴权。
+            """
+            f = open(fp, "rb")
+            try:
+                handle = os.fstat(f.fileno())
+                named = os.stat(fp)
+                if (handle.st_dev, handle.st_ino) != (named.st_dev, named.st_ino):
+                    raise OSError("文件在打开期间被替换")
+                if self._internal_file_path(Path(fp).resolve()):
+                    raise OSError("内部记录不作为普通文件读取")
+                return f
+            except Exception:
+                f.close()
+                raise
+
         def _resolve_file_path(self, raw):
             # /file 与 /fs 共用的路径校验；失败返回 (None, (错误消息, 状态码))
             fp = Path(raw)
@@ -817,6 +1216,8 @@ def make_handler(mon, refresh_interval):
                 return None, ("文件不存在", 404)
             if not fp.is_file():
                 return None, ("path 不是普通文件", 400)
+            if self._internal_file_path(fp):
+                return None, ("内部记录不作为普通文件预览", 403)
             return fp, None
 
         def _file_endpoint(self, u):
@@ -846,11 +1247,19 @@ def make_handler(mon, refresh_interval):
                 if size > config.PREVIEW_IMAGE_LIMIT:
                     return self._json({"ok": False, "error": "图片超过预览大小上限"}, 413)
                 ctype = fileview.IMAGE_TYPES.get(fp.suffix.lower(), "application/octet-stream")
-                return self._raw(fp.read_bytes(), ctype=ctype, headers=no_store)
+                try:
+                    with self._open_verified(fp) as f:
+                        data = f.read()
+                except OSError:
+                    return self._json({"ok": False, "error": "文件不可读或已被替换"}, 409)
+                return self._raw(data, ctype=ctype, headers=no_store)
             if kind in ("markdown", "text"):
                 # 只读头部：几十 MB 的日志也不能整读进内存
-                with open(fp, "rb") as f:
-                    data = f.read(fileview.TEXT_HEAD_BYTES)
+                try:
+                    with self._open_verified(fp) as f:
+                        data = f.read(fileview.TEXT_HEAD_BYTES)
+                except OSError:
+                    return self._json({"ok": False, "error": "文件不可读或已被替换"}, 409)
                 text = fileview.decode_text(data)
                 if len(text) > config.PREVIEW_TEXT_CHARS:
                     text = text[:config.PREVIEW_TEXT_CHARS] + \
@@ -875,21 +1284,27 @@ def make_handler(mon, refresh_interval):
                                            ("Accept-Ranges", "bytes")])
             if rng:
                 start, end = rng
+            # 先按句柄核对再发响应头：校验后被换成内部记录或别的文件时报错，
+            # 而不是把内容当普通文件流出去
             try:
-                self.send_response(206 if rng else 200)
-                self.send_header("Content-Type", ctype)
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Accept-Ranges", "bytes")
-                if rng:
-                    self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
-                if attachment:
-                    self.send_header("Content-Disposition",
-                                     "attachment; filename*=UTF-8''" + quote(fp.name))
-                for name, value in headers:
-                    self.send_header(name, value)
-                self.send_header("Content-Length", str(end - start + 1))
-                self.end_headers()
-                with open(fp, "rb") as f:
+                f = self._open_verified(fp)
+            except OSError:
+                return self._json({"ok": False, "error": "文件不可读或已被替换"}, 409)
+            try:
+                try:
+                    self.send_response(206 if rng else 200)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Accept-Ranges", "bytes")
+                    if rng:
+                        self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                    if attachment:
+                        self.send_header("Content-Disposition",
+                                         "attachment; filename*=UTF-8''" + quote(fp.name))
+                    for name, value in headers:
+                        self.send_header(name, value)
+                    self.send_header("Content-Length", str(end - start + 1))
+                    self.end_headers()
                     f.seek(start)
                     remaining = end - start + 1
                     while remaining > 0:
@@ -898,12 +1313,14 @@ def make_handler(mon, refresh_interval):
                             break    # 文件在 stat 之后被截断，连接随长度不符中断
                         remaining -= len(chunk)
                         self.wfile.write(chunk)
-            except OSError:
-                # 客户端中途断开（浏览器 seek 会掐掉旧请求），响应头或正文写到一半
-                # 都落到这里：Windows 上是 ConnectionAbortedError，其他平台多为
-                # BrokenPipeError/ConnectionResetError。同一个 try 也包住了打开与读取：
-                # 文件在 stat 之后被删除或截断时响应头已发出，只能随连接中断结束
-                pass
+                except OSError:
+                    # 客户端中途断开（浏览器 seek 会掐掉旧请求），响应头或正文写到一半
+                    # 都落到这里：Windows 上是 ConnectionAbortedError，其他平台多为
+                    # BrokenPipeError/ConnectionResetError。文件在 stat 之后被截断时
+                    # 响应头已发出，只能随连接中断结束
+                    pass
+            finally:
+                f.close()
 
         def _fs_endpoint(self, u):
             # /fs/<绝对路径>：浏览器直接打开原始文件时按真实类型渲染（HTML/CSS/JS/图片）。
@@ -934,8 +1351,11 @@ def make_handler(mon, refresh_interval):
             # 渲染模式不做静默截断：超限直接报错，避免半截 HTML/CSS/JS 渲染出错
             if size > fileview.TEXT_HEAD_BYTES:
                 return self._json({"ok": False, "error": "文件超过渲染大小上限"}, 413)
-            with open(fp, "rb") as f:
-                data = f.read()
+            try:
+                with self._open_verified(fp) as f:
+                    data = f.read()
+            except OSError:
+                return self._json({"ok": False, "error": "文件不可读或已被替换"}, 409)
             body = fileview.decode_text(data).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", ctype)
@@ -981,7 +1401,7 @@ def make_handler(mon, refresh_interval):
                 h = mon.hosted_by_sid.get(only)
                 if h and not h.alive():
                     h = None
-                stream_job, stream_text = _stream_snapshot(h)
+                stream_job, stream_text, stream_revision = _stream_snapshot(h)
                 if detail:
                     detail["active_model"] = active_model(mon, only, detail.get("model"))
                     merge_hosted_retry(mon, only, detail)
@@ -994,6 +1414,8 @@ def make_handler(mon, refresh_interval):
                         "active": bool(h and h.alive()
                                        and (h.current or h.processing)),
                         "job": stream_job,
+                        "hosted": getattr(h, "hid", None) if h else None,
+                        "revision": stream_revision,
                         "text": stream_text,
                     },
                     # 正在执行的命令的实时输出：tool_output 是瞬时事件，重连对账靠这份快照
@@ -1002,6 +1424,7 @@ def make_handler(mon, refresh_interval):
             else:
                 with mon.lock:
                     pmap = mon.project_map()
+                    detected = mon.secret_projects_locked(pmap)
                     unique = mon.unique_sessions()
                     interrupted = {s.id: info for s in unique
                                    if (info := mon.interrupted_info(s))}
@@ -1013,6 +1436,7 @@ def make_handler(mon, refresh_interval):
                     counts = Counter(i.session_id for i in mon.interactions.values()
                                      if i.state == "pending")
                 for item in sessions:
+                    item["project_secret_detected"] = item["project"] in detected
                     mon.with_metadata(item)
                     item["pending_interactions"] = counts.get(item["id"], 0)
                     item["interrupted"] = interrupted.get(item["id"])

@@ -4,6 +4,7 @@ import json
 import threading
 
 from . import util
+from .secret_browser import browser_interaction
 from .util import clip, strip_ansi
 
 
@@ -84,3 +85,11 @@ class Interaction:
                 "created_at": self.created_at, "state": self.state,
                 "behavior": self.behavior, "scope": self.scope,
                 "resolved_at": self.resolved_at}
+
+    def browser(self):
+        """网页展示副本：正文打码、去掉原始 tool_input，choice 用序号作答。
+
+        public() 仍保留原值，供 CLI 回写 updatedInput 与内部/测试使用；
+        网页只能拿到这个副本，打码占位符不能当作真实问题文本或选项值。
+        """
+        return browser_interaction(self.public())

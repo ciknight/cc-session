@@ -18,7 +18,7 @@ from unittest.mock import patch
 
 import monitor
 from session_preferences import PreferenceStoreError
-from claude_sessions import config, core, hook, system
+from claude_sessions import config, core, hook, http_api, system
 
 
 class ManagementAPITests(unittest.TestCase):
@@ -84,6 +84,212 @@ class ManagementAPITests(unittest.TestCase):
         self.assertEqual(events.get_nowait()['type'], 'session_metadata_changed')
         self.assertEqual(self.sess.path.read_bytes(), original)
         self.assertEqual(json.load(self.request('/sessions/sid-1/messages'))['total'], 1)
+
+    def _secret_fixture(self, project, ident, text, *, directory=None):
+        path = config.CLAUDE_DIR / 'projects' / (directory or project.name) / (ident + '.jsonl')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({'cwd': str(project), 'type': 'user',
+                                    'message': {'content': text}}) + '\n', encoding='utf-8')
+        sess = monitor.Session(ident, path)
+        sess.cwd = str(project)
+        stamp = path.stat()
+        sess.file_stamp = (stamp.st_dev, stamp.st_ino, stamp.st_mtime_ns, stamp.st_size)
+        self.mon.sessions[str(path)] = sess
+        return path, sess
+
+    def test_browser_choice_preview_masks_labels_and_index_resolves_original_answer(self):
+        from claude_sessions.interactions import Interaction
+
+        value = 'ghp_' + 'U' * 36
+        question = {'question': '检查 ' + value, 'options': [
+            {'label': '选择 ' + value, 'description': value}]}
+        inter = Interaction('choice-masked', None, {'tool_name': 'AskUserQuestion',
+                            'input': {'questions': [question]}}, session_id='sid-1',
+                            kind='choice', questions=[question])
+        self.mon.interactions[inter.id] = inter
+        response = json.load(self.request('/interactions'))
+        self.assertNotIn(value, str(response))
+        public = response['interactions'][0]
+        self.assertTrue(public['answers_indexed'])
+        self.assertEqual(public['questions'][0]['options'][0]['label'], '选择 <redacted-token>')
+        self.assertNotIn('tool_input', public)
+        with self.request('/interactions/' + inter.id + '/respond',
+                          {'behavior': 'allow', 'answers_indexed': [{'options': [0]}]},
+                          {'Content-Type': 'application/json'}) as reply:
+            self.assertNotIn(value, reply.read().decode())
+        self.assertEqual(inter.answers, {question['question']: question['options'][0]['label']})
+        self.assertIs(inter.tool_input['questions'][0], question)
+
+    def test_project_secret_scan_is_bounded_read_only_and_never_returns_secret(self):
+        self.mon.sessions.pop(str(self.sess.path))
+        value = 'ghp_' + 'U' * 36
+        ident = '12345678-1234-1234-1234-123456789abc'
+        path, _ = self._secret_fixture(self.project, ident, value)
+        foreign, _ = self._secret_fixture(self.root / 'project-other',
+                                          '12345678-1234-1234-1234-123456789acd', value)
+        before = (path.read_bytes(), foreign.read_bytes())
+        with self.request('/projects/secret-scan', {'project': str(self.project)},
+                          {'Content-Type': 'application/json'}) as response:
+            self.assertEqual(response.headers['Cache-Control'], 'no-store')
+            body = response.read().decode()
+        self.assertNotIn(value, body)
+        self.assertEqual(json.loads(body), {'findings': [{'sid': ident, 'line': 1,
+                         'rule': 'github-token', 'count': 1, 'linkable': True}],
+                         'scanned': 1, 'skipped': 0, 'incomplete': False})
+        self.assertEqual((path.read_bytes(), foreign.read_bytes()), before)
+        for payload, headers, status in (
+                ({'project': str(self.project), 'apply': True}, {'Content-Type': 'application/json'}, 400),
+                ({'project': str(self.root)}, {'Content-Type': 'application/json'}, 404),
+                ({'project': str(self.project)}, {'Content-Type': 'application/json',
+                                                'Origin': 'http://outside.invalid'}, 403)):
+            with self.assertRaises(HTTPError) as error:
+                self.request('/projects/secret-scan', payload, headers)
+            self.assertEqual(error.exception.code, status)
+
+    def test_project_secret_scan_rejects_concurrent_request_without_blocking_the_list(self):
+        from claude_sessions import secret_report
+
+        entered = threading.Event()
+        release = threading.Event()
+        completed = []
+        headers = {'Content-Type': 'application/json'}
+        self._secret_fixture(self.project, '12345678-1234-1234-1234-123456789abc', '正常')
+
+        def hold(*args, **kwargs):
+            entered.set()
+            release.wait(3)
+            raise OSError('不应该返回这个异常原文')
+
+        def first():
+            try:
+                self.request('/projects/secret-scan', {'project': str(self.project)}, headers)
+            except HTTPError as error:
+                with error:
+                    completed.append((error.code, error.read().decode()))
+
+        worker = threading.Thread(target=first, daemon=True)
+        with patch.object(secret_report, 'scan_project', side_effect=hold):
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(2))
+                with self.assertRaises(HTTPError) as error:
+                    self.request('/projects/secret-scan', {'project': str(self.project)}, headers)
+                self.assertEqual(error.exception.code, 429)
+                self.assertTrue(json.load(self.request('/sessions')))
+            finally:
+                release.set()
+                worker.join(timeout=3)
+        self.assertEqual(completed, [(503, '{"error":"无法完成项目密钥检查"}')])
+        with self.request('/projects/secret-scan', {'project': str(self.project)}, headers) as result:
+            self.assertEqual(result.status, 200)
+
+    def test_project_scoped_session_never_falls_back_to_a_same_sid_in_another_project(self):
+        ident = '12345678-1234-1234-1234-123456789abc'
+        _, here = self._secret_fixture(self.project, ident, '本项目')
+        _, there = self._secret_fixture(self.root / 'project-other', ident, '另一个项目')
+        here.last_event_ts, there.last_event_ts = 2, 3
+        suffix = '?' + urllib.parse.urlencode({'project': str(self.project)})
+        base = '/sessions/' + ident
+        for path in (base, base + '/messages', base + '/tool-result'):
+            with self.assertRaises(HTTPError) as error:
+                self.request(path + suffix)
+            self.assertEqual(error.exception.code, 409)
+        self.assertEqual(self._message_texts(json.load(self.request(base + '/messages'))), ['另一个项目'])
+        del self.mon.sessions[str(there.path)]
+        scoped = json.load(self.request(base + '/messages' + suffix))
+        self.assertEqual(self._message_texts(scoped), ['本项目'])
+        self.assertEqual((scoped['report_readonly'], scoped['project'], scoped['id']),
+                         (True, str(self.project), ident))
+        self.assertTrue(json.load(self.request(base + suffix))['report_readonly'])
+        del self.mon.sessions[str(here.path)]
+        self.mon.sessions[str(there.path)] = there
+        with self.assertRaises(HTTPError) as error:
+            self.request(base + '/messages' + suffix)
+        self.assertEqual(error.exception.code, 404)
+
+    def test_project_scoped_messages_reject_mixed_cwd_on_same_inode(self):
+        ident = '12345678-1234-1234-1234-123456789abc'
+        path, sess = self._secret_fixture(self.project, ident, '正常记录')
+        query = '?' + urllib.parse.urlencode({'project': str(self.project)})
+        base = '/sessions/' + ident
+        self.assertEqual(self._message_texts(json.load(self.request(base + '/messages' + query))), ['正常记录'])
+        other = self.root / 'project-other'
+        with path.open('ab') as stream:
+            for cwd, text in ((other, '不应看到的内容'), (self.project, '原项目')):
+                stream.write((json.dumps({'cwd': str(cwd), 'type': 'user',
+                                          'message': {'content': text}}) + '\n').encode())
+        self.assertEqual(path.stat().st_ino, sess.file_stamp[1])
+        for endpoint in (base, base + '/messages', base + '/tool-result'):
+            with self.assertRaises(HTTPError) as error:
+                self.request(endpoint + query)
+            self.assertEqual(error.exception.code, 409)
+
+    def test_project_scoped_tool_result_reads_only_the_prevalidated_snapshot(self):
+        ident = '12345678-1234-1234-1234-123456789abc'
+        path, sess = self._secret_fixture(self.project, ident, '正常记录')
+        text = '合成工具结果' * 2000
+        record = {'type': 'user', 'cwd': str(self.project), 'message': {'content': [
+                    {'type': 'tool_result', 'tool_use_id': 'synthetic', 'content': text}]}}
+        with path.open('ab') as stream:
+            stream.write((json.dumps(record) + '\n').encode())
+        self.assertEqual(path.stat().st_ino, sess.file_stamp[1])
+        query = urllib.parse.urlencode({'project': str(self.project)})
+        base = '/sessions/' + ident
+        messages = json.load(self.request(base + '/messages?' + query))['messages']
+        ref = messages[-1]['parts'][0]['full_ref']
+        with self.request(base + '/tool-result?' + query + '&ref=' + ref) as response:
+            self.assertEqual(response.read().decode(), text)
+            self.assertEqual(response.headers['Cache-Control'], 'no-store')
+
+    def test_project_secret_scan_marks_unknown_sibling_as_incomplete(self):
+        self.mon.sessions.pop(str(self.sess.path))
+        self._secret_fixture(self.project, '12345678-1234-1234-1234-123456789abc', '正常')
+        _, unknown = self._secret_fixture(self.project, '12345678-1234-1234-1234-123456789acd', '未知')
+        unknown.cwd = None
+        with self.request('/projects/secret-scan', {'project': str(self.project)},
+                          {'Content-Type': 'application/json'}) as response:
+            report = json.load(response)
+        self.assertTrue(report['incomplete'])
+        self.assertEqual(report['findings'], [])
+
+    def test_project_scoped_subagent_opens_actual_parent_only_and_checks_source_inode(self):
+        parent_id = '12345678-1234-1234-1234-123456789abc'
+        parent, _ = self._secret_fixture(self.project, parent_id, '父会话')
+        path = parent.with_suffix('') / 'subagents' / 'agent-aaa.jsonl'
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({'type': 'user', 'isSidechain': True,
+                                   'message': {'content': '目标子会话'}}) + '\n', encoding='utf-8')
+        query = '?' + urllib.parse.urlencode({'project': str(self.project)})
+        sid = urllib.parse.quote(parent_id + '::agent-aaa', safe='')
+        endpoint = '/sessions/' + sid + '/messages' + query
+        self.assertEqual(self._message_texts(json.load(self.request(endpoint))), ['目标子会话'])
+        staged = path.with_suffix('.staged')
+        staged.write_text(self._message_line('不要打开的替代文件'), encoding='utf-8')
+        staged.replace(path)
+        with self.assertRaises(HTTPError) as error:
+            self.request(endpoint)
+        self.assertEqual(error.exception.code, 409)
+
+    def test_project_secret_badge_appears_in_http_and_global_snapshot_only(self):
+        value = 'ghp_' + 'D' * 36
+        ident = '12345678-1234-1234-1234-123456789abc'
+        _, found = self._secret_fixture(self.project, ident, value)
+        other = self.root / 'project-other'
+        self._secret_fixture(other, '12345678-1234-1234-1234-123456789acd', '正常')
+        self.mon.first_scan_done = True
+        events = queue.Queue()
+        self.mon.subscribers.append(events)
+        self.mon.webhook = 'http://invalid.example'
+        self.mon.webhook_queue = queue.Queue()
+        self.mon._observe_secret_line(found, {'type': 'user', 'message': {'content': value}}, 0, b'')
+        event = events.get_nowait()
+        self.assertEqual((event['type'], event['session'], event['data']),
+                         ('project_secret_detected', None, {}))
+        self.assertTrue(self.mon.webhook_queue.empty())
+        for items in (json.load(self.request('/sessions')), self.snapshot()):
+            self.assertNotIn(value, repr(items))
+            self.assertEqual({item['project']: item['project_secret_detected'] for item in items},
+                             {str(self.project): True, str(other): False})
 
     def test_project_starred_roundtrip_snapshot_and_sse(self):
         cwd = str(self.project)
@@ -553,25 +759,23 @@ class ManagementAPITests(unittest.TestCase):
         path.write_text(self._message_line("one"), encoding="utf-8")
         extra = self._message_line("two")
 
-        class GrowingPath:
-            def __init__(self, target):
-                self.target = target
-                self.armed = True
+        # 消息窗以打开的句柄采样身份/大小；仍要覆盖采样之后、读取之前发生的追加。
+        real_fstat = http_api.os.fstat
+        armed = True
 
-            def __fspath__(self):
-                return str(self.target)
+        def growing_fstat(fd):
+            nonlocal armed
+            stamp = real_fstat(fd)
+            if armed and stamp.st_ino == path.stat().st_ino:
+                armed = False
+                with path.open("a", encoding="utf-8") as stream:
+                    stream.write(extra)
+            return stamp
 
-            def stat(self):
-                size = self.target.stat().st_size
-                if self.armed:
-                    self.armed = False
-                    with self.target.open("a", encoding="utf-8") as stream:
-                        stream.write(extra)
-                return SimpleNamespace(st_size=size)
-
-        sess = monitor.Session("grow", GrowingPath(path))
+        sess = monitor.Session("grow", path)
         self.mon.sessions[str(path)] = sess
-        first = json.load(self.request("/sessions/grow/messages"))
+        with patch.object(http_api.os, "fstat", growing_fstat):
+            first = json.load(self.request("/sessions/grow/messages"))
         second = json.load(self.request("/sessions/grow/messages"))
         self.assertEqual(self._message_texts(first), ["one", "two"])
         self.assertEqual(self._message_texts(second), ["one", "two"])

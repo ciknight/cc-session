@@ -4,7 +4,12 @@ import threading
 from collections import Counter, deque
 
 from . import config, usage, util
+from .secret_display import mask_text
 from .util import project_root
+
+
+def _mask_text_value(value):
+    return mask_text(value) if isinstance(value, str) else value
 
 
 class Session:
@@ -79,6 +84,7 @@ class Session:
         self.scan_baseline = None
         self.file_stamp = None       # 当前进程上次观察到的 (设备, 文件号, mtime_ns, size)
         self.replay_until = 0        # 初始文件末尾；仅该字节位置之前的完整行是历史
+        self.secret_replay_until = 0 # 检测水位独立于事件静音，按文件创建时间确定
         self.backfilling = False     # 回填未追平时不判断中断或销账
         self.recent = deque(maxlen=50)
         self.tail_sample = b""        # 文件末尾 4 KiB，用于校验扫描缓存没有过期
@@ -127,6 +133,11 @@ class Session:
                     "version", "git_branch", "first_user", "last_user",
                     "last_assistant", "agent_name"):
             value = data.get(key)
+            if key in ("title", "ai_title", "custom_title",
+                       "first_user", "last_user", "last_assistant"):
+                # 旧缓存是打码前写入的：恢复时先按展示口径洗一遍，
+                # 新缓存已打码，重复处理无副作用
+                value = _mask_text_value(value)
             if isinstance(value, str) or value is None:
                 setattr(self, key, value)
         for key in ("first_ts", "last_event_ts", "last_input_ts",
@@ -148,16 +159,23 @@ class Session:
             self.state = state
         tasks = data.get("tasks")
         if isinstance(tasks, dict):
-            self.tasks = {str(k): v for k, v in tasks.items() if isinstance(v, dict)}
+            self.tasks = {str(k): dict(v) for k, v in tasks.items() if isinstance(v, dict)}
+            for task in self.tasks.values():
+                for key in ("subject", "description"):
+                    if key in task:
+                        task[key] = _mask_text_value(task[key])
         subagents = data.get("subagents")
         if isinstance(subagents, list):
-            self.subagents = [x for x in subagents if isinstance(x, dict)]
+            self.subagents = [dict(x) for x in subagents if isinstance(x, dict)]
             # 旧缓存条目没有 tid/state：无法继续配对，一律视为已完成
             for sub in self.subagents:
                 if not isinstance(sub.get("state"), str):
                     sub["state"] = "done"
                 if not isinstance(sub.get("tid"), str):
                     sub["tid"] = ""
+                for key in ("description", "prompt"):
+                    if isinstance(sub.get(key), str):
+                        sub[key] = mask_text(sub[key])
         self.active_agents = {x for x in (data.get("active_agents") or []) if isinstance(x, str)}
         self.pending_tools = {x for x in (data.get("pending_tools") or []) if isinstance(x, str)}
         tool_uses = data.get("tool_uses")
@@ -187,7 +205,10 @@ class Session:
             # 重启后被当成新消息计一次，再由 carried 扣回）
             self.usage_seen = usage.UsageSeen()
         error = data.get("last_api_error")
-        self.last_api_error = error if isinstance(error, dict) else None
+        self.last_api_error = dict(error) if isinstance(error, dict) else None
+        if self.last_api_error is not None and isinstance(
+                self.last_api_error.get("text"), str):
+            self.last_api_error["text"] = mask_text(self.last_api_error["text"])
         activity = data.get("activity")
         self.activity = activity if isinstance(activity, dict) else None
 

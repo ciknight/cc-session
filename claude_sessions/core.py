@@ -27,7 +27,12 @@ from session_preferences import (_atomic_json_dump, APPROVAL_MODES, ApprovalPref
                                  model_args, validate_effort, validate_model)
 from cc_switch import CCSwitch
 
-from . import config, liveness, system, usage, usage_history, util
+from . import config, liveness, secret_processes, system, usage, usage_history, util
+from .secret_browser import browser_event
+from .secret_display import mask_text
+from .secret_pending import PendingSecrets
+from .secret_rewrite import rewrite_file
+from .secret_rules import SecretRules
 from .util import clip, message_content, message_summary, _arg_present
 from .session import Session
 from .transcript import (AGENT_ID_RE, classify_user_line, TASK_TOOL_USE_ID_RE,
@@ -36,6 +41,17 @@ from .hosted import Hosted
 from .orphans import OrphanWatcher
 from .prompts import PromptTemplates
 from .turn_ledger import TurnLedger
+
+
+def _mask_clip(value, limit=300):
+    """展示文本：先按完整原文打码再裁剪，跨裁剪边界的候选不会只剩半段。"""
+    if isinstance(value, str):
+        return clip(mask_text(value), limit)
+    return clip(value, limit)
+
+
+def _mask_value(value):
+    return mask_text(value) if isinstance(value, str) else value
 
 
 # 续跑没跑完的托管回合时发给命令行的提示（原文见设计文档）
@@ -96,11 +112,25 @@ class Monitor:
         self.changing_approvals = set()
         self.history_lock = threading.RLock()
         self.replay = threading.local()   # 只静音当前扫描线程，不能吞掉并发的实时事件
+        self.secret_rules = SecretRules()
+        # 归 mon.lock，仅存内存。已确认的归属不随同路径转录换代迁移。
+        self.secret_path_roots = {}          # 命中转录路径 -> 已确认的项目根集合
+        self.secret_unassigned_paths = {}    # 主转录路径 -> 归属待确认的命中转录路径集合
+        self.secret_pending = PendingSecrets()
+        self.secret_exit = secret_processes.ExitEvidence()
+        self.secret_rewriting = set()    # 归 mon.lock，与托管/一次性任务预约互斥
+        self.secret_writer_epochs = {}   # 归 mon.lock；只为有待处理命中的会话保留
+        self.secret_observed_writers = {}  # 单个脱敏线程持有，仅保存与退出证据配对的身份
+        self.secret_worker = None
+        self.secret_started_ns = time.time_ns()
+        self.secret_work_at = 0.0
         self.missing_since = {}
         self.last_lazy_prune = 0.0
         self.last_scan_success = None
         self.scan_thread = None
         self.maintenance_wakeup = threading.Event()
+        # 手动「重新加载会话」请求：归 self.lock；首轮扫描完成前只保持 pending
+        self.reload_pending = False
         # 正在执行的托管回合登记表：服务被杀后重启，表里残留的就是"没跑完"的回合
         self.turn_ledger = TurnLedger(config.CLAUDE_DIR / "claude-sessions" / "hosted-turns.json")
         self.resume_attempts = {}  # sid -> [续跑时刻…]：限流用，内存态、不跨重启
@@ -206,6 +236,9 @@ class Monitor:
         """仅装饰公开投影，不修改 Session/title/扫描缓存。"""
         if summary is not None:
             summary.update(self.metadata.get(summary["id"]))
+            # 别名是唯一自由文本字段：进浏览器前按展示口径打码
+            if isinstance(summary.get("alias"), str):
+                summary["alias"] = mask_text(summary["alias"])
         return summary
 
     def set_project_starred(self, cwd, starred):
@@ -298,6 +331,32 @@ class Monitor:
     def project_of(self, sess, pmap):
         return pmap.get(util.project_root(sess.cwd))
 
+    def secret_projects_locked(self, pmap) -> set[str]:
+        """按实际父转录归并新命中；调用方持有 mon.lock，不读盘。"""
+        # 父文件被剪枝后，只按原生路径组件找仍可见的祖先项目；POSIX 的大小写
+        # 和反斜杠不能折叠，否则会把历史标记误归给别的项目。
+        projects = set()
+        normalized = None
+        for root in {root for roots in self.secret_path_roots.values() for root in roots}:
+            if project := pmap.get(root):
+                projects.add(project)
+                continue
+            if normalized is None:
+                normalized = {}
+                for cwd, project in pmap.items():
+                    normalized.setdefault(os.path.normcase(os.path.normpath(cwd)), project)
+            path = os.path.normcase(os.path.normpath(root))
+            project = None
+            while path:
+                project = normalized.get(path, project)
+                parent = os.path.dirname(path)
+                if parent == path:
+                    break
+                path = parent
+            if project:
+                projects.add(project)
+        return projects
+
     def known_project_cwd(self, cwd):
         if not isinstance(cwd, str) or not cwd:
             return False
@@ -331,6 +390,8 @@ class Monitor:
         # 子代理默认懒加载；这里补加载以保留“只读、拒绝发送”的 400 语义
         self.ensure_subagent(sid)
         with self.lock:
+            if sid in self.secret_rewriting:
+                return 409, {"error": "会话正在脱敏，请稍后重试"}
             if sid in self.starting_sids or sid in self.changing_approvals:
                 return 409, {"error": "托管或审批模式正在变更，请稍后重试"}
             h = self.hosted_by_sid.get(sid)
@@ -353,6 +414,8 @@ class Monitor:
         except ValueError as e:
             return 400, {"error": str(e)}
         with self.lock:
+            if sid in self.secret_rewriting:
+                return 409, {"error": "会话正在脱敏，请稍后重试"}
             if sid in self.starting_sids or sid in self.changing_approvals:
                 return 409, {"error": "托管或审批模式正在变更，请稍后重试"}
             h = self.hosted_by_sid.get(sid)
@@ -386,7 +449,9 @@ class Monitor:
             queued = sid in self.busy
             # 在占用 busy 的同一临界区复核：检查目录/保存偏好期间可能已启动托管。
             owner = self.hosted_by_sid.get(sid)
-            if sid in self.starting_sids or (owner and owner.status != "exited"):
+            if sid in self.secret_rewriting:
+                error, code = "会话正在脱敏，请稍后重试", 409
+            elif sid in self.starting_sids or (owner and owner.status != "exited"):
                 error, code = "托管状态已变化，请刷新确认后再发送", 409
             elif queued and len(self.remote_queues.get(sid, ())) >= config.REMOTE_QUEUE_LIMIT:
                 error, code = "remote message queue is full", 429
@@ -400,6 +465,8 @@ class Monitor:
                 self.remote_queues.setdefault(sid, deque()).append((job, text, selected))
             else:
                 self.busy.add(sid)
+                if sid in self.secret_writer_epochs:
+                    self.secret_writer_epochs[sid] += 1
                 job["status"] = "running"
             status = job["status"]
         self.queue_changed(sid)
@@ -567,7 +634,8 @@ class Monitor:
     def _new_job(self, sid, text, selected_model=None, owner=None):
         job = {"id": secrets.token_hex(6), "session": sid, "status": "queued",
                "started_at": util.now_ts(), "finished_at": None,
-               "text": clip(message_summary(text), 200),
+               # 作业摘要会进网页事件、/jobs 与中断横幅：在 200 字裁剪之前打码
+               "text": clip(mask_text(message_summary(text)), 200),
                "requested_model": selected_model, "_owner": owner,
                "result": None, "error": None, "result_session_id": None}
         with self.lock:
@@ -598,7 +666,12 @@ class Monitor:
 
     @staticmethod
     def _job_public(job):
-        return {k: v for k, v in job.items() if not k.startswith("_")}
+        out = {k: v for k, v in job.items() if not k.startswith("_")}
+        # 结果与错误是模型/进程输出，可能夹带密钥；对外副本统一打码
+        for key in ("result", "error"):
+            if isinstance(out.get(key), str):
+                out[key] = mask_text(out[key])
+        return out
 
     def job_snapshot(self, jid):
         with self.lock:
@@ -611,9 +684,12 @@ class Monitor:
 
     @staticmethod
     def _job_summary(job, position=None):
+        error = job["error"]
+        if isinstance(error, str):
+            error = mask_text(error)
         return {"id": job["id"], "status": job["status"], "text": job["text"],
                 "requested_model": job["requested_model"], "created_at": job["started_at"],
-                "finished_at": job["finished_at"], "error": job["error"],
+                "finished_at": job["finished_at"], "error": error,
                 "cancellable": position is not None and job["status"] == "queued",
                 "position": position}
 
@@ -698,6 +774,8 @@ class Monitor:
                     return 404, {"error": "session not found"}
                 if sess.is_subagent:
                     return 400, {"error": "子代理会话只读，不能托管"}
+                if resume_id in self.secret_rewriting:
+                    return 409, {"error": "会话正在脱敏，请稍后重试"}
                 if resume_id in self.starting_sids or resume_id in self.busy:
                     return 409, {"error": "会话正在启动托管或执行一次性消息"}
                 if self.approvals.error:
@@ -710,6 +788,8 @@ class Monitor:
                         resume_id, expected=resume_source["rec"])):
                     return 409, {"error": "中断记录已变化，请刷新后重试"}
                 self.starting_sids.add(resume_id)
+                if resume_id in self.secret_writer_epochs:
+                    self.secret_writer_epochs[resume_id] += 1
                 cwd = cwd or sess.cwd
         started = False
         try:
@@ -822,7 +902,12 @@ class Monitor:
         if (finished_at or 0) >= rec["started_at"]:
             self.turn_ledger.discard(sess.id, expected=rec)
             return None
-        return {"started_at": rec["started_at"], "prompt": rec["prompt"], "approval": rec["approval"],
+        prompt = rec.get("prompt")
+        # 旧记录可能是打码前写入的：横幅展示前统一再打一次码
+        if isinstance(prompt, str):
+            prompt = mask_text(prompt)
+        return {"started_at": rec["started_at"], "prompt": prompt,
+                "approval": rec["approval"],
                 "effort": rec["effort"], "model": rec["model"]}
 
     def resume_interrupted(self, sid, started_at=UNSET):
@@ -837,6 +922,8 @@ class Monitor:
             sess = self.by_sid(sid)
             if not sess:
                 return 404, {"error": "session not found"}
+            if sid in self.secret_rewriting:
+                return 409, {"error": "会话正在脱敏，请稍后重试"}
             rec = self.turn_ledger.get(sid)
             if (not rec or not self.interrupted_info(sess)
                     or (started_at is not UNSET and rec["started_at"] != started_at)):
@@ -909,8 +996,10 @@ class Monitor:
         return shlex.join(args)
 
     def pending_interactions(self, sid=None):
+        # 网页只拿浏览器副本：正文打码、不含原始 tool_input；
+        # 内部审批回写（updatedInput）仍走 Interaction.public()/tool_input
         with self.lock:
-            items = [i.public() for i in self.interactions.values()
+            items = [i.browser() for i in self.interactions.values()
                      if i.state == "pending" and (sid is None or i.session_id == sid)]
         return sorted(items, key=lambda item: item["created_at"])
 
@@ -1005,6 +1094,46 @@ class Monitor:
             resp["warning"] = warning
         return 200, resp
 
+    @staticmethod
+    def _indexed_answers(inter, items):
+        """把网页提交的 0 基序号答案还原成协议里的 {问题原文: 答案}。
+
+        网页看到的问题与选项可能已打码，不能用显示文本当键或答案；
+        这里只按仍然待处理的原题与原选项映射。返回 (answers, error)。
+        """
+        questions = inter.questions if isinstance(inter.questions, list) else []
+        if not isinstance(items, list) or len(items) != len(questions):
+            return None, "答案数量与问题不一致"
+        normalized = {}
+        for question, item in zip(questions, items):
+            if not isinstance(question, dict) or not isinstance(question.get("question"), str):
+                return None, "问题格式无效"
+            text = question["question"]
+            if not isinstance(item, dict):
+                return None, "答案格式无效"
+            free = item.get("free")
+            if isinstance(free, str) and free.strip():
+                normalized[text] = free.strip()
+                continue
+            options = question.get("options") or []
+            picked = item.get("options")
+            if not isinstance(picked, list) or not picked:
+                return None, f"缺少问题答案: {text}"
+            if len(picked) > 1 and question.get("multiSelect") is not True:
+                return None, f"单选问题只能选一个选项: {text}"
+            labels = []
+            for index in picked:
+                if not isinstance(index, int) or isinstance(index, bool) \
+                        or not 0 <= index < len(options):
+                    return None, f"选项序号无效: {text}"
+                option = options[index]
+                label = option.get("label") if isinstance(option, dict) else None
+                if not isinstance(label, str):
+                    return None, f"选项格式无效: {text}"
+                labels.append(label)
+            normalized[text] = ", ".join(labels)
+        return normalized, None
+
     def respond_interaction(self, iid, body):
         if not isinstance(body, dict):
             return 400, {"error": "invalid JSON body"}
@@ -1024,26 +1153,36 @@ class Monitor:
                 return 409, {"error": "interaction already resolved"}
             if scope == "always" and not inter.allow_always:
                 return 400, {"error": "该请求不允许始终允许"}
+            if behavior == "allow" and (inter.browser().get("preview") or {}).get("unavailable"):
+                # 预览无法安全生成时不能盲批：只允许拒绝/跳过，避免用户批准看不见的命令
+                return 409, {"error": "审批预览无法安全生成，只能拒绝或跳过"}
             if inter.kind == "choice" and behavior == "allow":
-                answers = body.get("answers")
-                if not isinstance(answers, dict):
-                    return 400, {"error": "choice 必须提供 answers"}
-                normalized = {}
-                for question in inter.questions:
-                    if not isinstance(question, dict) \
-                            or not isinstance(question.get("question"), str):
-                        return 400, {"error": "问题格式无效"}
-                    text = question["question"]
-                    answer = answers.get(text)
-                    if not isinstance(answer, str) or not answer.strip():
-                        return 400, {"error": f"缺少问题答案: {text}"}
-                    normalized[text] = answer.strip()
-                inter.answers = normalized
+                if "answers_indexed" in body:
+                    # 网页约定的作答格式：与问题同序，每项 {free} 或 {options:[序号]}
+                    answers, error = self._indexed_answers(inter, body["answers_indexed"])
+                    if error:
+                        return 400, {"error": error}
+                    inter.answers = answers
+                else:
+                    answers = body.get("answers")
+                    if not isinstance(answers, dict):
+                        return 400, {"error": "choice 必须提供 answers"}
+                    normalized = {}
+                    for question in inter.questions:
+                        if not isinstance(question, dict) \
+                                or not isinstance(question.get("question"), str):
+                            return 400, {"error": "问题格式无效"}
+                        text = question["question"]
+                        answer = answers.get(text)
+                        if not isinstance(answer, str) or not answer.strip():
+                            return 400, {"error": f"缺少问题答案: {text}"}
+                        normalized[text] = answer.strip()
+                    inter.answers = normalized
             reason = body.get("reason")
             reason = clip(reason, 500) if isinstance(reason, str) else None
             if not inter.resolve(behavior, scope, reason):
                 return 409, {"error": "interaction already resolved"}
-        return 200, inter.public()
+        return 200, inter.browser()
 
     # ---------- 事件分发 ----------
     def next_seq(self):
@@ -1051,19 +1190,27 @@ class Monitor:
             self.event_seq += 1
             return self.event_seq
 
-    def emit(self, sess, kind, data, transient=False):
+    def emit(self, sess, kind, data, transient=False, browser_data=None):
+        """分发事件：自己人（SSE / recent）拿打码后的展示副本，webhook 拿原始事件。
+
+        browser_data 给调用方覆盖投影；不传时按事件类型自动生成。
+        源对象与 webhook 协议不变，浏览器不能从任何一路拿到原值。
+        """
         if not self.first_scan_done or getattr(self.replay, "active", False):
             return
+        if browser_data is None:
+            browser_data = browser_event(kind, data)
         # 序号分配、非阻塞入队不可分割，避免不同线程把较小序号投到后面。
         with self.event_lock:
             self.event_seq += 1
             ev = {"ts": util.now_ts(), "seq": self.event_seq,
                   "session": sess.id if sess else None, "type": kind, "data": data}
+            browser_ev = {**ev, "data": browser_data}
             if not transient and sess is not None:
-                sess.recent.append(ev)
+                sess.recent.append(browser_ev)
             for q in list(self.subscribers):
                 try:
-                    q.put_nowait(ev)
+                    q.put_nowait(browser_ev)
                 except queue.Full:
                     # 不再静默丢事件：客户端无法察觉缺口，看板会悄悄过期。
                     # 标记溢出让 SSE 循环断开连接，客户端重连后走 snapshot 全量对账
@@ -1205,8 +1352,18 @@ class Monitor:
             return
         if not isinstance(obj, dict):
             return
-        if isinstance(obj.get("cwd"), str) and obj["cwd"]:
+        if isinstance(obj.get("cwd"), str) and obj["cwd"] and obj["cwd"] != sess.cwd:
             sess.cwd = obj["cwd"]
+            if not sess.is_subagent:
+                key = str(sess.path)
+                with self.lock:
+                    self._assign_waiting_secret_paths_locked(key, sess.cwd)
+        secret_line = getattr(self.replay, "secret_line", None)
+        if secret_line is not None:
+            try:
+                self._observe_secret_line(sess, obj, *secret_line)
+            except (OSError, ValueError, RecursionError):
+                util.safe_log("[secrets] 新记录检测失败，可按项目手动复查", flush=True)
         if obj.get("gitBranch"):
             sess.git_branch = obj["gitBranch"]
         if obj.get("version"):
@@ -1224,11 +1381,16 @@ class Monitor:
         typ = obj.get("type")
 
         if typ == "ai-title":
-            sess.ai_title = obj.get("aiTitle") or sess.ai_title
+            value = obj.get("aiTitle")
+            if isinstance(value, str):
+                value = mask_text(value)
+            sess.ai_title = value or sess.ai_title
             sess.title = sess.custom_title or sess.ai_title or sess.title
             return
         if typ == "custom-title":
             value = obj.get("customTitle")
+            if isinstance(value, str):
+                value = mask_text(value)
             if value is not None:
                 sess.custom_title = value or None
                 sess.title = sess.custom_title or sess.ai_title or sess.title
@@ -1249,7 +1411,10 @@ class Monitor:
                 # 文本优先取 error.formatted，比只有 "Connection error." 的
                 # error.message 更能说明是 DNS、网关还是服务端故障。
                 data = util.api_error_fields(obj)
-                sess.last_api_error = {"ts": ts_epoch or util.now_ts(), **data}
+                # 会话详情里展示的错误文本先打码；事件本身保持原语义，
+                # 浏览器副本由 emit 统一投影
+                sess.last_api_error = {"ts": ts_epoch or util.now_ts(), **data,
+                                       "text": mask_text(data["text"])}
                 self._set_activity(sess, "retry", "模型服务重试中",
                                    attempt=data.get("retry_attempt"),
                                    max_retries=data.get("max_retries"),
@@ -1297,8 +1462,8 @@ class Monitor:
                     sess.last_api_error = None
                     sess.last_input_ts = ts_epoch or util.now_ts()
                     if sess.first_user is None:
-                        sess.first_user = clip(summary, 80)
-                    sess.last_user = clip(summary)
+                        sess.first_user = clip(mask_text(summary), 80)
+                    sess.last_user = clip(mask_text(summary))
                     self._set_activity(sess, "model", "等待模型响应")
                     self._set_working(sess)
                     self.emit(sess, "user_message", {"text": sess.last_user})
@@ -1320,9 +1485,9 @@ class Monitor:
                 text = _result_text(msg)
                 data = util.api_error_fields({"error": obj.get("error")})
                 if text:
-                    data["text"] = clip(text, 300)
+                    data["text"] = clip(mask_text(text), 300)
                     data["kind"] = util.classify_api_error(
-                        text, data.get("status"))
+                        text, data.get("status"))   # 分类基于原文
                 if not sidechain:
                     sess.last_api_error = {"ts": ts_epoch or util.now_ts(), **data}
                     self.emit(sess, "api_error", data)
@@ -1351,7 +1516,7 @@ class Monitor:
                 if not isinstance(b, dict):
                     continue
                 if b.get("type") == "text" and b.get("text") and (not sidechain or sess.is_subagent):
-                    sess.last_assistant = clip(b["text"])
+                    sess.last_assistant = clip(mask_text(b["text"]))
                     sess.last_api_error = None   # 重试成功，已有正常输出
                     self._set_activity(sess, "output", "模型输出中")
                     self.emit(sess, "assistant_message", {"text": sess.last_assistant,
@@ -1422,8 +1587,8 @@ class Monitor:
             if tid:
                 sess.active_agents.add(tid)
             sub = {"type": inp.get("subagent_type") or "general-purpose",
-                   "description": clip(inp.get("description", ""), 120),
-                   "prompt": clip(inp.get("prompt", ""), 2000),
+                   "description": _mask_clip(inp.get("description", ""), 120),
+                   "prompt": _mask_clip(inp.get("prompt", ""), 2000),
                    "model": clip(inp.get("model", ""), 120) if inp.get("model") else "",
                    "ts": util.now_ts(),
                    "tid": tid or "",
@@ -1436,15 +1601,17 @@ class Monitor:
         elif name == "TaskCreate":
             sess.task_seq += 1
             task_id = str(sess.task_seq)  # Claude Code 任务 id 从 1 递增；若有 tasks 目录会被覆盖校正
-            sess.tasks[task_id] = {"id": task_id, "subject": inp.get("subject", ""),
-                                   "description": inp.get("description", ""), "status": "pending"}
+            sess.tasks[task_id] = {"id": task_id,
+                                   "subject": _mask_value(inp.get("subject", "")),
+                                   "description": _mask_value(inp.get("description", "")),
+                                   "status": "pending"}
             self.emit(sess, "task_created", dict(sess.tasks[task_id]))
         elif name == "TaskUpdate":
             task = sess.tasks.get(str(inp.get("taskId")))
             if task is not None:
                 for k in ("status", "subject", "description"):
                     if k in inp:
-                        task[k] = inp[k]
+                        task[k] = _mask_value(inp[k]) if k != "status" else inp[k]
                 if task["status"] == "deleted":
                     sess.tasks.pop(task["id"], None)
                 self.emit(sess, "task_updated", {"id": task["id"], "status": inp.get("status"),
@@ -1501,6 +1668,196 @@ class Monitor:
                            "description": sub.get("description")})
                 break
 
+    # ---------- 新转录脱敏 ----------
+    @staticmethod
+    def _secret_label(sid):
+        # 转录文件名与内容都不能直接进入新的诊断日志。
+        try:
+            import uuid
+            return str(uuid.UUID(sid.split("::", 1)[0]))
+        except (AttributeError, ValueError):
+            return "（会话 ID 未确认）"
+
+    def _assign_waiting_secret_paths_locked(self, parent_key, cwd):
+        # 父会话尚未登记或 cwd 未解析时暂存；首次确认后不随父会话迁移。
+        if waiting := self.secret_unassigned_paths.pop(parent_key, None):
+            root = util.project_root(cwd)
+            for key in waiting:
+                self.secret_path_roots.setdefault(key, set()).add(root)
+
+    def _observe_secret_line(self, sess, record, offset, raw):
+        hits = self.secret_rules.inspect(record)
+        if not hits:
+            return
+        key = str(sess.path)
+        # 子代理目录与 <父 SID>.jsonl 并列。用目录名加后缀，不按裸 SID 查找。
+        parent_dir = sess.path.parent.parent
+        parent_key = str(parent_dir.parent / (parent_dir.name + ".jsonl")) if sess.is_subagent else key
+        with self.lock:
+            parent = self.sessions.get(parent_key)
+            if parent is not None and not parent.is_subagent and parent.cwd:
+                root = util.project_root(parent.cwd)
+                roots = self.secret_path_roots.setdefault(key, set())
+                first_hit = root not in roots
+                roots.add(root)
+            else:
+                waiting = self.secret_unassigned_paths.setdefault(parent_key, set())
+                first_hit = key not in waiting
+                waiting.add(key)
+        if first_hit:
+            self.emit(None, "project_secret_detected", {}, transient=True)
+        if not config.SECRET_TRANSCRIPT_WRITES:
+            if first_hit:
+                util.safe_log("[secrets] 新记录命中，暂不自动写入；可按项目复查", flush=True)
+            return
+        rules = "、".join(sorted({h.rule for h in hits}))
+        editable = Counter(h.rule for h in hits if h.editable)
+        # 父 CLI 退出不能证明独立子代理转录的实际写入者已退出。
+        if sess.is_subagent or not editable or not sess.file_stamp or not all(sess.file_stamp[:2]):
+            if not getattr(sess, "secret_manual_notice", False):
+                sess.secret_manual_notice = True
+                util.safe_log(f"[secrets] {self._secret_label(sess.id)} 有不宜自动改写的命中，"
+                              "请按项目手动复查", flush=True)
+            return
+        mark = self.secret_pending.mark_line(offset, raw + b"\n")
+        with self.lock:
+            added = self.secret_pending.remember(sess.path, sess.file_stamp[:2], sess.id, mark, editable)
+            if added:
+                self.secret_writer_epochs.setdefault(sess.id, 0)
+        if added:
+            util.safe_log(f"[secrets] {self._secret_label(sess.id)} 新增命中 {len(hits)} 处"
+                          f"（{rules}），等待确认会话退出", flush=True)
+
+    def _reserve_secret_rewrite(self, sid):
+        with self.lock:
+            if (sid in self.secret_rewriting or sid in self.busy or sid in self.starting_sids
+                    or sid in self.remote_queues):
+                return False
+            self.secret_rewriting.add(sid)
+            return True
+
+    def _release_secret_rewrite(self, sid):
+        with self.lock:
+            self.secret_rewriting.discard(sid)
+
+    def _secret_writer_state(self, sid):
+        with self.lock:
+            if sid in self.starting_sids or sid in self.busy:
+                return "alive"
+            hosted = self.hosted_by_sid.get(sid)
+            proc = hosted.proc if hosted else None
+            actual_sid = hosted.session_id if hosted else None
+            epoch = self.secret_writer_epochs.get(sid, 0)
+            if hosted and hosted.status != "exited" and not proc:
+                return "unknown"
+        observed = self.secret_observed_writers.get(sid)
+        if observed is not None and observed[0] != epoch:
+            # 服务发起了新写入任务，之前 PID 的退出不能替它背书。
+            self.secret_exit.discard(sid)
+            self.secret_observed_writers.pop(sid, None)
+            observed = None
+        if proc and proc.poll() is None:
+            if actual_sid == sid:
+                writer = secret_processes.hosted_writer(proc)
+                if writer is not None:
+                    self.secret_exit.observe(sid, writer)
+                    self.secret_observed_writers[sid] = (epoch, proc)
+            return "alive"
+        state = self.secret_exit.sample(config.CLAUDE_DIR, sid)
+        if state == "alive":
+            self.secret_observed_writers.setdefault(sid, (epoch, None))
+        if state == "exited" and (not observed or (proc and observed[1] is not proc)):
+            return "unknown"
+        return state
+
+    def _drain_secret_candidates(self):
+        if not config.SECRET_TRANSCRIPT_WRITES:
+            return
+        for entry in self.secret_pending.snapshot():
+            if self.shutdown_event.is_set():
+                break
+            try:
+                status = self._rewrite_secret_candidate(entry)
+            except Exception:
+                # 异常消息可能含正文或凭据；只出固定诊断。
+                status = "failed"
+                self.secret_pending.finish(entry, status)
+            with self.lock:
+                still_pending = any(p.writer_sid == entry.writer_sid for p in self.secret_pending.snapshot())
+                if not still_pending:
+                    self.secret_writer_epochs.pop(entry.writer_sid, None)
+            if not still_pending:
+                self.secret_observed_writers.pop(entry.writer_sid, None)
+                self.secret_exit.discard(entry.writer_sid)
+        if self.shutdown_event.is_set():
+            self.secret_exit.close()
+
+    def _rewrite_secret_candidate(self, entry):
+        if not config.SECRET_TRANSCRIPT_WRITES:
+            return "unsupported"
+        sid = entry.writer_sid
+        if self._secret_writer_state(sid) != "exited" or not self._reserve_secret_rewrite(sid):
+            return "busy"
+        try:
+            key = str(entry.path)
+            with self.scan_locks_guard:
+                scan_lock = self.scan_locks.setdefault(key, threading.Lock())
+            with scan_lock:
+                # 快照后、取得文件锁前，轮询可能登记了更多行。一次带走同代全部命中，
+                # 否则替换换代后，剩余旧偏移已无法使用。
+                latest = next((p for p in self.secret_pending.snapshot() if p.path == entry.path), None)
+                if not latest or latest.identity != entry.identity or latest.writer_sid != sid:
+                    return "stale"
+                entry = latest
+                with self.lock:
+                    sess = self.sessions.get(key)
+                    current = bool(sess and sess.file_stamp and sess.file_stamp[:2] == entry.identity)
+                    if current and (sess.backfilling or sess.buf):
+                        return "busy"
+                    scanned_size = sess.offset if current else 0
+                if not current:
+                    self.secret_pending.finish(entry, "stale")
+                    return "stale"
+                try:
+                    st = entry.path.stat()
+                except FileNotFoundError:
+                    self.secret_pending.finish(entry, "stale")
+                    return "stale"
+                if (st.st_dev, st.st_ino) != entry.identity:
+                    self.secret_pending.finish(entry, "stale")
+                    return "stale"
+                if st.st_size != scanned_size:
+                    return "busy"
+
+                def still_safe(source):
+                    st = os.fstat(source.fileno())
+                    return (not self.shutdown_event.is_set()
+                            and (st.st_dev, st.st_ino, st.st_size) == (*entry.identity, scanned_size)
+                            and self._secret_writer_state(sid) == "exited")
+
+                result = rewrite_file(entry.path, self.secret_rules, selection=entry.marks,
+                                      mark_key=self.secret_pending.mark_key, allow_write=still_safe)
+                if result.status == "changed":
+                    util.safe_log(f"[secrets] {self._secret_label(sid)} 已在会话退出后清理新命中",
+                                  flush=True)
+                    # 强制后续扫描走换代路径，但不要用旧摘要覆盖新代缓存。
+                    self._scan_path_locked(entry.path, sid, None, False)
+                    self.maintenance_wakeup.set()
+                self.secret_pending.finish(entry, result.status)
+                return result.status
+        finally:
+            self._release_secret_rewrite(sid)
+
+    def _schedule_secret_work(self):
+        now = time.monotonic()
+        if (config.SECRET_TRANSCRIPT_WRITES and not self.shutdown_event.is_set() and now >= self.secret_work_at
+                and self.secret_pending.snapshot()
+                and (self.secret_worker is None or not self.secret_worker.is_alive())):
+            self.secret_work_at = now + config.LIVENESS_SCAN_SECONDS
+            self.secret_worker = threading.Thread(target=self._drain_secret_candidates,
+                                                  daemon=True, name="session-secrets")
+            self.secret_worker.start()
+
     # ---------- 轮询文件 ----------
     def _scan_cache_obj(self):
         """延迟初始化扫描缓存，避免不扫描文件的测试读写真实缓存。"""
@@ -1525,6 +1882,9 @@ class Monitor:
         if self._usage_archive_checked:
             return
         self._usage_archive_checked = True
+        # 首轮登记刚完成，在线 SID 判定完整：清掉旧归档里 SID 已在新路径在线的
+        # 条目，重启后也能自愈（与普通清理/重载共用同一条去重规则）。
+        usage_history.reconcile_online(self)
         dead = {}
         for key, entry in (self.scan_cache_entries or {}).items():
             try:
@@ -1544,13 +1904,17 @@ class Monitor:
             self._unarchived_usage.update(dead)
 
     @staticmethod
-    def _read_tail(path, offset):
+    def _read_tail(path, offset, identity=None):
         """读取 offset 之前的最后 4 KiB，用于校验缓存前缀未被重写。"""
         if offset <= 0:
             return b""
         start = max(0, offset - config.SCAN_TAIL_SAMPLE_BYTES)
         try:
             with open(path, "rb") as f:
+                if identity is not None:
+                    stamp = os.fstat(f.fileno())
+                    if (stamp.st_dev, stamp.st_ino) != identity:
+                        return None
                 f.seek(start)
                 return f.read(offset - start)
         except OSError:
@@ -1563,11 +1927,54 @@ class Monitor:
         sess.parent_id = parent_id
         return sess
 
-    def _restore_or_new(self, path, sid, parent_id, is_subagent, size):
-        """命中有效缓存时恢复累计状态；否则返回全新的 Session。"""
+    @staticmethod
+    def _path_ids(path):
+        """从转录路径推导 (sid, parent_id, is_subagent)。
+
+        子代理路径 projects/<proj>/<parent>/subagents/agent-*.jsonl 还原为
+        `<parent>::agent-<suffix>`；主转录直接取文件名。
+        """
+        if path.parent.name == "subagents":
+            parent_id = path.parent.parent.name
+            stem = path.stem
+            suffix = stem[6:] if stem.startswith("agent-") else stem
+            return f"{parent_id}::agent-{suffix}", parent_id, True
+        return path.stem, None, False
+
+    @staticmethod
+    def _birth_ns(stat):
+        """文件创建时间（纳秒）；平台不可靠时返回 None。"""
+        born = getattr(stat, "st_birthtime_ns", None)
+        if born is None and os.name == "nt":
+            # Python 3.9–3.11 在 Windows 上仍用 ctime 表示创建时间
+            born = stat.st_ctime_ns
+        return born
+
+    @staticmethod
+    def _header_cwd(path):
+        """从转录开头补出 cwd：只登记不解析时避免列表按存储目录名归组。"""
+        try:
+            with open(path, "rb") as stream:
+                head = stream.read(64 * 1024)
+        except OSError:
+            return None
+        for raw in head.split(b"\n")[:8]:
+            try:
+                record = json.loads(raw.decode("utf-8", "replace"))
+            except (ValueError, TypeError):
+                continue
+            cwd = record.get("cwd")
+            if isinstance(cwd, str) and cwd:
+                return cwd
+        return None
+
+    def _restore_or_new(self, path, sid, parent_id, is_subagent, stamp):
+        """命中同一文件的有效缓存时恢复累计状态。"""
         entry = (self.scan_cache_entries or {}).get(str(path))
-        if entry and size >= entry["offset"]:
-            tail = self._read_tail(path, entry["offset"])
+        cached_id = entry.get("file_identity") if entry else None
+        if (cached_id == list(stamp[:2]) and all(stamp[:2])
+                and stamp[3] >= entry["offset"]):
+            tail = self._read_tail(path, entry["offset"], stamp[:2])
             if tail is not None \
                     and hashlib.sha256(tail).hexdigest() == entry.get("tail_sha256"):
                 try:
@@ -1582,52 +1989,74 @@ class Monitor:
                 return sess
         return self._new_session(sid, path, parent_id, is_subagent)
 
-    def _scan_path(self, path, sid, parent_id, is_subagent):
+    def _scan_path(self, path, sid, parent_id, is_subagent, register_only=False):
         """同一路径由 scan_lock 串行化整个读取-提交过程（轮询线程与
-        ensure_subagent 的 HTTP 线程可能并发扫同一文件）。"""
+        ensure_subagent 的 HTTP 线程可能并发扫同一文件）。
+
+        返回是否新登记了路径；register_only 时只登记、不读正文。
+        """
         key = str(path)
         with self.scan_locks_guard:
             scan_lock = self.scan_locks.setdefault(key, threading.Lock())
         with scan_lock:
-            self._scan_path_locked(path, sid, parent_id, is_subagent)
+            return self._scan_path_locked(path, sid, parent_id, is_subagent,
+                                          register_only=register_only)
 
-    def _scan_path_locked(self, path, sid, parent_id, is_subagent):
+    def _scan_path_locked(self, path, sid, parent_id, is_subagent, register_only=False):
         """增量读取单个转录文件；缓存命中时只解析新增字节。
 
         调用方持有该路径的 scan_lock；stat、读取文件和缓存尾部校验都在
         mon.lock 外执行，只有注册、截断判定和 offset 提交持锁。
+        返回是否新登记了路径；register_only 时完成登记后立即返回。
         """
         key = str(path)
         try:
             stat = path.stat()
         except OSError:
-            return
+            return False
         size = stat.st_size
         stamp = (getattr(stat, "st_dev", None), getattr(stat, "st_ino", None),
                  getattr(stat, "st_mtime_ns", None), size)
         with self.lock:
             sess = self.sessions.get(key)
+            created = sess is None
         old = sess.file_stamp if sess else None
         rewritten = bool(sess and size < sess.offset)
         if old and stamp != old and sess.offset:
             # 原地等长替换、文件轮换、或在两次采样之间截断并重新长到旧 offset 以上。
             rewritten = rewritten or old[:2] != stamp[:2] or size <= old[3]
             if not rewritten:
-                tail = self._read_tail(path, sess.offset)
+                tail = self._read_tail(path, sess.offset, stamp[:2])
                 if tail is None:
-                    return
+                    return False
                 rewritten = tail != sess.tail_sample
         if sess is None or rewritten:
             if rewritten:
                 sess = self._new_session(sid, path, parent_id, is_subagent)
             else:
-                sess = self._restore_or_new(path, sid, parent_id, is_subagent, size)
-            # 按文件启动时的字节边界静音，不影响回填过程中追加的实时行。
-            if not self.first_scan_done or rewritten or is_subagent:
+                sess = self._restore_or_new(path, sid, parent_id, is_subagent, stamp)
+            if register_only and sess.cwd is None and (created or rewritten):
+                # 只登记不解析时补一个 cwd，避免列表短暂按存储目录名归组。
+                sess.cwd = self._header_cwd(path)
+            born = self._birth_ns(stat)      # 只 stat 一次，展示静音与检测水位共用
+            # 启动回填、缓存换代、重载登记与“文件早于服务启动”都静音首次回填；
+            # 此后的追加仍可检查。
+            if (not self.first_scan_done or rewritten or is_subagent
+                    or key in self.scan_cache_entries or register_only
+                    or (born is not None and born < self.secret_started_ns)):
                 sess.replay_until = size
+            # 通知继续遵循首轮静音；检测另以创建时间界定真正的新文件。
+            # 没有可靠创建时间的平台保守跳过首次读到的历史部分。
+            if (rewritten or key in self.scan_cache_entries or born is None
+                    or born < self.secret_started_ns):
+                sess.secret_replay_until = size
             sess.backfilling = size > sess.offset or b"\n" in sess.buf
+            # 恢复的摘要只属于经过校验的这一代，即使随后打开时已经换代。
+            sess.file_stamp = stamp
             with self.lock:
                 self.sessions[key] = sess
+                if not sess.is_subagent and sess.cwd:
+                    self._assign_waiting_secret_paths_locked(key, sess.cwd)
                 if rewritten or (not sess.offset and key in self.scan_cache_entries):
                     self.cache_dirty = True
                 if not rewritten:
@@ -1635,14 +2064,18 @@ class Monitor:
             if sess.usage_v != config.USAGE_VERSION:
                 # offset 是已读位置，buf 中的整行尚未计入旧统计。
                 self._schedule_usage_recount(sess, max(0, sess.offset - len(sess.buf)))
-        sess.file_stamp = stamp
+        if register_only:
+            # 只登记本轮对账需要的身份/offset：正文留给正常轮询分批解析。
+            return created
         offset = sess.offset
         buffered = len(sess.buf)
         unchanged = size == offset and b"\n" not in sess.buf
         if unchanged:
+            with self.lock:
+                sess.file_stamp = stamp
             # 父转录没有新增：子代理目录按节奏看一次
             self._follow_agent_usage(sess, path, force=False)
-            return
+            return created
         if buffered >= config.SCAN_MAX_BYTES_PER_TICK and b"\n" in sess.buf:
             # 积压的完整行已经够下一轮解析的量：先消化缓冲，暂不读新字节，
             # 否则“读得多、解析得少”会让 buf 无限增长。含未完成长行时仍要继续读。
@@ -1650,16 +2083,20 @@ class Monitor:
         else:
             try:
                 with open(path, "rb") as f:
+                    fs = os.fstat(f.fileno())
+                    if (fs.st_dev, fs.st_ino) != stamp[:2] or fs.st_size < size:
+                        return False
                     f.seek(offset)
                     # 只读有限字节：超大转录首次回填时，未读部分留在文件里，
                     # 不会滞留在内存或写进扫描缓存
                     chunk = f.read(config.SCAN_MAX_BYTES_PER_TICK)
             except OSError:
                 # 文件在 stat 与 open 之间被删除/轮转：跳过本次，下轮重试
-                return
+                return False
         # 只切出本轮要处理的行，其余原封不动留在缓冲；无需在全局锁里复制大行。
         *lines, pending_buf = (sess.buf + chunk).split(b"\n", config.SCAN_MAX_LINES_PER_TICK)
         with self.lock:
+            sess.file_stamp = stamp
             # 解析前快照：若别的线程此刻落盘扫描缓存，必须写入旧状态与旧 offset，
             # 否则重启后会从已推进的 offset 开始、丢掉尚在解析中的行
             sess.scan_baseline = {
@@ -1676,16 +2113,21 @@ class Monitor:
         parsed = offset - buffered
         try:
             for ln in lines:
+                start = parsed
                 parsed += len(ln) + 1
                 if not ln.strip():
                     continue
                 self.replay.active = parsed <= sess.replay_until
+                self.replay.secret_line = ((start, ln)
+                                           if parsed > sess.secret_replay_until else None)
                 try:
                     self.handle_line(sess, ln.decode("utf-8", "replace"))
                 except Exception as e:
-                    util.safe_log(f"[scan] 解析转录行失败 ({path}:{parsed}): {e}")
+                    util.safe_log(f"[scan] 解析转录行失败 ({self._secret_label(sid)}:{parsed}): "
+                                  f"{type(e).__name__}")
         finally:
             self.replay.active = False
+            self.replay.secret_line = None
         with self.lock:
             sess.offset = offset + len(chunk)
             sess.buf = pending_buf
@@ -1699,6 +2141,143 @@ class Monitor:
             self.cache_dirty = True
         # 父转录本轮有新增：子代理转录跟读一次
         self._follow_agent_usage(sess, path, force=True)
+        return created
+
+    def request_reload(self):
+        """安排一次重载：只排队并唤醒扫描线程，返回 (HTTP 状态码, 响应体)。"""
+        root = config.CLAUDE_DIR / "projects"
+        if not root.is_dir():
+            return 503, {"error": "转录目录不可用"}
+        thread = self.scan_thread
+        if thread is None or not thread.is_alive():
+            return 503, {"error": "扫描线程未运行"}
+        with self.lock:
+            pending = self.reload_pending
+            self.reload_pending = True
+        self.maintenance_wakeup.set()
+        return 202, {"queued": True, "pending": pending}
+
+    def _reload_queued(self):
+        """是否已有可执行的重载请求（首轮扫描完成之后才算）。"""
+        with self.lock:
+            return self.reload_pending and self.first_scan_done
+
+    def _reload_reconcile(self, paths):
+        """登记全部路径、强制清理已不在原路径的会话并广播事件。
+
+        只做登记与 stat 对账，不解析正文；正文留给正常轮询分批完成。
+        """
+        added = 0
+        for path in paths:
+            sid, parent_id, is_subagent = self._path_ids(path)
+            if self._scan_path(path, sid, parent_id, is_subagent, register_only=True):
+                added += 1
+        present = {str(path) for path in paths}
+        with self.lock:
+            # 有路径没能登记（stat/读取暂时失败）：保守跳过归档与删除，
+            # 否则可能把“暂时读不到的新路径”当成已删除，之后在线统计再双计。
+            incomplete = bool(present - set(self.sessions))
+        # 清理旧归档里 SID 已在新路径在线的重复条目（重启后也能自愈）
+        reconciled = usage_history.reconcile_online(self)
+        removed, kept, partial = self._force_retire(
+            present, allow_archive=not incomplete)
+        partial = partial or incomplete or not reconciled
+        if incomplete:
+            util.safe_log("[scan] 重新加载登记不完整，本轮保留待清理会话", flush=True)
+        with self.lock:
+            self.cache_dirty = True
+            total = len(self.sessions)
+        self.save_scan_cache()
+        stats = {"added": added, "removed": removed, "kept": kept,
+                 "partial": partial, "total": total}
+        util.safe_log(
+            f"[scan] 重新加载完成：新增 {added}、移除 {removed}、保留 {kept}"
+            + ("（部分完成）" if partial else ""), flush=True)
+        self.emit(None, "sessions_reloaded", stats, transient=True)
+        return stats
+
+    def _force_retire(self, present, allow_archive=True):
+        """强制清理转录已不在原路径的会话（忽略 30 秒宽限与项目目录存在性）。
+
+        present 是本轮枚举到的路径。只 stat 候选：懒加载的子代理不在枚举里，
+        但文件还在时保留；其它 OSError 视为暂时读不了，同样保留。
+        allow_archive=False 时保守保留全部待清理条目（登记遍历不完整）。
+        返回 (removed, kept, partial)。
+        """
+        with self.lock:
+            candidates = [(key, sess) for key, sess in self.sessions.items()
+                          if key not in present]
+        missing = {}
+        for key, sess in candidates:
+            try:
+                sess.path.stat()
+            except FileNotFoundError:
+                missing[key] = sess
+            except OSError:
+                continue          # 暂时读不了（权限/路径过长）：保留
+        if not missing:
+            return 0, 0, False
+        if not allow_archive:
+            return 0, len(missing), True
+        partial = False
+        with self.lock:
+            cleanable = {}
+            for key, sess in missing.items():
+                if self.sessions.get(key) is not sess:
+                    continue
+                hosted = self.hosted_by_sid.get(sess.id)
+                if (sess.scan_baseline or sess.cli_live or sess.id in self.busy
+                        or sess.id in self.starting_sids or sess.id in self.secret_rewriting
+                        or (hosted and hosted.alive())):
+                    continue      # 运行中：保留，计入 kept
+                cleanable[key] = sess
+            # 子代理用量已计入父会话，不归档；主转录整批交给归档器——
+            # 它在同一把锁下按 SID 排除仍在其它路径在线的条目（移动场景），
+            # 同一 SID 的多份死转录只保留 last_event_ts 最新的一份。
+            dead_entries = {
+                key: {"session": sess.cache_state(), "offset": sess.offset,
+                      "tail_sha256": hashlib.sha256(sess.tail_sample).hexdigest()}
+                for key, sess in cleanable.items() if not sess.is_subagent}
+        if dead_entries:
+            with self.history_lock:
+                archived = self._archive_dead_usage(dead_entries)
+            if not archived:
+                partial = True
+        removed_keys = []
+        with self.lock:
+            for key, sess in cleanable.items():
+                if key in dead_entries and partial:
+                    continue      # 归档失败：保留条目，下次重载重试
+                if self.sessions.get(key) is not sess:
+                    continue
+                hosted = self.hosted_by_sid.get(sess.id)
+                if (sess.scan_baseline or sess.cli_live or sess.id in self.busy
+                        or sess.id in self.starting_sids or sess.id in self.secret_rewriting
+                        or (hosted and hosted.alive())):
+                    continue
+                del self.sessions[key]
+                removed_keys.append(key)
+                self.scan_cache_entries.pop(key, None)
+                self._unarchived_usage.pop(key, None)
+                self.missing_since.pop(key, None)
+                self.resume_attempts.pop(sess.id, None)
+                self.secret_path_roots.pop(key, None)
+                self.secret_unassigned_paths.pop(key, None)
+                for waiting in self.secret_unassigned_paths.values():
+                    waiting.discard(key)
+                self.cache_dirty = True
+            live_sids = {s.id for s in self.sessions.values()}
+            for sid in list(self.secret_writer_epochs):
+                if (sid not in live_sids and sid not in self.hosted_by_sid
+                        and sid not in self.starting_sids):
+                    del self.secret_writer_epochs[sid]
+        with self.msg_locks_guard:
+            for key in removed_keys:
+                if key not in self.msg_active:
+                    self.msg_cache.pop(key, None)
+                    self.msg_locks.pop(key, None)
+                    self.msg_lru.pop(key, None)
+        return len(removed_keys), len(missing) - len(removed_keys), partial
 
     def scan_once(self, include_subagents=None):
         self._scan_cache_obj()
@@ -1713,15 +2292,18 @@ class Monitor:
         if include_subagents:
             # 子代理转录：projects/<proj>/<parent-sid>/subagents/agent-*.jsonl
             paths.extend(root.glob("*/*/subagents/agent-*.jsonl"))
+        with self.lock:
+            reload_now = self.reload_pending and self.first_scan_done
+            if reload_now:
+                self.reload_pending = False
+        if reload_now:
+            self._reload_reconcile(paths)
         for path in paths:
-            is_subagent = path.parent.name == "subagents"
-            if is_subagent:
-                parent_id = path.parent.parent.name
-                stem = path.stem
-                suffix = stem[6:] if stem.startswith("agent-") else stem
-                sid = f"{parent_id}::agent-{suffix}"
-            else:
-                parent_id, sid = None, path.stem
+            with self.lock:
+                # 本轮遍历中又来了重载请求：当前文件处理完后中断，下一轮优先对账
+                if self.reload_pending and self.first_scan_done:
+                    break
+            sid, parent_id, is_subagent = self._path_ids(path)
             self._scan_path(path, sid, parent_id, is_subagent)
         self._archive_cleaned_transcripts()
         self._retire_missing({str(path) for path in paths}, include_subagents)
@@ -1764,10 +2346,24 @@ class Monitor:
             with self.lock:
                 h = self.hosted_by_sid.get(sess.id)
                 if (self.sessions.get(key) is not sess or sess.scan_baseline or sess.cli_live
-                        or sess.id in self.busy or sess.id in self.starting_sids or (h and h.alive())):
+                        or sess.id in self.busy or sess.id in self.starting_sids
+                        or sess.id in self.secret_rewriting or (h and h.alive())):
                     continue
                 dead[key] = {"session": sess.cache_state(), "offset": sess.offset,
                              "tail_sha256": hashlib.sha256(sess.tail_sample).hexdigest()}
+        if not dead:
+            return
+        # 本轮枚举到、但没能登记的路径（暂时读不到）里已有同一 SID：说明文件可能
+        # 刚被移动，旧路径不能当成删除归档，否则新路径恢复后会与在线用量双计。
+        # 已登记的同 SID 路径不算——同一 SID 出现在多个项目目录是既有情况。
+        with self.lock:
+            unregistered = present - set(self.sessions)
+        present_sids = {Path(key).stem for key in unregistered
+                        if Path(key).parent.name != "subagents"}
+        for key, sess in candidates:
+            if key in dead and not sess.is_subagent and sess.id in present_sids:
+                dead.pop(key, None)
+                self.missing_since.pop(key, None)
         if not dead:
             return
         with self.history_lock:
@@ -1801,10 +2397,8 @@ class Monitor:
             root = config.CLAUDE_DIR / "projects"
             if root.exists():
                 for path in root.glob("*/*/subagents/agent-*.jsonl"):
-                    parent_id = path.parent.parent.name
-                    stem = path.stem
-                    suffix = stem[6:] if stem.startswith("agent-") else stem
-                    self._scan_path(path, f"{parent_id}::agent-{suffix}", parent_id, True)
+                    sid, parent_id, _ = self._path_ids(path)
+                    self._scan_path(path, sid, parent_id, True)
             self.subagents_loaded_at = util.now_ts()
             self.maybe_save_cache(force=True)
 
@@ -1888,6 +2482,7 @@ class Monitor:
                             entries[key] = previous
                         continue
                     entries[key] = {
+                        "file_identity": list(sess.file_stamp[:2]) if sess.file_stamp else None,
                         "offset": baseline["offset"],
                         "tail_sha256": hashlib.sha256(baseline["tail_sample"]).hexdigest(),
                         "buf": base64.b64encode(baseline["buf"]).decode("ascii"),
@@ -1902,6 +2497,7 @@ class Monitor:
                         entries[key] = previous
                     continue
                 entries[key] = {
+                    "file_identity": list(sess.file_stamp[:2]) if sess.file_stamp else None,
                     "offset": sess.offset,
                     "tail_sha256": hashlib.sha256(sess.tail_sample).hexdigest(),
                     "buf": base64.b64encode(sess.buf).decode("ascii"),
@@ -2097,10 +2693,16 @@ class Monitor:
         sess.agent_more = False
         sub_dir = path.parent / sess.id / "subagents"
         try:
-            # Windows 上 DirEntry.stat() 的文件大小来自目录枚举本身，不必逐个 stat
-            files = sorted((entry.name, entry.stat().st_size)
-                           for entry in os.scandir(sub_dir)
-                           if entry.name.startswith("agent-") and entry.name.endswith(".jsonl"))
+            # Windows 的 DirEntry.stat 不带可靠 inode；原子改写后不能沿用旧字节偏移。
+            files = []
+            with os.scandir(sub_dir) as entries:
+                for name in sorted(entry.name for entry in entries
+                                   if entry.name.startswith("agent-") and entry.name.endswith(".jsonl")):
+                    try:
+                        st = (sub_dir / name).stat()
+                    except FileNotFoundError:
+                        continue
+                    files.append((name, st.st_size, (st.st_dev, st.st_ino) if st.st_ino else None))
         except FileNotFoundError:
             files = []            # 没有子代理目录，或整个目录已被删掉
         except OSError:
@@ -2110,22 +2712,21 @@ class Monitor:
         reread = []               # 没有桶的旧状态：(文件名, 待替换的旧对象)
         budget = config.AGENT_USAGE_TICK_BYTES     # 本轮还能读多少字节
         with sess.usage_lock:
-            present = {name for name, _ in files}
+            present = {name for name, _, _ in files}
             for name in set(sess.agent_usage) | set(sess.agent_pending):
                 if name not in present:
                     # 目录里没了的文件（含已登记未完成的）：丢掉状态
                     sess.agent_usage.pop(name, None)
                     sess.agent_pending.discard(name)
                     changed = True
-            for name, size in files:
+            for name, size, identity in files:
                 au = sess.agent_usage.get(name)
                 if au is None:
                     if name not in sess.agent_pending:
                         schedule.append(name)          # 新出现的文件
                     continue
-                if not au.has_buckets:
-                    # 上一版落盘的状态只有 6 个数、没有桶：整份重读一次补出桶
-                    # （带着待替换的旧对象）。排在截断与增量读取之前：重读会换掉整份状态
+                if not au.has_buckets or (identity is not None and au.file_identity != identity):
+                    # 旧状态缺桶或身份、或子文件已换代：保留当前显示直到整份重读完成。
                     if name not in sess.agent_pending:
                         reread.append((name, au))
                     continue
@@ -2154,7 +2755,7 @@ class Monitor:
                     while True:
                         end = usage.scan_usage_lines(
                             sub_dir / name, trial.pos, trial.feed,
-                            limit=min(size, trial.pos + step))
+                            limit=min(size, trial.pos + step), identity=identity)
                         # 窗口里没有完整行（单行比窗口还长）：放大窗口再读，
                         # 直到有进展或读到文件末尾，不能永远停在同一个位置
                         if end is None or end is usage.RECOUNT_ABORTED \
@@ -2195,14 +2796,28 @@ class Monitor:
         （持续报错的文件不该每轮刷屏），重启后会重来。返回是否已并回。
         """
         _, sess, path, name, old = job
-        au = usage.AgentUsage()
-        result = usage.scan_usage_lines(path, 0, au.feed,
-                                        should_stop=self.shutdown_event.is_set,
-                                        pause=self.shutdown_event.wait)
+        try:
+            stamp = path.stat()
+        except OSError:
+            stamp = None
+        identity = (stamp.st_dev, stamp.st_ino) if stamp and stamp.st_ino else None
+        au = usage.AgentUsage(file_identity=identity)
+        result = (usage.scan_usage_lines(path, 0, au.feed, identity=identity,
+                                         should_stop=self.shutdown_event.is_set,
+                                         pause=self.shutdown_event.wait) if stamp else None)
         if result is None:
             util.safe_log(f"[usage] 子代理用量统计失败 ({path})", flush=True)
             return False
         if result is usage.RECOUNT_ABORTED:
+            return False
+        try:
+            now = path.stat()
+        except OSError:
+            now = None
+        if now is None or (identity is not None and (now.st_dev, now.st_ino) != identity):
+            with sess.usage_lock:
+                sess.agent_pending.discard(name)
+                sess.agent_checked_at = 0.0
             return False
         au.pos = result
         return self._apply_agent_backfill(job, au)
@@ -2268,8 +2883,9 @@ class Monitor:
                 except Exception:
                     continue
                 if isinstance(t, dict) and "id" in t:
-                    tasks[str(t["id"])] = {"id": str(t["id"]), "subject": t.get("subject", ""),
-                                           "description": t.get("description", ""),
+                    tasks[str(t["id"])] = {"id": str(t["id"]),
+                                           "subject": _mask_value(t.get("subject", "")),
+                                           "description": _mask_value(t.get("description", "")),
                                            "status": t.get("status", "pending")}
             with self.lock:
                 if self.sessions.get(key) is not sess:
@@ -2298,15 +2914,19 @@ class Monitor:
 
     def run(self, interval):
         self.scan_thread = threading.current_thread()
+        scan_failed = False
         try:
             while not self.shutdown_event.is_set():
                 try:
                     self.scan_once()
+                    self._schedule_secret_work()
                     self.last_scan_success = util.now_ts()
+                    scan_failed = False
                     if not self.first_scan_done:
                         self.first_scan_done = True
                         util.safe_log(f"[monitor] 初次扫描完成，发现 {len(self.sessions)} 个会话")
                 except Exception as e:
+                    scan_failed = True
                     util.safe_log(f"[scan] 错误: {e}")
                 now = util.now_ts()
                 if self.maintenance_wakeup.is_set() or now - self.last_awake_check >= 15:
@@ -2322,9 +2942,20 @@ class Monitor:
                         self._sample_processes()
                     except Exception as e:
                         util.safe_log(f"[system] 残留进程采样失败: {e}")
+                # 重载请求若落在 scan_once 期间，共用的 wake 事件可能已被上面的
+                # keep-awake 分支 clear 掉；这里先处理再等，避免等满一个轮询间隔。
+                # 本轮扫描失败（如目录暂时不可读）或目录消失时回落到正常等待，
+                # 否则 pending 没被消费会形成空转热循环。
+                if (self._reload_queued() and not scan_failed
+                        and (config.CLAUDE_DIR / "projects").is_dir()):
+                    continue
                 if not self.shutdown_event.is_set():
                     self.maintenance_wakeup.wait(interval)
         finally:
+            if self.secret_worker is not None:
+                self.secret_worker.join(timeout=1)
+            if self.secret_worker is None or not self.secret_worker.is_alive():
+                self.secret_exit.close()
             if self.awake_held:
                 try:
                     system.set_keep_awake(False)

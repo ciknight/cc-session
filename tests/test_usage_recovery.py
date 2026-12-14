@@ -98,6 +98,28 @@ class UsageRecoveryTests(unittest.TestCase):
         self.assertTrue(mon._archive_dead_usage(dead))
         self.assertEqual(mon.usage_report()["models"][0]["input"], 1)
 
+    def test_usage_report_dedupes_same_sid_online_copies(self):
+        # 先给旧路径留一份归档贡献，再让两份同 SID 同时在线：
+        # 在线行只算最近活跃的一份，旧归档贡献仍要冲抵。
+        mon = monitor.Monitor(600)
+        first = monitor.Session("s", self.root / "projects" / "a" / "s.jsonl")
+        first.cwd = str(self.root / "a")
+        first.last_event_ts = 1
+        first.usage_buckets = {"2026-10-01|m": [1, 0, 0, 0, 1]}
+        dead = {str(first.path): {
+            "session": {"cwd": first.cwd, "usage_buckets": [["2026-10-01|m", 1, 0, 0, 0, 1]]},
+            "offset": 1, "tail_sha256": "a",
+        }}
+        self.assertTrue(mon._archive_dead_usage(dead))
+        second = monitor.Session("s", self.root / "projects" / "b" / "s.jsonl")
+        second.cwd = str(self.root / "b")
+        second.last_event_ts = 2
+        second.usage_buckets = {"2026-10-01|m": [5, 0, 0, 0, 1]}
+        mon.sessions = {str(first.path): first, str(second.path): second}
+        report = mon.usage_report()
+        self.assertEqual(sum(row["input"] for row in report["projects"]), 5)
+        self.assertEqual(report["pending"], 0)
+
     def test_changed_history_is_not_clobbered_while_writing(self):
         mon = monitor.Monitor(600)
         dead = {str(self.path): {"session": {"usage_buckets": [["?|m", 1, 2, 3, 4, 1]]}}}
@@ -209,3 +231,97 @@ class UsageRecoveryTests(unittest.TestCase):
             self.assertEqual(getattr(migrated, attr), getattr(expected, attr), attr)
         self.assertEqual(migrated.usage_seen.to_list(), expected.usage_seen.to_list())
         self.assertEqual(mon.usage_report(), clean.usage_report())
+
+    def test_dead_path_skipped_when_sid_is_online_elsewhere(self):
+        # 同一 SID 已在新路径在线：旧路径不归档
+        mon = monitor.Monitor(600)
+        live = monitor.Session("s", self.root / "projects" / "new" / "s.jsonl")
+        live.cwd = str(self.root / "workspace")
+        live.last_event_ts = 20
+        mon.sessions[str(live.path)] = live
+        dead = {str(self.path): {
+            "session": {"cwd": live.cwd, "last_event_ts": 10,
+                        "usage_buckets": [["2026-10-01|m", 1, 2, 3, 4, 1]]},
+            "offset": 10, "tail_sha256": "x",
+        }}
+        self.assertTrue(mon._archive_dead_usage(dead))
+        if self.history.exists():
+            history = json.loads(self.history.read_text(encoding="utf-8"))
+            self.assertNotIn(str(self.path), history["merged"])
+            self.assertNotIn(str(self.path), history["files"])
+        self.assertEqual(mon.usage_report()["projects"], [])
+
+    def test_only_newest_dead_copy_per_sid_is_archived(self):
+        # 同一 SID 的两份死转录：只归档 last_event_ts 较新的那份
+        mon = monitor.Monitor(600)
+        old = str(self.path)
+        newer = str(self.root / "projects" / "other" / "s.jsonl")
+        dead = {
+            old: {"session": {"cwd": str(self.root / "a"), "last_event_ts": 1,
+                              "usage_buckets": [["2026-10-01|m", 1, 0, 0, 0, 1]]},
+                  "offset": 1, "tail_sha256": "a"},
+            newer: {"session": {"cwd": str(self.root / "b"), "last_event_ts": 9,
+                                "usage_buckets": [["2026-10-02|m", 5, 0, 0, 0, 1]]},
+                    "offset": 2, "tail_sha256": "b"},
+        }
+        self.assertTrue(mon._archive_dead_usage(dead))
+        history = json.loads(self.history.read_text(encoding="utf-8"))
+        self.assertEqual(set(history["files"]), {newer})
+        self.assertEqual(mon.usage_report()["projects"][0]["input"], 5)
+
+    def test_same_path_reappearing_is_not_archived(self):
+        self.path.write_bytes(b"")            # 文件已回到原路径
+        mon = monitor.Monitor(600)
+        back = monitor.Session("s", self.path)
+        back.cwd = str(self.root / "workspace")
+        mon.sessions[str(self.path)] = back
+        dead = {str(self.path): {
+            "session": {"cwd": back.cwd, "usage_buckets": [["2026-10-01|m", 1, 0, 0, 0, 1]]},
+            "offset": 0, "tail_sha256": "",
+        }}
+        self.assertTrue(mon._archive_dead_usage(dead))
+        history_path = self.history
+        merged = json.loads(history_path.read_text(encoding="utf-8"))["merged"] if history_path.exists() else []
+        self.assertNotIn(str(self.path), merged)
+
+    def test_reconcile_online_removes_stale_archived_sid(self):
+        # 先按“文件已清理”归档旧路径，再让同一 SID 在新路径在线；
+        # 重载/启动的 reconcile 必须把旧归档行扣掉。
+        mon = monitor.Monitor(600)
+        dead = {str(self.path): {
+            "session": {"cwd": str(self.root / "old"), "last_event_ts": 1,
+                        "usage_buckets": [["2026-10-01|m", 7, 2, 0, 0, 1]]},
+            "offset": 1, "tail_sha256": "a",
+        }}
+        self.assertTrue(mon._archive_dead_usage(dead))
+        live = monitor.Session("s", self.root / "projects" / "new" / "s.jsonl")
+        live.cwd = str(self.root / "new")
+        mon.sessions[str(live.path)] = live
+        from claude_sessions import usage_history
+        self.assertTrue(usage_history.reconcile_online(mon))
+        history = json.loads(self.history.read_text(encoding="utf-8"))
+        self.assertEqual(history["files"], {})
+        self.assertNotIn(str(self.path), history["merged"])
+        self.assertEqual(mon.usage_report()["projects"], [])
+
+    def test_archiving_new_dead_copy_replaces_old_sid_entry(self):
+        # 先归档旧死副本，再归档同 SID 的新死副本：历史里只保留新副本。
+        mon = monitor.Monitor(600)
+        old = str(self.path)
+        newer = str(self.root / "projects" / "other" / "s.jsonl")
+        old_dead = {old: {
+            "session": {"cwd": str(self.root / "old"), "last_event_ts": 1,
+                        "usage_buckets": [["2026-10-01|m", 1, 0, 0, 0, 1]]},
+            "offset": 1, "tail_sha256": "a",
+        }}
+        new_dead = {newer: {
+            "session": {"cwd": str(self.root / "new"), "last_event_ts": 9,
+                        "usage_buckets": [["2026-10-02|m", 5, 0, 0, 0, 1]]},
+            "offset": 2, "tail_sha256": "b",
+        }}
+        self.assertTrue(mon._archive_dead_usage(old_dead))
+        self.assertTrue(mon._archive_dead_usage(new_dead))
+        history = json.loads(self.history.read_text(encoding="utf-8"))
+        self.assertEqual(set(history["files"]), {newer})
+        self.assertEqual(set(history["merged"]), {newer})
+        self.assertEqual(mon.usage_report()["projects"][0]["input"], 5)

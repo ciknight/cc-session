@@ -131,6 +131,19 @@ class FileEndpointTests(unittest.TestCase):
     def get(self, path):
         return urlopen(self.base + path)
 
+    def test_internal_transcript_has_no_raw_preview_download_or_render_route(self):
+        path = config.CLAUDE_DIR / 'projects' / 'synthetic' / 'session.jsonl'
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b'{"text":"synthetic"}\n')
+        raw = urllib.parse.quote(path.as_posix(), safe='/:')
+        for url in ('/view?path=' + raw, '/file?path=' + raw,
+                    '/file?path=' + raw + '&meta=1', '/file?path=' + raw + '&download=1',
+                    '/fs/' + raw + '?trusted=1'):
+            with self.subTest(url=url), self.assertRaises(HTTPError) as raised:
+                self.get(url)
+            self.assertEqual(raised.exception.code, 403)
+        self.assertEqual(path.read_bytes(), b'{"text":"synthetic"}\n')
+
     def test_meta_与各类型内容(self):
         (self.root / "doc.md").write_bytes("# 标题\n\n正文".encode("utf-8"))
         (self.root / "pic.png").write_bytes(b"\x89PNG\r\n\x1a\n")

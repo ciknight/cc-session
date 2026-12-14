@@ -169,8 +169,12 @@ def child_env(cwd=None, base=None):
     return env
 
 
-def result_error_text(data, fallback=""):
-    """把 result 的结构化错误字段拼成可读文本（result/errors/HTTP 状态/终止原因）。"""
+def result_error_text(data, fallback="", *, text_transform=None):
+    """把 result 的结构化错误字段拼成可读文本（result/errors/HTTP 状态/终止原因）。
+
+    text_transform 在拼接完成、首次裁剪之前调用：浏览器展示用打码函数接入，
+    避免裁剪把跨边界的敏感候选截成无法识别的前半段。分类与拼接都基于原文。
+    """
     data = data if isinstance(data, dict) else {}
     parts = []
     result = data.get("result")
@@ -197,7 +201,10 @@ def result_error_text(data, fallback=""):
             parts.append(str(fallback).strip())
         else:
             parts.append("error")
-    return clip(" | ".join(dict.fromkeys(p for p in parts if p)), 500)
+    text = " | ".join(dict.fromkeys(p for p in parts if p))
+    if text_transform is not None:
+        text = text_transform(text)
+    return clip(text, 500)
 
 
 def active_rate_limit(record, now=None):
@@ -251,12 +258,13 @@ def classify_api_error(text, status=None, connection=None, network_down=False):
     return "other"
 
 
-def api_error_fields(obj):
+def api_error_fields(obj, *, text_transform=None):
     """从 system/api_error、system/api_retry 或 assistant isApiErrorMessage 行
     提取看板需要的结构化错误字段。
 
     文本优先取 error.formatted（CLI 会给出更具体的说明，例如 DNS/网关提示），
-    而不是只有 "Connection error." 的 error.message。
+    而不是只有 "Connection error." 的 error.message。text_transform 在分类完成、
+    首次裁剪之前调用（浏览器展示打码用），分类始终基于原文。
     """
     obj = obj if isinstance(obj, dict) else {}
     err = obj.get("error")
@@ -280,7 +288,10 @@ def api_error_fields(obj):
     max_retries = obj.get("maxRetries", obj.get("max_retries"))
     retry_in_ms = obj.get("retryInMs", obj.get("retry_in_ms"))
     kind = classify_api_error(text, status, connection, network_down)
-    fields = {"text": clip(text or "模型服务暂时不可用", 300), "kind": kind}
+    display = text or "模型服务暂时不可用"
+    if text_transform is not None:
+        display = text_transform(display)
+    fields = {"text": clip(display, 300), "kind": kind}
     for key, value in (("status", status), ("retry_attempt", attempt),
                        ("max_retries", max_retries), ("retry_in_ms", retry_in_ms)):
         if isinstance(value, (int, float)) and not isinstance(value, bool):

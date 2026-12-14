@@ -30,6 +30,13 @@ SCAN_MAX_BYTES_PER_TICK = 4 * 1024 * 1024
 # 超大 base64 行不应让每个缓存周期都把几十 MB 编码落盘
 SCAN_CACHE_BUF_LIMIT = 8 * 1024 * 1024
 
+# 发布安全门槛，不接受环境变量、命令行或网页覆盖。Windows 原子改名仅按目标名称，
+# 不能同时持续禁止第三方改名并按预期文件身份提交；后台与网页版均只读，测试用假转录覆盖写入实现。
+SECRET_TRANSCRIPT_WRITES = False
+# 网页报告：只读且受预算约束，不另外启动扫描队列。
+SECRET_SCAN_ENTRY_LIMIT = 10_000
+SECRET_SCAN_HTTP_BODY_LIMIT = 16 * 1024
+
 # token 用量按 message.id 去重：同一 assistant 消息的多个 content block 行各带一份相同 usage
 # 用量字段版本：1 是按行累计的旧值，2 已去重但没有桶，3 带按日期与模型的用量桶；
 # 旧缓存条目（没有 usage_v 或版本更早）恢复后由后台重算补齐

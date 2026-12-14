@@ -8,7 +8,6 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import monitor
@@ -360,9 +359,10 @@ class ScanCacheTests(unittest.TestCase):
                     "cache_read_input_tokens": 30, "cache_creation_input_tokens": 0}}}
 
     def write_legacy_cache(self):
-        """按旧格式落一份扫描缓存：tokens 与 assistant_msgs 是虚高值，没有 usage_v。"""
+        """模拟已标记文件身份、但用量仍用旧格式的缓存条目。"""
         data = self.transcript.read_bytes()
-        entry = {"offset": len(data),
+        stat = self.transcript.stat()
+        entry = {"offset": len(data), "file_identity": [stat.st_dev, stat.st_ino],
                  "tail_sha256": hashlib.sha256(data[-config.SCAN_TAIL_SAMPLE_BYTES:]).hexdigest(),
                  "buf": "", "session": {
                      "tokens": {"input": 90, "output": 18, "cache_read": 270, "cache_creation": 0},
@@ -534,6 +534,29 @@ class ScanCacheTests(unittest.TestCase):
         mon.scan_once()
         self.assertEqual((self.agent_input(mon), mon.agent_usage_scanned), (335, 2),
                          "已有状态的文件增量跟读，不重新首读")
+
+    def test_agent_atomic_replacement_rebuilds_usage_when_new_size_exceeds_old_offset(self):
+        self.write([self.user_line("hello")])
+        first = self.agent_line("合成敏感片段" * 13, "first", 3, 1)
+        latest = self.agent_line("合成敏感片段" * 100, "latest", 7, 2)
+        path = self.write_agent("agent-a.jsonl", [first, latest])
+        mon = monitor.Monitor(600)
+        mon.usage_recount_inline = True
+        mon.scan_once()
+        self.assertEqual(self.agent_input(mon), 10)
+        clean_first = self.agent_line("<redacted-token>", "first", 3, 1)
+        clean_latest = self.agent_line("<redacted-token>", "latest", 7, 2)
+        stage = path.with_suffix(".stage")
+        stage.write_text(self.encoded(clean_first) + self.encoded(clean_latest), encoding="utf-8")
+        self.assertLess(stage.stat().st_size, path.stat().st_size)
+        stage.replace(path)
+        mon.by_sid("sid-1").agent_checked_at = 0.0
+        mon.scan_once()
+        self.assertEqual(self.agent_input(mon), 10)
+        restarted = monitor.Monitor(600)
+        restarted.usage_recount_inline = True
+        restarted.scan_once()
+        self.assertEqual(self.agent_input(restarted), 10)
 
     def test_agent_usage_restart_does_not_recount_open_message(self):
         self.write([self.user_line("hello")])
@@ -836,7 +859,8 @@ class ScanCacheTests(unittest.TestCase):
         mon.save_scan_cache()
         data = json.loads(self.cache_path.read_text(encoding="utf-8"))
         agents = data["files"][str(self.transcript)]["session"]["agent_usage"]
-        self.assertEqual(len(agents[0]), 8, "新写入的状态带桶")
+        self.assertIsInstance(agents[0][6], list, "新写入的状态带桶")
+        self.assertEqual(len(agents[0][8]), 2, "新写入的状态带文件身份")
         data["files"][str(self.transcript)]["session"]["agent_usage"] = [item[:6] for item in agents]
         self.cache_path.write_text(json.dumps(data), encoding="utf-8")
         with patch.object(usage.time, "localtime", time.gmtime):
@@ -1255,37 +1279,40 @@ class ScanLockTests(unittest.TestCase):
         gate = threading.Event()
         started = threading.Event()
 
+        path = self.root / "config" / "projects" / "p1" / "s1.jsonl"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b'{}\n')
+        done = threading.Event()
+        real_open = builtins.open
+
         class BlockingFile:
+            def __init__(self, file):
+                self.file = file
+
+            def fileno(self):
+                return self.file.fileno()
+
             def seek(self, offset):
-                pass
+                return self.file.seek(offset)
 
             def read(self, size=-1):
                 started.set()
                 gate.wait(5)
-                return b""
+                return self.file.read(size)
 
             def __enter__(self):
                 return self
 
             def __exit__(self, *args):
-                return False
-
-        # path.parent：扫描末尾会据此找子代理目录（这里不存在，列目录即返回）
-        fake_path = SimpleNamespace(stat=lambda: SimpleNamespace(st_size=10),
-                                    parent=self.root / "config" / "projects" / "p1")
-        sess = monitor.Session("s1", fake_path)
-        mon.sessions[str(fake_path)] = sess
-        done = threading.Event()
-        real_open = builtins.open
+                self.file.close()
 
         def fake_open(file, *args, **kwargs):
-            if file is fake_path:
-                return BlockingFile()
-            return real_open(file, *args, **kwargs)
+            stream = real_open(file, *args, **kwargs)
+            return BlockingFile(stream) if file == path else stream
 
         def run_scan():
             with patch.object(builtins, "open", fake_open):
-                mon._scan_path(fake_path, "s1", None, False)
+                mon._scan_path(path, "s1", None, False)
             done.set()
 
         threading.Thread(target=run_scan, daemon=True).start()

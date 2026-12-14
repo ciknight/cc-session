@@ -7,9 +7,12 @@ import hashlib
 import json
 import math
 import re
+from contextlib import nullcontext
 
 from . import config
-from .util import clip, _parse_iso
+from .secret_display import HIDDEN_TEXT, mask_clip, mask_text
+from .secret_rules import _DIFF_PREFIXES, _PEM_MARKER, _is_private_label
+from .util import clip, _parse_iso, strip_ansi
 
 # 转录里 type=user 的行不一定是真人输入：工具结果回传、isMeta 注入、
 # 命令/任务通知等系统文本也以 user 角色写入，展示时需区分开
@@ -37,6 +40,32 @@ TOOL_INPUT_FIELDS = (
 )
 
 
+_ROUTE_INPUT_FIELDS = frozenset({"file_path", "path", "url"})
+_OPAQUE_INPUT_KEYS = frozenset({"signature", "signaturedelta", "redactedthinking"})
+
+
+def _tool_input_preview(inp, limit):
+    """先罩解码后的值再序列化；不能把 JSON 转义或首次裁剪当作文本边界。"""
+    if isinstance(inp, str):
+        return mask_clip(inp, limit)
+
+    def project(value):
+        if isinstance(value, str):
+            return mask_text(value)
+        if isinstance(value, dict):
+            return {mask_text(k): project(v) for k, v in value.items()
+                    if k.lower().replace("_", "") not in _OPAQUE_INPUT_KEYS}
+        if isinstance(value, list):
+            return [project(v) for v in value]
+        return value
+
+    try:
+        # 打码后再按展示上限裁剪：占位符整个保留，不切成半截
+        return mask_clip(json.dumps(project(inp), ensure_ascii=False), limit)
+    except (ValueError, TypeError, RecursionError, OverflowError):
+        return HIDDEN_TEXT
+
+
 def _tool_input_data(inp):
     """提取工具输入的结构化展示字段；未知工具也能给出可读摘要。"""
     if not isinstance(inp, dict):
@@ -46,7 +75,9 @@ def _tool_input_data(inp):
         value = inp.get(key)
         if isinstance(value, str):
             if value:
-                data[key] = clip(value, limit)
+                if key in _ROUTE_INPUT_FIELDS and mask_text(value) != value:
+                    continue  # 占位不是文件路径或 URL，不能作为跳转目标。
+                data[key] = value if key == "taskId" else mask_clip(value, limit)
         elif isinstance(value, int) or (isinstance(value, float) and math.isfinite(value)):
             data[key] = value
     return data
@@ -62,7 +93,7 @@ def _tool_summary(inp):
     for key in keys:
         value = inp.get(key)
         if isinstance(value, str) and value.strip():
-            return clip(" ".join(value.split()), 160)
+            return clip(" ".join(mask_text(value).split()), 160)
     return ""
 
 
@@ -124,15 +155,54 @@ def _result_text(b):
 
 
 def _patch_text(patch):
-    """把 structuredPatch 的 hunk 列表转成统一 diff 文本。"""
-    lines = []
-    for hunk in patch or []:
+    """按旧/新两侧配对同一 hunk 内的 PEM 标记，保留 diff 行前缀与行数。"""
+    out = []
+    for hunk in patch:
         if not isinstance(hunk, dict):
             continue
-        lines.append(f"@@ -{hunk.get('oldStart', 0)},{hunk.get('oldLines', 0)} "
-                     f"+{hunk.get('newStart', 0)},{hunk.get('newLines', 0)} @@")
-        lines.extend(str(x) for x in (hunk.get("lines") or []))
-    return "\n".join(lines)
+        # 非数字 hunk 位置不是可验证的上下文，也不作为原文回传。
+        nums = [hunk.get(k, 0) for k in ("oldStart", "oldLines", "newStart", "newLines")]
+        if any(type(n) is not int for n in nums):
+            return HIDDEN_TEXT
+        lines = [(str(x) if not isinstance(x, str) else x).rstrip("\r\n")
+                 for x in (hunk.get("lines") or [])]
+        if any(not (x[:1] in _DIFF_PREFIXES or x == r"\ No newline at end of file")
+               or "\n" in x or "\r" in x for x in lines):
+            return HIDDEN_TEXT
+        private = {}
+        markers = {}
+        for i, text in enumerate(lines):
+            marks = [m.groups() for m in _PEM_MARKER.finditer(text[1:]) if _is_private_label(m[2])]
+            # 行内同时出现 BEGIN/END 的完整块可直接按一般文本打码。
+            if len(marks) == 2 and marks[0][0] == "BEGIN" and marks[1] == ("END", marks[0][1]):
+                continue
+            if len(marks) > 1:
+                return HIDDEN_TEXT
+            if marks:
+                markers[i] = marks[0]
+        for side in ("-", "+"):
+            label = None
+            for i, text in enumerate(lines):
+                if text[0] not in (side, " "):
+                    continue
+                marker = markers.get(i)
+                if marker and marker[0] == "BEGIN" and label is None:
+                    label = marker[1]
+                    private[i] = "<redacted-private-key>"
+                elif marker and marker == ("END", label):
+                    private.setdefault(i, "")
+                    label = None
+                elif marker:
+                    return HIDDEN_TEXT  # hunk 边界外或不成对的 PEM 不能回显。
+                elif label is not None:
+                    private.setdefault(i, "")
+            if label is not None:
+                return HIDDEN_TEXT
+        old_start, old_lines, new_start, new_lines = nums
+        out.append(f"@@ -{old_start},{old_lines} +{new_start},{new_lines} @@")
+        out.extend(x[0] + (private[i] if i in private else mask_text(x[1:]))
+                   for i, x in enumerate(lines))
+    return "\n".join(out)
 
 
 def _image_part(block):
@@ -174,9 +244,9 @@ def parse_tool_result(o, block, *, full=False):
         elif "stdout" in tur or "stderr" in tur:
             chunks = []
             if tur.get("stdout"):
-                chunks.append(str(tur["stdout"]))
+                chunks.append(strip_ansi(str(tur["stdout"])))
             if tur.get("stderr"):
-                chunks.append("[stderr]\n" + str(tur["stderr"]))
+                chunks.append("[stderr]\n" + strip_ansi(str(tur["stderr"])))
             if chunks:
                 text = "\n".join(chunks)
         elif tur.get("type") == "image":
@@ -193,17 +263,19 @@ def parse_tool_result(o, block, *, full=False):
             text = f"{f.get('filePath', '')} ({f.get('numLines', '?')} 行)"
             if isinstance(f.get("filePath"), str) and f["filePath"]:
                 file_path = f["filePath"]
+    # 在罩后的文本上裁剪；引用仍由调用方按原始字节内容和 part 位置生成。
+    agent_match = AGENT_ID_RE.search(_result_text(block))
+    shown = mask_text(strip_ansi(text)) if kind != "diff" else text
     result = {"type": "tool_result", "tool_use_id": block.get("tool_use_id"),
               "is_error": bool(block.get("is_error")), "kind": kind,
-              "text": text}
-    if not full and len(text) > config.TOOL_RESULT_PREVIEW_CHARS:
-        result["text"] = clip(text, config.TOOL_RESULT_PREVIEW_CHARS)
+              "text": shown}
+    if not full and len(shown) > config.TOOL_RESULT_PREVIEW_CHARS:
+        result["text"] = clip(shown, config.TOOL_RESULT_PREVIEW_CHARS)
         result["truncated"] = True
     if stats is not None:
         result["stats"] = stats
-    if isinstance(file_path, str) and file_path:
+    if isinstance(file_path, str) and file_path and mask_text(file_path) == file_path:
         result["file_path"] = clip(file_path, 400)
-    agent_match = AGENT_ID_RE.search(text) if isinstance(text, str) else None
     if agent_match:
         result["agent_id"] = agent_match.group(1)
     if images:
@@ -297,13 +369,14 @@ def _absorb_orphan_tool_parts(msgs, tools):
     return [msg for msg in msgs if msg["parts"]], absorbed
 
 
-def read_tool_result(path, ref, include_sidechain=False):
+def read_tool_result(path, ref, include_sidechain=False, *, source=None):
     """只读引用指向的完整转录行。文件被替换或改写时返回 None，不展示别的结果。"""
     match = re.fullmatch(r"([0-9]{1,19})-([0-9]{1,10})-([0-9a-f]{64})", ref)
     if not match:
         raise ValueError("无效的工具结果引用")
     offset, index = int(match[1]), int(match[2])
-    with open(path, "rb") as f:
+    with (open(path, "rb") if source is None else nullcontext(source)) as f:
+        f.seek(0)
         if offset:
             if offset >= f.seek(0, 2):
                 return None
@@ -361,10 +434,11 @@ def _message_from_record(o, clip_len, include_sidechain, full_tool_results):
         duration_ms = meta.get("durationMs")
         return {"role": "system", "ts": ts, "parts": [{
             "type": "compact",
-            "trigger": meta.get("trigger") if isinstance(meta.get("trigger"), str) else "",
+            "trigger": mask_text(meta["trigger"]) if isinstance(meta.get("trigger"), str) else "",
             "pre_tokens": pre_tokens if isinstance(pre_tokens, int) and not isinstance(pre_tokens, bool) else 0,
             "duration_ms": duration_ms if isinstance(duration_ms, int) and not isinstance(duration_ms, bool) else 0,
-            "text": clip(o.get("content") or "Conversation compacted", 200),
+            "text": mask_clip(o["content"] if isinstance(o.get("content"), str) and o["content"]
+                              else "Conversation compacted", 200),
             "ts": ts,
         }]}
     if typ not in ("user", "assistant"):
@@ -389,30 +463,30 @@ def _message_from_record(o, clip_len, include_sidechain, full_tool_results):
             stripped = text.lstrip()
             # 压缩摘要单独成卡，前端折叠展示，避免把整段摘要塞进普通系统消息
             if kind == "system" and o.get("isCompactSummary"):
-                parts.append({"type": "compact_summary", "text": text})
+                parts.append({"type": "compact_summary", "text": mask_text(text)})
                 continue
             if kind == "system" and stripped.startswith("<command-name>"):
                 m = COMMAND_NAME_RE.search(text)
                 if m:
                     am = COMMAND_ARGS_RE.search(text)
                     parts.append({"type": "command",
-                                  "command": clip(m.group(1), 120),
-                                  "args": clip(am.group(1).strip(), 200) if am else ""})
+                                  "command": mask_clip(m.group(1), 120),
+                                  "args": mask_clip(am.group(1).strip(), 200) if am else ""})
                     continue
             if kind == "system":
                 lm = LOCAL_STDOUT_RE.match(stripped)
                 if lm:
                     parts.append({"type": "command_output",
-                                  "text": clip(lm.group(1), 2000)})
+                                  "text": mask_clip(strip_ansi(lm.group(1)), 2000)})
                     continue
             if kind == "meta_tool":
                 parts.append({"type": "tool_note",
                               "tool_use_id": o.get("sourceToolUseID"),
-                              "text": clip(text, 3000)})
+                              "text": mask_clip(text, 3000)})
             else:
                 # 正文默认保留全文；系统注入仍只展示摘要，兼容调用者显式指定的正文上限。
                 limit = 500 if role == "system" else clip_len
-                parts.append({"type": "text", "text": text if limit is None else clip(text, limit)})
+                parts.append({"type": "text", "text": mask_text(text) if limit is None else mask_clip(text, limit)})
         elif bt == "image":
             image = _image_part(b)
             if image:
@@ -420,13 +494,14 @@ def _message_from_record(o, clip_len, include_sidechain, full_tool_results):
         elif bt == "thinking":
             thought = b.get("thinking") or b.get("text") or ""
             if isinstance(thought, str) and thought.strip():
-                parts.append({"type": "thinking", "text": thought})
+                parts.append({"type": "thinking", "text": mask_text(thought)})
         elif bt == "tool_use":
             if not isinstance(b.get("id", ""), str) or not isinstance(b.get("name", ""), str):
                 continue
             inp = b.get("input") or {}
             part = {"type": "tool", "tool_use_id": b.get("id"),
-                    "name": b.get("name"), "input": clip(inp, 500)}
+                    "name": mask_text(b["name"]) if "name" in b else None,
+                    "input": _tool_input_preview(inp, 500)}
             if isinstance(inp, dict):
                 part["input_data"] = _tool_input_data(inp)
                 summary = _tool_summary(inp)

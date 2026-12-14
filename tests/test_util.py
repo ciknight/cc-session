@@ -228,6 +228,49 @@ class ResultErrorTextTests(unittest.TestCase):
         self.assertEqual(util.result_error_text({}, ""), "error")
 
 
+class ErrorTextTransformTests(unittest.TestCase):
+    """浏览器展示的文本变换必须在首次裁剪之前拿到完整原文。
+
+    错误文本里可能夹着密钥，若先 clip 再打码，跨过裁剪边界的候选只剩半截，
+    规则无法识别整段。分类仍按原文做，展示文本才走变换。
+    """
+
+    def test_result_error_text_transforms_before_clipping(self):
+        seen = []
+
+        def transform(text):
+            seen.append(text)
+            return "masked:" + text
+
+        out = util.result_error_text({"result": "x" * 400},
+                                     text_transform=transform)
+        self.assertEqual(seen, ["x" * 400])
+        self.assertEqual(out, "masked:" + "x" * 400)
+
+    def test_result_error_text_clips_after_transforming(self):
+        out = util.result_error_text({"result": "boom"}, text_transform=lambda t: "m" * 600)
+        self.assertEqual(out, "m" * 500 + "…")
+
+    def test_api_error_fields_transforms_before_clipping_and_classifies_raw(self):
+        seen = []
+
+        def transform(text):
+            seen.append(text)
+            return "<hidden>"
+
+        raw = "z" * 310 + " rate limit"
+        fields = util.api_error_fields({"error": {"message": raw}},
+                                       text_transform=transform)
+        self.assertEqual(seen, [raw])
+        self.assertEqual(fields["text"], "<hidden>")
+        # 分类看原文：限流标记在裁剪边界之外也要认出
+        self.assertEqual(fields["kind"], "rate_limit")
+
+    def test_api_error_fields_default_text_is_transformed(self):
+        out = util.api_error_fields({}, text_transform=lambda t: "T:" + t)
+        self.assertEqual(out["text"], "T:模型服务暂时不可用")
+
+
 class ActiveRateLimitTests(unittest.TestCase):
     def test_expired_record_is_hidden(self):
         self.assertIsNone(util.active_rate_limit(

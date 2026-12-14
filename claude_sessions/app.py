@@ -47,6 +47,8 @@ hook 子命令（由托管进程的内联 --settings 调用，不面向用户）
   POST /new                    {"cwd": "<目录>", "text": "首条消息"} 在该目录跑一轮全新会话
                                （不托管，每条消息重启一次 claude）；job 完成后
                                result_session_id 即新会话 id
+  POST /sessions/reload         重新扫描转录目录：登记新路径、移除已不在原路径的会话。
+                                异步执行，返回 202；完成后通过 SSE sessions_reloaded 通知。
 
 托管会话（常驻 claude 进程，后续消息直接写 stdin，不再每次重启）:
   POST /hosted                 {"resume_id": "<已有会话id>" 或 "cwd": "<新建会话的目录>",

@@ -11,6 +11,7 @@ usage。按 message.id 只计一次：新 id 计入一条消息，重复 id 不�
 """
 import json
 import math
+import os
 import time
 from collections import OrderedDict
 
@@ -289,7 +290,8 @@ class AgentUsage:
     """
 
     def __init__(self, offset=0, tokens=(0, 0, 0, 0), buckets=None, has_buckets=True,
-                 open_row=None):
+                 open_row=None, file_identity=None):
+        self.file_identity = file_identity
         self.offset = offset
         self.tokens = list(tokens)
         self.pos = offset
@@ -370,7 +372,8 @@ class AgentUsage:
 
     def copy(self):
         """副本：增量读取先喂给副本、读完再整体替换，读失败时原状态不动。"""
-        dup = AgentUsage(self.offset, self.tokens, self.buckets, self.has_buckets)
+        dup = AgentUsage(self.offset, self.tokens, self.buckets, self.has_buckets,
+                         file_identity=self.file_identity)
         dup.pos, dup.open_id, dup.open, dup.open_key = \
             self.pos, self.open_id, list(self.open), self.open_key
         return dup
@@ -390,6 +393,8 @@ class AgentUsage:
                 row.append(au.bucket_list())
                 pending = au.pending_row()
                 row.append([pending[0], *pending[1][:4]] if pending else None)
+                if au.file_identity is not None:
+                    row.append(list(au.file_identity))
             out.append(row)
         return out
 
@@ -398,11 +403,12 @@ class AgentUsage:
         """从落盘的列表恢复；只收 name 为非空字符串、后跟 5 个非负整数的条目。
 
         6 个元素是旧格式（没有桶，has_buckets=False，等待整份重读）；7 个元素带
-        桶列表、没有未封口消息；8 个元素再带未封口消息 [桶键, 四通道]（None 表示没有）。
+        桶列表、没有未封口消息；8 个元素再带未封口消息 [桶键, 四通道]（None 表示没有）；
+        9 个元素最后带 [st_dev, st_ino]，用于检测原子换代。
         """
         out = {}
         for item in (items if isinstance(items, list) else []):
-            if not isinstance(item, (list, tuple)) or len(item) not in (6, 7, 8):
+            if not isinstance(item, (list, tuple)) or len(item) not in (6, 7, 8, 9):
                 continue
             name, *rest = item
             if not isinstance(name, str) or not name:
@@ -415,11 +421,16 @@ class AgentUsage:
             if not isinstance(item[6], list):
                 continue
             open_row = None
-            if len(item) == 8 and isinstance(item[7], (list, tuple)) and len(item[7]) == 5 \
+            if len(item) >= 8 and isinstance(item[7], (list, tuple)) and len(item[7]) == 5 \
                     and isinstance(item[7][0], str) and item[7][0] \
                     and all(_is_count(v) and v >= 0 for v in item[7][1:]):
                 open_row = item[7]
-            out[name] = cls(rest[0], rest[1:5], buckets_from_list(item[6]), True, open_row)
+            identity = item[8] if len(item) == 9 else None
+            if not (isinstance(identity, (list, tuple)) and len(identity) == 2
+                    and all(_is_count(v) and v >= 0 for v in identity) and identity[1]):
+                identity = None
+            out[name] = cls(rest[0], rest[1:5], buckets_from_list(item[6]), True, open_row,
+                            tuple(identity) if identity is not None else None)
         return out
 
 
@@ -501,7 +512,7 @@ def recount(path, limit, is_subagent=False, should_stop=None, pause=None):
             "buckets": buckets_to_list(buckets)}
 
 
-def scan_usage_lines(path, start, feed, limit=None, should_stop=None, pause=None):
+def scan_usage_lines(path, start, feed, limit=None, should_stop=None, pause=None, *, identity=None):
     """读文件的 [start, limit)（limit 为 None 时读到文件末尾），把可计的 assistant
     行逐行交给 feed(行起点, 行终点, message_id, 四通道, (行时间戳, 模型))。
     后台首读与轮询增量共用。
@@ -518,6 +529,10 @@ def scan_usage_lines(path, start, feed, limit=None, should_stop=None, pause=None
     carry = b""
     try:
         with open(path, "rb") as f:
+            if identity is not None:
+                st = os.fstat(f.fileno())
+                if (st.st_dev, st.st_ino) != identity:
+                    return None
             f.seek(start)
             while limit is None or read < limit:
                 if should_stop is not None and should_stop():

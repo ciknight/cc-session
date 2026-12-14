@@ -16,7 +16,7 @@ function makeClassList(){
     toggle(name, force){(force===undefined ? !classes.has(name) : force) ? classes.add(name) : classes.delete(name);},
     contains(name){return classes.has(name);}};
 }
-function boot(fetch = async () => { throw Error('unexpected fetch'); }, windowExtra = {}) {
+function boot(fetch = async () => { throw Error('unexpected fetch'); }, windowExtra = {}, sessionStorage) {
   const nodes = new Map();
   const node = id => {
     if (!nodes.has(id)) nodes.set(id, {value:'', checked:false, textContent:'', innerHTML:'', disabled:false,
@@ -35,10 +35,15 @@ function boot(fetch = async () => { throw Error('unexpected fetch'); }, windowEx
   };
   const documentListeners = {};
   const historyCalls = [];
-  const location = {pathname: "/"};
+  const location = {pathname: "/", search: ""};
+  function historyUpdate(method, url){
+    historyCalls.push([method, url]);
+    const next = new URL(url, 'http://unit');
+    location.pathname = next.pathname; location.search = next.search;
+  }
   const history = {
-    pushState(state, title, url){ historyCalls.push(["push", url]); location.pathname = url; },
-    replaceState(state, title, url){ historyCalls.push(["replace", url]); location.pathname = url; },
+    pushState(state, title, url){ historyUpdate('push', url); },
+    replaceState(state, title, url){ historyUpdate('replace', url); },
   };
   const context = vm.createContext({document:{
       getElementById:node,
@@ -46,7 +51,7 @@ function boot(fetch = async () => { throw Error('unexpected fetch'); }, windowEx
       addEventListener(type, listener){(documentListeners[type] ||= []).push(listener);},
       body:{classList:makeClassList()},
     }, window:{confirm:()=>true, location, history, ...windowExtra},
-    localStorage:{getItem(){return null;}}, fetch, AbortController, setTimeout, clearTimeout,
+    localStorage:{getItem(){return null;}}, sessionStorage, fetch, AbortController, setTimeout, clearTimeout,
     setInterval(){}, clearInterval(){}, console});
   vm.runInContext(localPaths, context);
   vm.runInContext(source, context);
@@ -54,6 +59,237 @@ function boot(fetch = async () => { throw Error('unexpected fetch'); }, windowEx
           historyCalls, location};
 }
 const response = data => ({ok:true, status:200, json:async()=>data});
+
+const secretItem = {sid:'sid-a', line:12, rule:'github-token', count:2, linkable:true};
+const secretReport = (findings = [], incomplete = false) =>
+  ({findings, scanned:1, skipped:incomplete ? 1 : 0, incomplete});
+const secretProjects = '[{id:"sid-a",project:"/p &?"},{id:"sid-b",project:"/q"}]';
+function showSecretProject(b, project = '/p &?'){
+  b.context.project = project;
+  b.run(`sessions=${secretProjects}; navigate({project,session:null})`);
+}
+
+test('密钥报告仅由项目工具栏发起，折叠重开和列表刷新保留报告与搜索框', async () => {
+  const calls=[];
+  const b=boot(async (url, opts) => {
+    if(url==='/projects/secret-scan'){
+      calls.push([opts.method, opts.headers['Content-Type'], JSON.parse(opts.body)]);
+      return response(secretReport([secretItem, {sid:'<only-id>', line:23, rule:'<unknown-rule>', count:1, linkable:false}], true));
+    }
+    if(url==='/sessions') return response([{id:'sid-a',project:'/p &?',title:'updated'}]);
+    throw Error('unexpected fetch');
+  });
+  showSecretProject(b);
+  assert.match(b.node('main').innerHTML, /密钥检查/);
+  assert.match(b.node('main').innerHTML, /只读检查，不会修改记录/);
+  assert.equal(b.node('secrettoggle').dataset.attr_aria_expanded,'false');
+  const search=b.node('sessionquery'), input=search.oninput, writes=b.node('main').htmlWrites;
+  assert.deepEqual(calls, []);
+  await b.node('secrettoggle').onclick();
+  assert.deepEqual(calls,[['POST','application/json',{project:'/p &?'}]]);
+  assert.equal(b.node('secrettoggle').dataset.attr_aria_expanded,'true');
+  assert.match(b.node('secretstatus').textContent,/部分完成/);
+  assert.match(b.node('secretfindings').innerHTML,/href="\/p\/%2Fp%20%26%3F\/s\/sid-a\?secret-check=1"/);
+  assert.match(b.node('secretfindings').innerHTML,/12.*GitHub.*2 次/);
+  assert.match(b.node('secretfindings').innerHTML,/&lt;only-id&gt;/);
+  assert.doesNotMatch(b.node('secretfindings').innerHTML,/unknown-rule|href="[^\"]*only-id/);
+  b.node('secrettoggle').onclick();
+  assert.equal(b.node('secretreport').hidden,true);
+  b.node('secrettoggle').onclick();
+  assert.equal(b.node('secretreport').hidden,false);
+  search.value='update'; search.oninput();
+  const resultWrites=b.node('secretfindings').htmlWrites;
+  await b.run('load()');
+  assert.equal(calls.length,1);
+  assert.equal(b.node('main').htmlWrites,writes);
+  assert.equal(b.node('secretfindings').htmlWrites,resultWrites);
+  assert.equal(search.oninput,input);
+  assert.equal(search.value,'update');
+  b.node('secretfindings').onclick({target:{closest:() => ({dataset:{secretSid:'sid-a'}})},preventDefault(){}});
+  assert.equal(b.historyCalls.at(-1)[1],'/p/%2Fp%20%26%3F/s/sid-a?secret-check=1');
+});
+
+test('密钥报告切项目保留各自在途检查，旧面板不能重试，错误可重试', async () => {
+  const pending=[];
+  const b=boot((url, opts) => {
+    if(url!=='/projects/secret-scan') return Promise.reject(Error('unexpected fetch'));
+    return new Promise(resolve => pending.push({project:JSON.parse(opts.body).project, resolve}));
+  });
+  b.context.setTimeout=()=>0;
+  showSecretProject(b);
+  const a=b.node('secrettoggle').onclick();
+  const oldRetry=b.node('secretretry').onclick;
+  oldRetry(); oldRetry();
+  assert.deepEqual(pending.map(x=>x.project),['/p &?']);
+  showSecretProject(b,'/q');
+  assert.equal(b.node('secretreport').hidden,true);
+  const other=b.node('secrettoggle').onclick();
+  showSecretProject(b);
+  assert.match(b.node('secretstatus').textContent,/正在检查/);
+  const retry=b.node('secretretry').onclick;
+  retry();
+  assert.deepEqual(pending.map(x=>x.project),['/p &?','/q']);
+  pending[1].resolve(response(secretReport())); await other;
+  assert.equal(b.node('secretretry').dataset.attr_aria_disabled,'true');
+  assert.match(b.node('secretstatus').textContent,/正在检查/);
+  assert.doesNotMatch(b.node('secretfindings').innerHTML,/sid-a/);
+  pending[0].resolve(response(secretReport([secretItem]))); await a;
+  assert.match(b.node('secretstatus').textContent,/检查完成/);
+  assert.match(b.node('secretfindings').innerHTML,/sid-a/);
+  assert.equal(b.node('secretretry').dataset.attr_aria_disabled,'false');
+  oldRetry();
+  assert.equal(pending.length,2);
+  const newer=retry();
+  pending[2].resolve({ok:false,status:429,json:async()=>({error:'SERVER RAW'})}); await newer;
+  assert.match(b.node('secretstatus').textContent,/稍后重试/);
+  assert.doesNotMatch(b.node('secretstatus').textContent,/SERVER RAW/);
+  const failed=retry();
+  pending[3].resolve({ok:false,status:500,json:async()=>({error:'SERVER RAW'})}); await failed;
+  assert.match(b.node('secretstatus').textContent,/检查失败/);
+  assert.doesNotMatch(b.node('secretstatus').textContent,/SERVER RAW/);
+  const final=retry();
+  pending[4].resolve(response(secretReport([],true))); await final;
+  assert.match(b.node('secretstatus').textContent,/部分完成/);
+  assert.doesNotMatch(b.node('secretstatus').textContent,/未发现/);
+  showSecretProject(b,'/q');
+  assert.match(b.node('secretstatus').textContent,/未发现/);
+});
+
+test('密钥报告在途关闭和重开不另发检查，关闭期间完成也保留结果', async () => {
+  const pending=[];
+  const b=boot(url => url==='/projects/secret-scan' ? new Promise(resolve=>pending.push(resolve))
+    : Promise.reject(Error('unexpected fetch')));
+  b.context.setTimeout=()=>0;
+  showSecretProject(b);
+  const toggle=b.node('secrettoggle').onclick;
+  const scan=toggle();
+  toggle(); toggle();
+  assert.equal(pending.length,1);
+  assert.match(b.node('secretstatus').textContent,/正在检查/);
+  toggle();
+  pending[0](response(secretReport([secretItem]))); await scan;
+  assert.equal(b.node('secretreport').hidden,true);
+  toggle();
+  assert.equal(pending.length,1);
+  assert.match(b.node('secretstatus').textContent,/检查完成/);
+  assert.match(b.node('secretfindings').innerHTML,/sid-a/);
+});
+
+test('密钥徽标仅按列表和快照分组，增量提示遇到在途列表只补一次且不刷新会话', async () => {
+  const pending=[], timers=new Map(), listeners=new Map();
+  const b=boot(url => {
+    if(url==='/sessions') return new Promise(resolve=>pending.push(resolve));
+    return Promise.reject(Error('unexpected fetch'));
+  }, {EventSource:class {addEventListener(type,cb){listeners.set(type,cb);} close(){}}});
+  b.context.setTimeout=(cb, delay)=>{const key=Symbol(); timers.set(key,{cb,delay}); return key;};
+  b.context.clearTimeout=key=>timers.delete(key);
+  function tick(){ const [key,t]=[...timers].find(([,t])=>t.delay<=3000); timers.delete(key); t.cb(); }
+  b.run('const refreshes=[]; renderConversation=(...args)=>refreshes.push(args); view={project:"/p",session:"sid-a"};');
+  const load=b.run('load()');
+  const event=listeners.get('project_secret_detected');
+  assert.equal(typeof event,'function');
+  event({data:'{"type":"project_secret_detected","seq":1}'});
+  tick(); // 定时器先于旧 /sessions 返回
+  event({data:'{"type":"project_secret_detected","seq":2}'});
+  assert.equal(pending.length,1);
+  pending[0](response([{id:'sid-a',project:'/p',project_secret_detected:false}])); await load;
+  tick();
+  assert.equal(pending.length,2);
+  const snapshot=[{id:'sid-a',project:'/p',project_secret_detected:true},{id:'sid-b',project:'/q',project_secret_detected:false}];
+  b.context.snapshot=snapshot;
+  b.run('onGlobalSse({data:JSON.stringify({type:"snapshot",seq:3,data:{sessions:snapshot}})})');
+  pending[1](response([{id:'stale',project:'/wrong',project_secret_detected:true}])); await flush();
+  assert.equal(b.run('refreshes.length'),2,'只有初始列表和快照走正常渲染');
+  const sidebar=b.node('projs').innerHTML;
+  assert.match(sidebar,/data-cwd="\/p"[\s\S]*发现疑似密钥[\s\S]*data-cwd="\/q"/);
+  assert.doesNotMatch(sidebar,/data-cwd="\/q"[\s\S]*发现疑似密钥|wrong/);
+  event({data:'{"type":"project_secret_detected","seq":4}'}); tick();
+  pending[2](response(snapshot)); await flush();
+  assert.equal(b.run('refreshes.length'),2,'命中触发的有效列表响应也不能刷新会话');
+  assert.equal([...timers.values()].filter(t=>t.delay<=3000).length,0);
+});
+
+test('密钥报告直链和子代理导航始终使用项目限制，不接裸会话控制及流式内容', async () => {
+  const requests=[], streams=[];
+  const detail=({parent=false}={})=>({id:parent?'sid':'sid::agent-a',parent_id:parent?null:'sid',
+    is_subagent:!parent,project:'/p &?',cwd:'/p &?',report_readonly:true,
+    state:'idle',title:'合成会话',tokens:{},tool_uses:{},subagents:[],tasks:[]});
+  let pageSid='sid';
+  const page=({start=0,end=1,generation=1,messages=[]}={})=>
+    ({id:pageSid,project:'/p &?',report_readonly:true,start,end,total:end,generation,messages,size:end*10,has_more:start>0});
+  const m={role:'assistant',ts:1,parts:[{type:'tool',name:'Bash',tool_use_id:'t',result:{kind:'text',text:'文本',full_ref:'ref+'}},
+    {type:'tool',name:'Read',tool_use_id:'pending'}]};
+  let mode='initial';
+  const b=boot(async url=>{
+    requests.push(url);
+    const u=new URL(url,'http://unit');
+    if(u.pathname==='/sessions/sid') return response(detail({parent:true}));
+    if(u.pathname==='/sessions/sid%3A%3Aagent-a') return response(detail());
+    if(!u.pathname.endsWith('/messages')) throw Error('unexpected fetch ' + url);
+    pageSid=decodeURIComponent(u.pathname.split('/')[2]);
+    if(mode==='missing') return {ok:false,status:409,json:async()=>({error:'RAW ERROR'})};
+    if(u.searchParams.has('before')) return response(page({end:2,messages:[]}));
+    if(mode==='changed' && u.searchParams.has('from')) return response(page({generation:2}));
+    const next={role:'user',ts:2,parts:[{type:'text',text:'following'}]};
+    if(u.searchParams.get('from')==='2') return response(page({end:3,messages:[next]}));
+    if(u.searchParams.get('from')==='1') return response(page({end:3,messages:[m,next]}));
+    return response(page({start:1,end:2,generation:mode==='changed'?2:1,messages:[m]}));
+  },{EventSource:class {constructor(url){streams.push(url);} close(){} addEventListener(){}}});
+  b.location.pathname='/p/%2Fp%20%26%3F/s/sid'; b.location.search='?secret-check=1';
+  b.run('sessions=[{id:"sid",project:"/p &?"}]; onPopState()'); await flush();
+  assert.deepEqual(streams,['/events']);
+  assert.match(b.node('main').innerHTML,/只读/);
+  assert.doesNotMatch(b.node('main').innerHTML,/sendbtn|interactions|interruptedbox|intbtn/);
+  assert.match(b.node('conv').innerHTML,/tool-result\?ref=ref%2B&amp;project=%2Fp%20%26%3F/);
+  b.run(`onGlobalSse({data:JSON.stringify({type:"turn_delta",session:"sid",data:{text:"OTHER PROJECT"}})});
+         onGlobalSse({data:JSON.stringify({type:"snapshot",session:"sid",data:{session:{id:"sid",title:"OTHER PROJECT"},live:{text:"OTHER PROJECT"}}})});`);
+  assert.equal(b.run('liveText'), '');
+  assert.equal(b.run('convState.detail.title'), '合成会话');
+  await b.run('renderConversation("sid",false)');
+  assert.ok(requests.includes('/sessions/sid/messages?from=2&limit=500&reconcile=pending&project=%2Fp%20%26%3F'));
+  assert.ok(requests.some(url=>url.includes('/messages?from=1&limit=500&project=')));
+  await b.run('loadEarlier()');
+  assert.ok(requests.some(url=>url.includes('/messages?before=1&limit=100&project=')));
+  mode='changed'; await b.run('renderConversation("sid",false)');
+  assert.ok(requests.filter(url=>url.includes('/messages?limit=100&project=')).length>=2);
+  b.run('handleConvClick({target:{closest:sel=>sel==="[data-open-subagent]" ? {dataset:{openSubagent:"sid::agent-a"}} : null}})');
+  await flush();
+  assert.match(b.historyCalls.at(-1)[1], /sid::agent-a\?secret-check=1$/);
+  b.node('openparent').onclick(); await flush();
+  assert.match(b.historyCalls.at(-1)[1], /\/sid\?secret-check=1$/);
+  assert.ok(requests.every(url=>/^\/sessions\/[^/?]+(?:\/messages)?\?.*project=%2Fp%20%26%3F/.test(url)));
+  mode='missing'; await b.run('renderConversation("sid",false)');
+  assert.match(b.node('conv').innerHTML,/无法在该项目中打开/);
+  assert.doesNotMatch(b.node('conv').innerHTML,/RAW ERROR|following/);
+  assert.deepEqual(streams,['/events']);
+});
+test('密钥报告拒绝忽略项目参数的旧服务，不显示它返回的正文', async () => {
+  for(const scopedDetail of [false,true]){
+    const b=boot(async url=>{
+      if(url.startsWith('/sessions/sid/messages?')) return response({id:'sid',start:0,end:1,total:1,size:10,has_more:false,
+        messages:[{role:'user',ts:1,parts:[{type:'text',text:'OTHER PROJECT TEXT'}]}]});
+      if(url.startsWith('/sessions/sid?')) return response(scopedDetail
+        ? {id:'sid',project:'/scope',report_readonly:true,title:'Scoped detail',state:'idle'}
+        : {id:'sid',project:'/elsewhere',title:'OTHER PROJECT TITLE',state:'idle'});
+      throw Error('unexpected fetch');
+    });
+    b.run('view={project:"/scope",session:"sid",secretCheck:true};');
+    await b.run('renderConversation("sid",false)');
+    assert.match(b.node('main').innerHTML,/无法在该项目中打开/);
+    assert.doesNotMatch(b.node('main').innerHTML+b.node('conv').innerHTML,/OTHER PROJECT/);
+  }
+});
+
+test('密钥只读页只用合法的父 SID 和十六进制代理 ID 生成子代理入口', () => {
+  const b=boot();
+  b.run('view={project:"/p",session:"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",secretCheck:true}; convState.id=view.session');
+  assert.doesNotMatch(b.run('agentCardHtml({name:"Agent",result:{agent_id:"../../invalid"}})'),/data-open-subagent/);
+  const valid=b.run('agentCardHtml({name:"Agent",result:{agent_id:"ab12F"}})');
+  assert.match(valid,/data-open-subagent="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa::agent-ab12F"/);
+  b.run('convState.id="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa::agent-abc"');
+  assert.doesNotMatch(b.run('agentCardHtml({name:"Agent",result:{agent_id:"ab12F"}})'),/data-open-subagent/);
+});
+
 test('现有会话 Enter 发送一次，Shift 与 IME Enter 不发送', async () => {
   const requests=[];
   const b=boot(async(url, opts={})=>{
@@ -783,10 +1019,8 @@ test('跨块分页吸收已合并的工具结果与备注', () => {
   assert.equal(merged[0].parts[0].result.text,'ok');
   assert.equal(JSON.stringify(merged[0].parts[0].notes),'["note"]');
 });
-test('renderConvList 按分组复用 DOM 节点，markdown 只处理新增组', () => {
-  const b=boot();
-  const conv=b.node('conv');
-  const children=[];
+function useConvDom(b){
+  const conv=b.node('conv'), children=[];
   Object.defineProperty(conv,'firstChild',{get:()=>children[0]||null});
   conv.querySelectorAll=()=>[...children];
   conv.insertBefore=(node,anchor)=>{
@@ -801,6 +1035,34 @@ test('renderConvList 按分组复用 DOM 节点，markdown 只处理新增组', 
     Object.defineProperty(tpl,'innerHTML',{set(v){node.innerHTML=v;}});
     Object.defineProperty(tpl,'content',{value:{firstElementChild:node}});
     return tpl;};
+  return children;
+}
+
+test('密钥只读导航不会复用同 SID 普通页的裸工具全文链接', async () => {
+  const b=boot(async url=>{
+    const u=new URL(url,'http://unit'), project=u.searchParams.get('project');
+    const data={id:'a',project:'/p',report_readonly:project!==null};
+    if(u.pathname.endsWith('/messages')) return response({...data, start:0,end:1,total:1,size:10,has_more:false,
+      messages:[{role:'assistant',ts:1,parts:[{type:'tool',name:'Bash',tool_use_id:'t',result:{kind:'text',text:'t',full_ref:'r'}}]}]});
+    if(u.pathname==='/sessions/a') return response({...data,title:'A',state:'idle',cwd:'/p',tokens:{}});
+    return response([]);
+  });
+  const children=useConvDom(b);
+  b.run('navigate({project:"/p",session:"a"})'); await flush();
+  const first=children[0];
+  assert.match(first.innerHTML,/tool-result\?ref=r"/);
+  b.run('navigate({project:"/p",session:"a",secretCheck:true})'); await flush();
+  assert.notEqual(children[0],first);
+  assert.match(children[0].innerHTML,/tool-result\?ref=r&amp;project=%2Fp/);
+  b.run('renderConvList()');
+  const scoped=children[0];
+  b.run('navigate({project:"/p",session:"a"})'); await flush();
+  assert.notEqual(children[0],scoped);
+  assert.match(children[0].innerHTML,/tool-result\?ref=r"/);
+});
+
+test('renderConvList 按分组复用 DOM 节点，markdown 只处理新增组', () => {
+  const b=boot(), children=useConvDom(b);
   b.run('view={project:"/p",session:"a"}; curPanel={type:"conv",key:"a"}; '+
     'convState={id:"a",msgs:[' +
     '{role:"user",ts:1,parts:[{type:"text",text:"q1"}]},' +
@@ -818,23 +1080,7 @@ test('renderConvList 按分组复用 DOM 节点，markdown 只处理新增组', 
   assert.equal(b.run('mdCalls')-mdAfterFirst,1,'markdown 只处理新增的助手组');
 });
 test('renderConvList 前插历史与同角色扩张只重建边界组', () => {
-  const b=boot();
-  const conv=b.node('conv');
-  const children=[];
-  Object.defineProperty(conv,'firstChild',{get:()=>children[0]||null});
-  conv.querySelectorAll=()=>[...children];
-  conv.insertBefore=(node,anchor)=>{
-    const i=anchor?children.indexOf(anchor):children.length;
-    children.splice(i<0?children.length:i,0,node); return node;};
-  b.context.document.createElement=()=>{
-    const node={dataset:{},removed:false,
-      remove(){this.removed=true;const i=children.indexOf(this);if(i>=0)children.splice(i,1);},
-      querySelector(){return null;},querySelectorAll(){return [];}};
-    Object.defineProperty(node,'nextSibling',{get(){return children[children.indexOf(this)+1]||null;}});
-    const tpl={};
-    Object.defineProperty(tpl,'innerHTML',{set(v){node.innerHTML=v;}});
-    Object.defineProperty(tpl,'content',{value:{firstElementChild:node}});
-    return tpl;};
+  const b=boot(), children=useConvDom(b);
   b.run('view={project:"/p",session:"a"}; curPanel={type:"conv",key:"a"}; '+
     'convState={id:"a",msgs:[' +
     '{role:"user",ts:1,parts:[{type:"text",text:"q1"}]},' +
@@ -873,13 +1119,18 @@ test('计划与选择卡片渲染及答案收集', () => {
   assert.match(choice,/opt-preview/); assert.match(choice,/code B/);
   assert.match(choice,/choice-submit" disabled/);
   assert.match(choice,/declined to answer; continue in the conversation/);
+  // 作答按序号提交：显示文本（含打码占位）不能当答案
+  const indexed=b.run('interactionHtml({id:"c2",kind:"choice",state:"pending",answers_indexed:true,' +
+    'questions:[{question:"<redacted-token>",options:[{label:"<redacted-token>"},{label:"B"}]}]})');
+  assert.match(indexed,/data-option="0".*data-option="1"/s);
+  assert.doesNotMatch(indexed,/data-label=|data-q=/);
   const free=b.run('collectChoiceAnswers({querySelectorAll:()=>[' +
-    '{dataset:{q:"Q1"},querySelector:()=>({value:"custom"}),querySelectorAll:()=>[]}]})');
-  assert.equal(JSON.stringify(free), JSON.stringify({Q1:'custom'}));
+    '{querySelector:()=>({value:"custom"}),querySelectorAll:()=>[]}]})');
+  assert.equal(JSON.stringify(free), JSON.stringify([{free:'custom'}]));
   const picked=b.run('collectChoiceAnswers({querySelectorAll:()=>[' +
-    '{dataset:{q:"Q1"},querySelector:()=>null,' +
-    'querySelectorAll:()=>[{dataset:{label:"A"}},{dataset:{label:"B"}}]}]})');
-  assert.equal(JSON.stringify(picked), JSON.stringify({Q1:'A, B'}));
+    '{querySelector:()=>null,' +
+    'querySelectorAll:()=>[{dataset:{option:"0"}},{dataset:{option:"1"}}]}]})');
+  assert.equal(JSON.stringify(picked), JSON.stringify([{options:[0,1]}]));
 });
 test('交互卡片按卡片级 diff 保留作答中的 DOM，提交按钮随作答启停', () => {
   const b=boot();
@@ -1072,13 +1323,14 @@ test('command part 渲染为命令气泡与折叠输出', () => {
 
 test('sendJobText 对斜杠命令显示命令文案', () => {
   const b = boot();
-  b.run(`sendJobs["s1"] = {status:"sending", text:"/model deepseek"}`);
-  assert.equal(b.run(`sendJobText("s1")`), "命令 /model 发送中…");
-  b.run(`sendJobs["s1"] = {status:"queued", text:"/model deepseek"}`);
-  assert.equal(b.run(`sendJobText("s1")`), "命令 /model 排队中…");
-  b.run(`sendJobs["s1"] = {status:"running", text:"/model deepseek"}`);
-  assert.equal(b.run(`sendJobText("s1")`), "正在执行命令 /model…");
-  b.run(`sendJobs["s1"] = {status:"running", text:"hello"}`);
+  // 命令名本身也可能命中敏感模式：只保留“命令”这一类别
+  b.run(`sendJobs["s1"] = {status:"sending", command:true}`);
+  assert.equal(b.run(`sendJobText("s1")`), "命令发送中…");
+  b.run(`sendJobs["s1"] = {status:"queued", command:true}`);
+  assert.equal(b.run(`sendJobText("s1")`), "命令排队中…");
+  b.run(`sendJobs["s1"] = {status:"running", command:true}`);
+  assert.equal(b.run(`sendJobText("s1")`), "正在执行命令…");
+  b.run(`sendJobs["s1"] = {status:"running", command:false}`);
   assert.equal(b.run(`sendJobText("s1")`), "Claude 正在处理…");
 });
 
@@ -1094,11 +1346,11 @@ test('已完成/已取消提示只短暂显示，不长期占据发送区', () =
   assert.equal(b.run(`sendJobText("s2")`), "");
   // 失败有行动价值，保持显示
   b.run('sendJobs["s3"] = {status:"failed", error:"boom", finishedAt:1}');
-  assert.equal(b.run(`sendJobText("s3")`), "失败: boom");
+  assert.equal(b.run(`sendJobText("s3")`), "失败");
 });
 
-test('202 后保留 sendJobs 原文，命令状态文案不中断', async () => {
-  // bindSendBox 全流程：POST 返回 202 后重建 sendJobs，若丢 text 字段，
+test('202 后保留命令类别，状态文案不中断且不回显原文', async () => {
+  // bindSendBox 全流程：POST 返回 202 后重建 sendJobs，若丢 command 字段，
   // 斜杠命令的状态文案会回落成普通"排队中/Claude 正在处理"
   const texts = [];
   let polls = 0;
@@ -1115,7 +1367,7 @@ test('202 后保留 sendJobs 原文，命令状态文案不中断', async () => 
   b.run('const _oldUpd = updateSendSt; updateSendSt = id => { _oldUpd(id); texts.push(sendJobText(id)); };');
   b.node('msgbox').value='/model x';
   await b.node('sendbtn').onclick();
-  assert.ok(texts.includes('命令 /model 排队中…') || texts.includes('正在执行命令 /model…'),
+  assert.ok(texts.includes('命令排队中…') || texts.includes('正在执行命令…'),
     '命令状态文案应出现，实际: ' + JSON.stringify(texts));
   // 反向断言：queued/running 阶段不应回落成裸的普通文案
   assert.ok(!texts.includes('排队中…'), '202 后不应丢失命令前缀，实际: ' + JSON.stringify(texts));
@@ -1155,15 +1407,17 @@ test('繁忙回合追加超过 20 条消息后回显仍按水位对账', () => {
   assert.equal(b.run('pendingEcho.b'), undefined, '新会话首条也不能被窗口挤掉');
 });
 
-test('echoVisible 按文本对账', () => {
+test('echoVisible 按提交身份与水位对账，不比对原文', () => {
   const b = boot();
-  assert.equal(b.run(`echoVisible([], {text:" hi "})`), true);
-  assert.equal(b.run(`echoVisible([{role:"user", parts:[{type:"text", text:"hi"}]}], {text:"hi"})`), false);
-  assert.equal(b.run(`echoVisible([{role:"assistant", parts:[{type:"text", text:"hi"}]}], {text:"hi"})`), true);
-  assert.equal(b.run(`echoVisible(null, {text:"hi"})`), false);
+  // 没有 transcript 消息可对应时回显保留；出现对应角色的新消息后退场
+  assert.equal(b.run(`echoVisible([], {token:1, after:0})`), true);
+  assert.equal(b.run(`echoVisible([{role:"user", parts:[{type:"text", text:"<redacted-token>"}]}], {token:1, after:0})`), false);
+  assert.equal(b.run(`echoVisible([{role:"assistant", parts:[{type:"text", text:"hi"}]}], {token:1, after:0})`), true);
+  assert.equal(b.run(`echoVisible(null, {token:1})`), false);
   assert.equal(b.run(`echoVisible([], null)`), false);
-  assert.equal(b.run(`echoVisible([{role:"system", parts:[{type:"command", command:"/model", args:"deepseek"}]}], {text:"/model deepseek"})`), false);
-  assert.equal(b.run(`echoVisible([{role:"system", parts:[{type:"command", command:"/compact"}]}], {text:"/compact"})`), false);
+  assert.equal(b.run(`echoVisible([], {})`), false);
+  assert.equal(b.run(`echoVisible([{role:"system", parts:[{type:"command", command:"<redacted-token>"}]}], {token:1, after:0, command:true})`), false);
+  assert.equal(b.run(`echoVisible([{role:"system", parts:[{type:"command", command:"/compact"}]}], {token:1, after:0})`), true);
 });
 
 test('发送 202 后 pendingEcho 记录并在完成后清除', async () => {
@@ -1178,11 +1432,11 @@ test('发送 202 后 pendingEcho 记录并在完成后清除', async () => {
   b.context.setTimeout = callback => { callback(); return 1; };
   b.run('view={session:"sid"}; curPanel={type:"conv",key:"sid"}; modelDraft("sid", null); bindSendBox("sid", {});');
   // 每次状态更新时采样回显文本，覆盖 202 后、轮询中的窗口
-  b.run('const _oldUpd2 = updateSendSt; updateSendSt = id => { _oldUpd2(id); echoStates.push(pendingEcho["sid"]?.text); };');
+  b.run('const _oldUpd2 = updateSendSt; updateSendSt = id => { _oldUpd2(id); echoStates.push(!!pendingEcho["sid"]); };');
   b.node("msgbox").value = "hello";
   b.node("sendbtn").click();
   for(let i = 0; i < 30; i++) await Promise.resolve();
-  assert.ok(echoStates.includes("hello"), "202 后应有回显，实际: " + JSON.stringify(echoStates));
+  assert.ok(echoStates.includes(true), "202 后应有回显，实际: " + JSON.stringify(echoStates));
   assert.equal(b.run(`pendingEcho["sid"]`), undefined, "job 完成后回显应兜底清除");
 });
 
@@ -1226,14 +1480,16 @@ test('旧任务失败不污染最新一条回显', async () => {
   typeDraft(b, 'first');
   b.node('sendbtn').click();                        // 第一条发送并停在轮询
   for(let i = 0; i < 30; i++) await Promise.resolve();
-  assert.equal(b.run(`pendingEcho["sid"]?.text`), 'first');
+  const firstToken = b.run('pendingEcho["sid"]?.token');
+  assert.ok(firstToken >= 1);
   typeDraft(b, 'second');
   const p2 = b.node('sendbtn').onclick();           // 第二条发送，轮询同样挂起
   for(let i = 0; i < 30; i++) await Promise.resolve();
-  assert.equal(b.run(`pendingEcho["sid"]?.text`), 'second');
+  const secondToken = b.run('pendingEcho["sid"]?.token');
+  assert.ok(secondToken > firstToken);
   gateJ1(response({status:'failed', error:'x'}));    // 旧任务此时才失败
   for(let i = 0; i < 50; i++) await Promise.resolve();
-  assert.equal(b.run(`pendingEcho["sid"]?.text`), 'second',
+  assert.equal(b.run(`pendingEcho["sid"]?.token`), secondToken,
     '旧任务的失败不应清除/影响最新回显');
   assert.equal(b.run(`pendingEcho["sid"]?.failed`), undefined,
     '旧任务的失败不应标记最新回显');
@@ -1247,14 +1503,14 @@ test('renderConvList 对账：落盘回显退场，未落盘保留', () => {
   const b = boot();
   b.run(`convState = {id:"sid", total:1, hasMore:false, loadingEarlier:false,
     msgs:[{role:"user", ts:1, parts:[{type:"text", text:"hello"}]}]}`);
-  b.run('pendingEcho["sid"] = {text:"hello"}');
+  b.run('pendingEcho["sid"] = {token:1, after:0}');
   b.run('renderConvList()');
   assert.equal(b.run('pendingEcho["sid"]'), undefined);
   assert.ok(!b.node('conv').innerHTML.includes('pending'), '落盘的回显不应再渲染');
-  b.run('pendingEcho["sid"] = {text:"not yet"}');
+  b.run('convState.msgs=[{role:"assistant",parts:[]}]; pendingEcho["sid"] = {token:2, after:0}');
   b.run('renderConvList()');
   assert.ok(b.node('conv').innerHTML.includes('pending'));
-  assert.ok(b.node('conv').innerHTML.includes('not yet'));
+  assert.match(b.node('conv').innerHTML, /消息已提交/);
 });
 
 test('筛选：会话信息普通子串搜索覆盖元信息，大小写中文特殊字符空值与原排序', () => {
@@ -2061,8 +2317,11 @@ test('发送所有权：当前job查询失败仅未知，HTTP失败不当执行�
 test('发送所有权：已观察total之外才是提交后窗口，早先同文时间戳不误对账', () => {
  const b=boot(); b.run('convState={id:"a",cursor:5,total:10,start:0,msgs:[]}; const e=submissionEcho("a","same",1,"j")');
  assert.equal(b.run('e.after'),10);
- b.run('convState={id:"a",start:0,msgs:[{role:"user",ts:1,parts:[{type:"text",text:"same"}]}],total:1}; pendingEcho.a={text:"same",token:1,after:0,submittedAt:2}; renderConvList()');
- assert.equal(b.run('pendingEcho.a.text'),'same');
+ // 水位之前已经观察到的同文消息不算本次提交：回显保留，直到水位之后的新消息出现
+ b.run('convState={id:"a",start:0,msgs:[{role:"user",ts:1,parts:[{type:"text",text:"same"}]}],total:1}; pendingEcho.a={token:1,after:1}; renderConvList()');
+ assert.equal(b.run('pendingEcho.a.token'),1);
+ b.run('convState.msgs.push({role:"user",ts:2,parts:[{type:"text",text:"same"}]}); convState.total=2; renderConvList()');
+ assert.equal(b.run('pendingEcho.a'),undefined);
 });
 
 
@@ -2256,7 +2515,7 @@ test('发送所有权：轮询超时仅查询未知不标失败，保留服务�
  b.run('view={project:"/p",session:"a"}; curPanel={type:"conv",key:"a"}; bindSendBox("a",{hosted:true,hosted_id:"h"})'); typeDraft(b,'long task'); const send=b.node('sendbtn').onclick(); await flush();
  clock+=31*60*1000; finish(response({status:'running'})); await send;
  assert.equal(b.run('sendJobs.a.status'),'unknown'); assert.equal(b.run('sendJobs.a.jobId'),'j'); assert.equal(b.run('pendingEcho.a.failed'),undefined);
- assert.match(b.node('sendst').textContent,/状态查询超时，任务可能仍在执行/);
+ assert.match(b.node('sendst').textContent,/状态查询未知，任务可能仍在执行/);
 });
 
 
@@ -2290,7 +2549,8 @@ test('终态收敛：实际failed轮询保留标红气泡，不被普通转录�
  b.run('renderMain=()=>{}; view={project:"/p",session:"a"}; curPanel={type:"conv",key:"a"}; convState={id:"a",msgs:[],start:0,cursor:0,total:0}; bindSendBox("a",{hosted:true,hosted_id:"h"})');
  typeDraft(b,'failed message'); await b.node('sendbtn').onclick();
  assert.equal(b.run('pendingEcho.a?.failed'),true);
- assert.match(b.node('conv').innerHTML,/pending failed/); assert.match(b.node('conv').innerHTML,/发送失败/); assert.match(b.node('conv').innerHTML,/failed message/);
+ assert.match(b.node('conv').innerHTML,/pending failed/); assert.match(b.node('conv').innerHTML,/发送失败/);
+ assert.match(b.node('conv').innerHTML,/消息未送达/);
  b.run('convState.msgs=[{role:"user",parts:[{type:"text",text:"failed message"}]}]; renderConvList()');
  assert.equal(b.run('pendingEcho.a?.failed'),true); assert.match(b.node('conv').innerHTML,/pending failed/);
 });
@@ -4300,6 +4560,26 @@ test('实时输出：没有预览卡时自建卡，快照与详情兜底，结�
   assert.equal(b.run('liveOutputs.size'), 0);
 });
 
+test('实时输出：代次变化时标题与参数跟着换任务', () => {
+  const b=boot();
+  b.run(`applyToolOutput({job:"j1",tool_use_id:"toolu_g",task_id:"t-a",generation:1,revision:1,
+    name:"Bash",input:{command:"old"},text:"x\\n",bytes:2,lines:1,done:false})`);
+  assert.equal(b.run('liveOutputs.get("toolu_g").name'),'Bash');
+  b.run(`applyToolOutput({job:"j1",tool_use_id:"toolu_g",task_id:"t-b",generation:2,revision:1,
+    name:"PowerShell",input:{command:"new"},text:"",bytes:0,lines:0,done:false})`);
+  const out=b.run('liveOutputs.get("toolu_g")');
+  assert.equal(out.task_id,'t-b');
+  assert.equal(out.name,'PowerShell');
+  assert.equal(out.input.command,'new');
+  assert.equal(out.text,'');
+  assert.equal(b.run('liveToolBlock("toolu_g").name'),'PowerShell');
+  assert.equal(b.run('liveToolBlock("toolu_g").input.command'),'new');
+  // 旧代次的迟到帧不能把标题/参数换回去
+  b.run(`applyToolOutput({job:"j1",tool_use_id:"toolu_g",task_id:"t-a",generation:1,revision:9,
+    name:"Bash",input:{command:"old"},text:"old",bytes:99,lines:5,done:false})`);
+  assert.equal(b.run('liveOutputs.get("toolu_g").input.command'),'new');
+  assert.equal(b.run('liveOutputs.get("toolu_g").name'),'PowerShell');
+});
 test('实时输出：贴底时自动跟底，往上翻看时不打扰', () => {
   const b = boot();
   b.run(`applyToolOutput({job:"j1",tool_use_id:"toolu_1",task_id:"t-1",name:"Bash",text:"1\\n",lines:1,done:false})`);
@@ -4646,6 +4926,98 @@ test('修复：上一轮终态迟到不清除新 job 的文本、工具和思考
   assert.equal(b.run('liveText.length + liveParts.size + liveOutputs.size'),0);
 });
 
+test('打码：原始命令仍发送，但接受、失败和转录对账不用原文', async () => {
+  const raw = '/ghp_SYNTHETIC_TEST_SECRET command';
+  const calls=[]; let observed;
+  const b=boot(async (url, opts) => {
+    if(url==='/sessions/sid/message'){
+      calls.push(JSON.parse(opts.body));
+      return {ok:true,status:202,json:async()=>({job_id:'j'})};
+    }
+    if(url==='/jobs/j'){
+      observed={html:b.node('conv').innerHTML, state:b.node('sendst').textContent,
+        job:b.run('JSON.stringify(sendJobs.sid)'), echo:b.run('JSON.stringify(pendingEcho.sid)')};
+      return response({status:'failed',error:raw,result:raw});
+    }
+    return response([]);
+  });
+  b.context.setTimeout=fn=>{fn();return 1;};
+  b.run('load=()=>{}; view={session:"sid"}; curPanel={type:"conv",key:"sid"}; convState.id="sid"; bindSendBox("sid", {})');
+  b.node('msgbox').value=raw;
+  await b.node('sendbtn').onclick();
+  assert.equal(calls[0].text,raw);
+  for(const text of Object.values(observed)) assert.doesNotMatch(text,/SYNTHETIC_TEST_SECRET/);
+  assert.match(observed.html,/发送中/);
+  assert.doesNotMatch(b.node('conv').innerHTML+b.node('sendst').textContent,/SYNTHETIC_TEST_SECRET/);
+  assert.match(b.node('conv').innerHTML,/发送失败/);
+  assert.equal(b.run('echoVisible([{role:"system",parts:[{type:"command",command:"<redacted-token>"}]}], {token:2,after:0,command:true})'),false);
+});
+
+ test('打码：通知忽略事件旧原文，并清除旧折叠存储', () => {
+  const store=new Map([['detailsOpen',JSON.stringify({'cmdout:FAKE_OLD_SECRET':true})]]);
+  const b=boot(undefined,{}, {getItem:key=>store.get(key),setItem:(key,val)=>store.set(key,val),removeItem:key=>store.delete(key)});
+  b.run('alertOn=()=>true; sessions=[{id:"sid",title:"FAKE_OLD_SECRET"}]; maybeNotify({type:"hosted_turn_done",session:"sid",data:{status:"failed",error:"FAKE_OLD_SECRET",result:"FAKE_OLD_SECRET"}})');
+  assert.match(b.node('toasts').innerHTML,/任务失败/);
+  assert.doesNotMatch(b.node('toasts').innerHTML,/FAKE_OLD_SECRET/);
+  assert.equal(store.has('detailsOpen'),false);
+  const draw = text => b.run(`convHtml([{role:"system",ts:12,parts:[{type:"command_output",text:${JSON.stringify(text)}}]}])`);
+  const key = markup => markup.match(/data-dkey="([^"]+)"/)[1];
+  assert.equal(key(draw('FAKE_OLD_SECRET')),key(draw('<redacted-token>')));
+  b.context.key=key(draw('FAKE_OLD_SECRET'));
+  b.run('detailsOpen[key]=true; saveDetailsOpen()');
+  assert.doesNotMatch(JSON.stringify([...store]),/FAKE_OLD_SECRET/);
+});
+
+ test('打码：审批选项按序号提交，不把打码标签当原始答案', async () => {
+  const bodies=[];
+  const b=boot(async (url,opts)=>{bodies.push([url,JSON.parse(opts.body)]);return response({});});
+  b.run('load=()=>{}');
+  const ask = {id:'a',kind:'choice',answers_indexed:true,questions:[{question:'<redacted-token>',options:[{label:'<redacted-token>'},{label:'<redacted-token>'}]}]};
+  b.context.ask=ask;
+  const form=b.run('interactionHtml(ask)');
+  assert.match(form,/data-option="0".*data-option="1"/s);
+  assert.doesNotMatch(form,/data-label=|data-q=/);
+  const question=(value, indices)=>({dataset:{},querySelector:()=>({value}),querySelectorAll:()=>indices.map(i=>({dataset:{option:String(i)}}))});
+  b.context.card={dataset:{iid:'a',choice:'indexed'},querySelectorAll:sel=>sel==='.choice-q'?[question('',[0,1]),question('自由文本',[])]:[]};
+  await b.run('respondInteraction(card,"choice-submit")');
+  assert.deepEqual(bodies,[['/interactions/a/respond',{behavior:'allow',answers_indexed:[{options:[0,1]},{free:'自由文本'}]}]]);
+  b.run('ask.preview={unavailable:true,text:"FAKE_OLD_SECRET"}');
+  const unavailable=b.run('interactionHtml(ask)');
+  assert.match(unavailable,/跳过/);
+  assert.doesNotMatch(unavailable,/choice-submit|FAKE_OLD_SECRET/);
+});
+
+ test('打码：短或空的新流帧覆盖旧值，迟到快照和旧任务不能复活旧文本', () => {
+  const b=boot(); b.context.setTimeout=()=>0;
+  b.run(`view={session:"a"};
+    handleSseMessage({type:"turn_delta",session:"a",data:{hosted:"h",job:"j",revision:5,text:"旧的长文本"}});
+    handleSseMessage({type:"turn_delta",session:"a",data:{hosted:"h",job:"j",revision:6,text:""}});
+    handleSseMessage({type:"snapshot",session:"a",data:{session:{id:"a"},live:{hosted:"h",job:"j",revision:5,text:"旧的长文本"}}});
+    applyStreamPart({hosted:"h",job:"j",id:"p",phase:"delta",revision:7,text:"旧的长文本"});
+    applyStreamPart({hosted:"h",job:"j",id:"p",phase:"done",revision:8,text:"短"});
+    applyStreamPart({hosted:"h",job:"j",id:"p",phase:"done",revision:7,text:"旧的长文本"});
+    applyToolOutput({job:"j",tool_use_id:"t",task_id:"old",generation:1,revision:9,text:"旧的长文本",bytes:100});
+    applyLiveOutputs([{job:"j",tool_use_id:"t",task_id:"new",generation:2,revision:1,text:"",bytes:0}]);
+    applyLiveOutputs([{job:"j",tool_use_id:"t",task_id:"old",generation:1,revision:10,text:"旧的长文本",bytes:200}]);`);
+  assert.equal(b.run('liveText'),'');
+  assert.equal(b.run('liveParts.get("p").text'),'短');
+  assert.equal(b.run('liveOutputs.get("t").text'),'');
+  assert.equal(b.run('liveOutputs.get("t").task_id'),'new');
+});
+
+test('打码：Markdown 占位符作为字面文本，打码路径不再生成链接', () => {
+  const marked = require('../static/marked.min.js');
+  const b=boot(undefined,{marked,DOMPurify:{sanitize:markup=>markup.replace(/<redacted-[^>]+>/g,'')}});
+  const rendered=b.run('md("正文 <redacted-token> / `<redacted-private-key>`")');
+  assert.match(rendered,/正文 &lt;redacted-token&gt;/);
+  assert.match(rendered,/<code>&lt;redacted-private-key&gt;<\/code>/);
+  const link = {href:'https://host.test/%3Credacted-token%3E',textContent:'文件',
+    getAttribute(){return this.href;},removeAttribute(){delete this.href;}};
+  b.context.links={querySelectorAll:selector=>selector==='a[href]'?[link]:[]};
+  b.run('rewriteConvLinks(links, "")');
+  assert.equal(link.href,undefined);
+});
+
 test('修复：文件只追加旧工具结果也能更新，代次变化时即使等长也整页重取', async () => {
   const tool={type:'tool',name:'Bash',tool_use_id:'old'};
   const messages=[{role:'assistant',ts:1,parts:[tool]}, ...Array.from({length:30},(_,i)=>say('user','m'+i,i+2))];
@@ -4864,4 +5236,57 @@ test('增量刷新：加载更早之后重取，start 与 cursor 保持一致', 
   assert.equal(b.run('convState.start + convState.msgs.length'), 5);
   assert.equal(b.run('convState.cursor'), 5);
   assert.equal(b.run('convState.total'), 5);
+});
+
+test('重新加载按钮提交 JSON 请求、等待事件后刷新并恢复', async () => {
+  const calls=[];
+  const b=boot(async (url, opts={}) => {
+    if(url==='/sessions/reload'){
+      calls.push([opts.method, opts.headers['Content-Type'], opts.body]);
+      return {ok:true, status:202, json:async()=>({queued:true, pending:false})};
+    }
+    if(url==='/sessions') return response([]);
+    throw Error('unexpected fetch ' + url);
+  });
+  b.context.setTimeout = () => 0;
+  const btn=b.node('reloadbtn');
+  assert.match(html, /id="reloadbtn"/);
+  assert.equal(b.run('SSE_TYPES.includes("sessions_reloaded")'), true);
+  btn.dispatchEvent({type:'click'});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, [['POST', 'application/json', '{}']]);
+  assert.equal(btn.disabled, true);
+  b.run('handleSseMessage({type:"sessions_reloaded", data:{added:2,removed:1,kept:0,partial:false,total:1}})');
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));   // 等 load() 的 finally 写入结果
+  assert.equal(btn.disabled, false);
+  assert.match(b.node('updated').textContent, /新增 2/);
+  assert.match(b.node('updated').textContent, /移除 1/);
+});
+
+test('重新加载失败写回错误并恢复按钮', async () => {
+  const b=boot(async (url, opts={}) => {
+    if(url==='/sessions/reload') return {ok:false, status:503, json:async()=>({error:'转录目录不可用'})};
+    throw Error('unexpected fetch ' + url);
+  });
+  b.context.setTimeout = () => 0;
+  const btn=b.node('reloadbtn');
+  btn.dispatchEvent({type:'click'});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(btn.disabled, false);
+  assert.match(b.node('err').textContent, /转录目录不可用/);
+});
+
+test('重载后当前会话消失会退回项目列表', async () => {
+  const b=boot(async (url) => {
+    if(url==='/sessions') return response([]);
+    throw Error('unexpected fetch ' + url);
+  });
+  b.context.setTimeout = () => 0;
+  b.run('renderConversation = () => {}; view = {project:"/p", session:"sid-a", new:false}; sessions = [{id:"sid-a", project:"/p"}];');
+  b.run('handleSseMessage({type:"sessions_reloaded", data:{added:0,removed:1,kept:0,partial:false,total:0}})');
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(b.run('view.session'), null);
+  assert.equal(b.run('view.project'), null);
 });

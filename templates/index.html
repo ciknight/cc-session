@@ -49,6 +49,10 @@ main{overflow-y:auto;padding:12px 18px;min-width:0}
 .list-toolbar input{width:100%;min-width:0;background:var(--bg);color:var(--fg);border:1px solid var(--bd);border-radius:6px;padding:4px 8px;font:inherit}
 .list-toolbar select{font:inherit;padding:4px 6px}
 .list-toolbar input:focus-visible,.list-toolbar select:focus-visible,.list-toolbar button:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+.project-secret-badge{margin-top:4px}
+#secretreport{margin-bottom:12px}
+#secretreport ul{margin:8px 0;padding-inline-start:22px;overflow-wrap:anywhere}
+#secretretry[aria-disabled="true"]{opacity:.6;cursor:default}
 .scard{background:var(--card);border:1px solid var(--bd);border-radius:8px;padding:10px 12px;margin:8px 0;cursor:pointer}
 .scard:hover{border-color:var(--acc)}
 .stitle{font-weight:600;margin:2px 0}
@@ -429,6 +433,7 @@ body.quiet .msg[data-qempty]{display:none}
      沉浸时整个 header 与概览折叠行隐藏，消息区最大化 */
   body.insession #pendingbadge,body.insession #hostedbadge,
   body.insession #notifybtn,body.insession #sysbtn,body.insession #usagebtn{display:none!important}
+  body.insession #reloadbtn{display:none!important}
   body.zen header{display:none}
   body.zen .conv-overview{display:none}
   #app{grid-template-columns:1fr}
@@ -522,6 +527,8 @@ body.quiet .msg[data-qempty]{display:none}
           title="有权限请求等待审批，点击跳转">待审批 0</button>
   <span id="connbadge" class="chip pending" role="status" aria-live="polite" hidden>连接断开，重连中…</span>
   <span id="err"></span>
+  <button id="reloadbtn" class="back" aria-label="重新加载会话"
+          title="按磁盘现状重新扫描转录目录，移除已不在原路径的会话">↻<span class="hdr-label"> 重载</span></button>
   <button id="usagebtn" class="back" aria-label="用量" title="按天、模型、项目汇总用量与缓存命中率">📊<span class="hdr-label"> 用量</span></button>
   <button id="notifybtn" class="back" title="开启提醒（页面可见时显示站内提示，隐藏时发浏览器通知）">🔕</button>
   <button id="sysbtn" class="back" style="margin-left:auto" aria-label="系统状态与电源操作"
@@ -554,20 +561,23 @@ function hashText(s){
   return (h >>> 0).toString(36);
 }
 const STATE_ZH = {working: "工作中", idle: "空闲", stale: "无活动"};
-// <details> 的展开状态跨 innerHTML 重建保留；key 必须由内容派生且稳定
+// 仅以会话/工具身份、转录时间和片段序号记忆展开；旧版 key 可能含完整命令输出。
+const DETAILS_STORAGE = "detailsOpen-v2";
 const detailsOpen = (() => {
   const state = Object.create(null);
   if(typeof sessionStorage === "undefined") return state;
-  try{ return Object.assign(state, JSON.parse(sessionStorage.getItem("detailsOpen") || "{}")); }
-  catch{ return state; }
+  try{
+    sessionStorage.removeItem("detailsOpen");
+    return Object.assign(state, JSON.parse(sessionStorage.getItem(DETAILS_STORAGE) || "{}"));
+  }catch{ return state; }
 })();
 function saveDetailsOpen(){
   if(typeof sessionStorage === "undefined") return;
-  try{ sessionStorage.setItem("detailsOpen", JSON.stringify(detailsOpen)); }catch{ /* 超限或隐私模式 */ }
+  try{ sessionStorage.setItem(DETAILS_STORAGE, JSON.stringify(detailsOpen)); }catch{ /* 超限或隐私模式 */ }
 }
 function detailsAttrs(key, defaultOpen = false){
-  const open = key in detailsOpen ? detailsOpen[key] : defaultOpen;
-  return ` data-dkey="${esc(key)}"` + (open ? " open" : "");
+  const open = key && key in detailsOpen ? detailsOpen[key] : defaultOpen;
+  return (key ? ` data-dkey="${esc(key)}"` : "") + (open ? " open" : "");
 }
 const TASK_ZH = {pending: "待办", in_progress: "进行中", completed: "已完成", deleted: "已删除"};
 
@@ -582,8 +592,10 @@ let convState = {id: null, msgs: [], total: 0, cursor: 0, start: 0, size: -1,
 let lastSidebarSig = "", lastListSig = "";
 let esGlobal = null, esSession = null, globalSeq = 0, sessionSeq = 0;
 let listTimer = null, convTimer = null;
+let listTimerFull = false, secretListDirty = false;
 let lastListLoad = 0;              // 上次 /sessions 请求开始的毫秒时间戳
 let liveText = "", liveTextJob = null, liveTextVersion = 0, liveRaf = null;
+let liveTextRevision = null, liveTextHosted = null;   // 同回合按版本对账，不按长度
 let liveParts = new Map();        // 托管流式预览块：id -> {kind,text,input,...}
 let livePartsRaf = null;
 const liveOutputs = new Map();    // 托管命令的实时输出：tool_use_id -> {task_id,job,name,input,text,bytes,lines,done,status}
@@ -597,7 +609,7 @@ let pendingEcho = {};              // sid -> {text, failed} 发送后未落盘�
 const turnEndHighWater = new Map(), displayedTurnEnd = new Map(), unreadSessions = new Set();
 let sessionsVersion = 0, displayedSession = null;
 function viewingSession(id){
-  return !document.hidden && !view.new && view.session === id && displayedSession === id
+  return !document.hidden && !view.new && !view.secretCheck && view.session === id && displayedSession === id
     && curPanel?.type === "conv" && curPanel.key === id && convState.id === id;
 }
 function markDisplayedRead(){
@@ -616,7 +628,7 @@ function confirmDisplayedMessages(id, requestEnd){
   markDisplayedRead();
   if(!caughtUp || requestEnd < (turnEndHighWater.get(id) || 0)) scheduleConvRefresh(id);
 }
-function applySessions(next){
+function applySessions(next, listOnly = false){
   if(!Array.isArray(next)) throw Error("会话列表响应无效");
   next = next.map(mergeMetadata);
   for(const s of next){
@@ -633,8 +645,8 @@ function applySessions(next){
   sessionsVersion++;
   updateDocTitle();
   markDisplayedRead();
-  renderMain();
-  if(pendingSessionSwitch && view.session === pendingSessionSwitch.from){
+  renderMain(listOnly);
+  if(!listOnly && pendingSessionSwitch && view.session === pendingSessionSwitch.from){
     const target = next.find(s => s.id === pendingSessionSwitch.to);
     if(target){
       const sw = pendingSessionSwitch;
@@ -880,7 +892,7 @@ function metadataActionsHtml(s){
     ${s.archived ? '<span class="chip">已归档</span>' : ""}<span class="mut" data-meta-status="${esc(s.id)}"></span></span>`;
 }
 function updateMetadataControls(d){
-  if(!panelMatch(d.id) || !composerRouteMatch(d.id)) return;
+  if(view.secretCheck || !panelMatch(d.id) || !composerRouteMatch(d.id)) return;
   const title = document.getElementById("detailtitle");
   if(title) title.textContent = sessTitle(d);
 }
@@ -989,6 +1001,8 @@ function rewriteCodeFileLinks(node, cwd){
     if(!code || !code.closest) continue;
     if(code.closest("a") || code.closest("pre")) continue;
     if(code.children && code.children.length) continue;
+    // 含打码占位符的片段不是真实路径，不能变成可点击的预览链接
+    if(hasRedacted(code.textContent)) continue;
     const p = codePathFromText(code.textContent, cwd);
     const parent = code.parentNode;
     if(!p || !parent || !parent.insertBefore) continue;
@@ -1005,11 +1019,18 @@ function rewriteCodeFileLinks(node, cwd){
 // 消息组节点内的本地文件链接重写为 /view 预览、新标签打开；
 // 用 getAttribute 取原始 href（浏览器属性会解析成绝对 URL），无 DOM 原语的环境静默跳过
 function rewriteConvLinks(node, cwd){
-  if(!node || !cwd || !node.querySelectorAll) return;
+  if(!node || !node.querySelectorAll) return;
   for(const a of node.querySelectorAll("a[href]")){
     const href = a.getAttribute("href");
     // 预览链接和工具全文链接是看板内部地址，不能再拼到 cwd 上。
     if(!href || href.startsWith("/view?path=") || a.classList?.contains("tool-full")) continue;
+    // 打码后的路径不是真实地址：去掉链接，只保留可见文字
+    if(hasRedacted(href)){
+      a.removeAttribute("href");
+      a.removeAttribute("target");
+      continue;
+    }
+    if(!cwd) continue;
     const p = localPathFromHref(href, cwd);
     if(p){
       a.setAttribute("href", viewFileUrl(p));
@@ -1028,8 +1049,9 @@ function routePath(v){
   if(v?.hosted) return "/hosted";
   if(v?.usage) return "/usage";
   if(!v || !v.project) return "/";
-  const base = "/p/" + projectUrlPath(v.project);
-  if(v.session) return base + "/s/" + encSeg(v.session);
+  // 限定入口保留精确项目键，不靠列表快照反查盘符、反斜杠或 POSIX 路径开头的斜杠。
+  const base = "/p/" + (v.session && v.secretCheck ? encSeg(v.project) : projectUrlPath(v.project));
+  if(v.session) return base + "/s/" + encSeg(v.session) + (v.secretCheck ? "?secret-check=1" : "");
   if(v.new) return base + "/new";
   return base;
 }
@@ -1059,7 +1081,7 @@ function parseRoute(pathname){
 }
 // 把 URL 中的可读路径映射回系统原生 cwd；同时处理 "项目目录名恰好是 new" 的歧义
 function resolveViewProject(projects){
-  if(!view) return;
+  if(!view || view.secretCheck) return;  // 受限直链已携带精确项目键，不用列表推断
   if(!projects.length) return;   // 数据未到（刚启动的空快照）：保留 URL 里的项目信息等下一轮
   if(view.fullProject){
     const exact = projects.find(p => sameProject(p.cwd, view.fullProject));
@@ -1074,9 +1096,27 @@ function resolveViewProject(projects){
   if(match) view.project = match.cwd;
 }
 
+// 打码占位符是展示用的字面文本，不能被 Markdown 当成 HTML 标签吃掉。
+const REDACTED_RE = /<redacted-(?:token|private-key)>/;
+function hasRedacted(value){
+  const text = String(value ?? "");
+  if(REDACTED_RE.test(text)) return true;
+  try{ return REDACTED_RE.test(decodeURIComponent(text)); }catch{ return false; }
+}
+const REDACTED_SENTINELS = {"\uE000": "&lt;redacted-token&gt;",
+                            "\uE001": "&lt;redacted-private-key&gt;"};
+function protectRedacted(text){
+  // 先换成 Markdown 不会改写的私用区字符，渲染完再还原成字面文本。
+  // 直接预先转义在行内 code 里会被二次转义（&amp;lt;），DOM 也不该见到真标签。
+  return String(text ?? "").replace(/<redacted-token>/g, "\uE000")
+    .replace(/<redacted-private-key>/g, "\uE001");
+}
+function restoreRedacted(html){
+  return String(html ?? "").replace(/[\uE000\uE001]/g, c => REDACTED_SENTINELS[c]);
+}
 function md(text){
   if(typeof window.marked?.parse === "function" && typeof window.DOMPurify?.sanitize === "function")
-    return window.DOMPurify.sanitize(window.marked.parse(text));
+    return restoreRedacted(window.DOMPurify.sanitize(window.marked.parse(protectRedacted(text))));
   return `<pre>${esc(text)}</pre>`;
 }
 
@@ -1214,11 +1254,12 @@ function composerHtml(mode, d){
     <div class="mut composer-status" id="sendst"></div>
   </div>`;
 }
-function subagentComposerHtml(d){
-  // 子代理转录只读：不给发送框，避免用户输入后才收到 400
-  const parent = d.parent_id || String(d.id || "").split("::")[0];
+function readonlyComposerHtml(d, secretCheck){
+  // 只读对话不给发送框；报告视图不按裸 SID 补出父会话关系。
+  const parent = secretCheck ? d.parent_id : d.parent_id || String(d.id || "").split("::")[0];
   return `<div class="info-panel composer">
-    <div class="mut">子代理会话（只读）：该转录属于父会话的子代理，不能在这里发消息或托管。</div>
+    <div class="mut">${secretCheck ? "密钥检查会话（只读）：不会修改记录。"
+      : "子代理会话（只读）：该转录属于父会话的子代理，不能在这里发消息或托管。"}</div>
     <div class="composer-actions">
       ${parent ? `<button class="back" id="openparent" type="button">返回父会话</button>` : ""}
     </div>
@@ -1495,17 +1536,21 @@ const SSE_TYPES = ["snapshot", "session_discovered", "user_message", "assistant_
   "interaction_resolved", "turn_interrupted", "turn_delta", "stream_part",
   "tool_output",
   "remote_message_sent", "remote_message_done", "hosted_exited",
-  "session_metadata_changed", "projects_starred_changed", "queue_changed"];
+  "session_metadata_changed", "projects_starred_changed", "queue_changed",
+  "sessions_reloaded"];
 const raf = window.requestAnimationFrame || (fn => setTimeout(fn, 16));
 
 function listGap(){ return +ival.value || DEFAULT_IVAL; }
-function scheduleListRefresh(){
+function scheduleListRefresh(listOnly = false){
   // SSE 事件驱动的刷新也受用户设置的间隔约束，否则活跃会话会把 5s 设置变成每 800ms 一次
+  listTimerFull ||= !listOnly;
   clearTimeout(listTimer);
   const wait = Math.max(0, listGap() - (Date.now() - lastListLoad));
   listTimer = setTimeout(() => {
+    const only = !listTimerFull;
     listTimer = null;
-    if(!document.hidden) load();
+    listTimerFull = false;
+    if(!document.hidden) load(only);
   }, wait);
 }
 function scheduleConvRefresh(sid){
@@ -1522,6 +1567,11 @@ function onGlobalSse(event){
   try{ msg = JSON.parse(event.data); }catch{ return; }
   if(msg.seq && msg.seq <= globalSeq) return;
   if(msg.seq) globalSeq = msg.seq;
+  if(msg.type === "project_secret_detected"){
+    secretListDirty = true;
+    scheduleListRefresh(true);
+    return;
+  }
   handleSseMessage(msg);
 }
 function onSessionSse(event){
@@ -1530,6 +1580,7 @@ function onSessionSse(event){
   try{ msg = JSON.parse(event.data); }catch{ return; }
   if(msg.seq && msg.seq <= sessionSeq) return;
   if(msg.seq) sessionSeq = msg.seq;
+  if(view.secretCheck || msg.type === "project_secret_detected") return;
   // 只从有序的会话流直推上下文，避免全局流迟到的副本回退数值。压缩后允许变小。
   if(queueMatch(msg.session)){
     const snapshot = msg.type === "snapshot";
@@ -1548,6 +1599,11 @@ function onSessionSse(event){
   handleSseMessage(msg);
 }
 function handleSseMessage(msg){
+  // 报告只读页不接收裸 SID 的明细、正文、控制状态或会话切换。
+  if(view.secretCheck && view.session && (msg.session === view.session
+     || msg.data?.session?.id === view.session || msg.data?.session_id === view.session
+     || msg.type === "hosted_session_switched" && msg.data?.from === view.session)) return;
+  if(msg.type === "sessions_reloaded"){ finishReload(msg.data || {}); return; }
   if(msg.type === "snapshot"){
     applyStarredState(msg.data.starred_projects, msg.data.starred_revision);
     if(msg.data.sessions){
@@ -1557,7 +1613,9 @@ function handleSseMessage(msg){
       const detailChanged = applySessionDetail(msg.data.session);
       if(detailChanged && convState.id === msg.session && (convState.msgs || []).length)
         renderConvList();
-      if(msg.data.live && msg.data.live.text) updateLiveBubble(msg.data.live.text, msg.data.live.job);
+      if(msg.data.live && "text" in msg.data.live)
+        updateLiveBubble(msg.data.live.text || "", msg.data.live.job,
+                         msg.data.live.revision, msg.data.live.hosted);
       scheduleConvRefresh(msg.session);
     }
     // 在跑命令的实时输出随快照重发：断线重连后没有 stream_part 也能显示
@@ -1567,7 +1625,9 @@ function handleSseMessage(msg){
     return;
   }
   if(msg.type === "turn_delta"){
-    if(view.session === msg.session) updateLiveBubble(msg.data.text || "", msg.data.job);
+    if(view.session === msg.session)
+      updateLiveBubble(msg.data.text || "", msg.data.job,
+                       msg.data.revision, msg.data.hosted);
     return;
   }
   if(msg.type === "stream_part"){
@@ -1662,6 +1722,7 @@ function connectGlobalSse(){
   const source = esGlobal = new window.EventSource("/events");
   const receive = event => { if(esGlobal === source) onGlobalSse(event); };
   for(const type of SSE_TYPES) source.addEventListener(type, receive);
+  source.addEventListener("project_secret_detected", receive);  // 仅全局流消费项目提示
   source.addEventListener("keepalive", () => { if(esGlobal === source) lastGlobalSseActivity = Date.now(); });
   let opened = false;
   source.onopen = () => {
@@ -1681,7 +1742,7 @@ function connectGlobalSse(){
   };
 }
 function connectSessionSse(id){
-  if(!window.EventSource) return;
+  if(view.secretCheck || !window.EventSource) return;
   disconnectSessionSse();
   lastSessionSseActivity = Date.now();
   sessionSeq = 0;
@@ -1843,11 +1904,9 @@ function maybeNotify(msg){
   if(now - (notifyCooldown.get(key) || 0) < 5000) return;   // 两路重复/连发冷却
   notifyCooldown.set(key, now);
   if(notifyCooldown.size > 200) notifyCooldown.clear();     // 长期运行的有界保护
-  const name = sessionDisplayName(sid);
-  let title, body;
-  if(kind === "reply"){ title = "新回复 · " + name; body = msg.data.last || ""; }
-  else if(kind === "approval"){ title = "待审批 · " + (msg.data.tool_name || "权限请求"); body = name; }
-  else { title = "任务失败 · " + name; body = msg.data.error || msg.data.result || ""; }
+  // 不把回话标题、模型输出、工具名或错误原文带到站外通知/提示条。
+  const title = {reply: "新回复", approval: "待审批", failed: "任务失败"}[kind];
+  const body = "点击查看会话";
   if(visible){ pushToast(kind, sid, title, body, key); return; }
   try{
     const n = new Notification(title, {body: String(body).slice(0, 140), tag: key});
@@ -1893,6 +1952,14 @@ function detailRenderKey(d){
 }
 function applySessionDetail(d, fetchedAt = 0, approvalVersion){
   if(!d) return false;
+  if(view.secretCheck){
+    const key = detailRenderKey(d);
+    const changed = convState.detailKey !== key;
+    convState.detail = d;
+    convState.detailKey = key;
+    renderSessionStats(d);
+    return changed;
+  }
   d = mergeMetadata(d);
   if(fetchedAt && convLoading?.id === d.id && convLoading.contextTokens != null)
     d.context_tokens = convLoading.contextTokens;
@@ -2002,14 +2069,24 @@ function syncLiveBubble(d, version){
   if(version !== liveTextVersion) return;
   const job = d.hosted_stream_job;
   if(job && !endedJobs.has(job)){
-    if(d.hosted_stream_text) updateLiveBubble(d.hosted_stream_text, job);
-    else if(liveTextJob !== job || d.hosted_stream_text === "") clearLiveBubble();
+    updateLiveBubble(d.hosted_stream_text || "", job,
+                     d.hosted_stream_revision, d.hosted_id || null);
   }else clearLiveBubble();
 }
-function updateLiveBubble(text, job = null){
+function updateLiveBubble(text, job = null, revision = null, hosted = null){
   if(job && (endedJobs.has(job) || (!text && liveTextJob && liveTextJob !== job))) return;
+  const rev = revision !== null && Number.isFinite(Number(revision)) ? Number(revision) : null;
+  // 同一托管进程的同一回合：版本更旧的帧（迟到事件、重连快照）不能回退，
+  // 但较新的空/短帧必须清掉旧显示——长度不代表新旧。
+  const sameJob = job !== null && liveTextJob === job;
+  if(sameJob && rev !== null && liveTextRevision !== null
+     && (hosted === null || liveTextHosted === null || hosted === liveTextHosted)
+     && rev <= liveTextRevision) return;
   liveTextVersion++;
+  if(!sameJob) liveTextRevision = null;
   liveTextJob = job;
+  if(hosted !== null) liveTextHosted = hosted;
+  if(rev !== null) liveTextRevision = rev;
   liveText = text || "";
   if(liveRaf) return;
   liveRaf = raf(() => { liveRaf = null; renderLiveBubble(); });
@@ -2046,6 +2123,8 @@ function clearLiveBubble(){
   liveTextVersion++;
   liveText = "";
   liveTextJob = null;
+  liveTextRevision = null;
+  liveTextHosted = null;
   renderLiveBubble();
 }
 
@@ -2187,27 +2266,33 @@ function applyStreamPart(d){
   if(!d || !d.id) return;
   if(d.job && endedJobs.has(d.job)) return;
   const kind = d.kind === "tool" ? "tool" : "thinking";
+  const rev = d.revision !== null && d.revision !== undefined
+    && Number.isFinite(Number(d.revision)) ? Number(d.revision) : null;
   let block = liveParts.get(d.id);
   if(!block){
     if(d.phase !== "start" && d.phase !== "delta" && d.phase !== "done") return;
     block = {id: d.id, job: d.job, kind, name: d.name || "", tool_use_id: d.tool_use_id || "",
              text: "", input: null, input_ok: true, truncated: false,
-             duration_ms: null, done: false, el: null, summaryEl: null, bodyEl: null,
+             duration_ms: null, done: false, revision: null,
+             el: null, summaryEl: null, bodyEl: null,
              userToggled: false, closeTimer: null};
     liveParts.set(d.id, block);
   }
+  // 同一块按版本对账：更旧的迟到帧不能回退；没有版本时退回长度启发
+  if(rev !== null && block.revision !== null && rev < block.revision) return;
+  if(rev !== null) block.revision = rev;
   if(d.phase === "delta" && block.done) return;
   if(d.phase === "delta"){
     if(kind === "thinking"){
       const text = String(d.text || "");
-      // 累计文本只前进不回退：两路 SSE 交错或迟到事件不能把内容缩短
-      if(text.length <= String(block.text || "").length) return;
-      block.text = text;
+      // 有版本时较新的短帧也可以覆盖；没有版本时才要求只增不减
+      if(rev !== null) block.text = text;
+      else if(text.length > String(block.text || "").length) block.text = text;
     }
   }else if(d.phase === "done"){
     block.done = true;
     if(kind === "thinking"){
-      if(typeof d.text === "string" && d.text.length >= String(block.text || "").length)
+      if(typeof d.text === "string" && (rev !== null || d.text.length >= String(block.text || "").length))
         block.text = d.text;
       if(d.duration_ms != null) block.duration_ms = d.duration_ms;
       recordThinkingDuration(block.text, block.duration_ms);
@@ -2230,26 +2315,53 @@ function applyToolOutput(d){
   if(d.job && endedJobs.has(d.job)) return;   // 结束的 job 屏蔽迟到事件
   const task = d.task_id || "", text = typeof d.text === "string" ? d.text : "";
   const bytes = Number(d.bytes), lines = Number(d.lines);
-  let out = liveOutputs.get(d.tool_use_id), changed = false;
+  const gen = d.generation !== null && d.generation !== undefined
+    && Number.isFinite(Number(d.generation)) ? Number(d.generation) : null;
+  const rev = d.revision !== null && d.revision !== undefined
+    && Number.isFinite(Number(d.revision)) ? Number(d.revision) : null;
+  let out = liveOutputs.get(d.tool_use_id), changed = false, restarted = false;
   if(!out){
     out = {tool_use_id: d.tool_use_id, task_id: "", job: d.job || "", name: d.name || "",
            input: d.input && typeof d.input === "object" ? d.input : {},
            text: "", bytes: 0, lines: 0, done: false, status: "",
-           updatedAt: 0, misses: 0};
+           generation: null, revision: null, updatedAt: 0, misses: 0};
     liveOutputs.set(d.tool_use_id, out);
   }
-  if(out.task_id !== task){
-    // 同一条工具调用先后对应两个任务（前台转后台）：换任务后文本从头开始
+  // 任务代次优先：旧代次（上一份输出文件）的迟到帧无论 revision 多大都不能复活
+  if(gen !== null){
+    if(out.generation !== null){
+      if(gen < out.generation) return;
+      if(gen > out.generation){
+        out.generation = gen;
+        out.revision = null;
+        out.task_id = task;
+        out.text = ""; out.bytes = 0; out.lines = 0; out.done = false; out.status = "";
+        // 新代次是另一个任务：标题与白名单参数也换成新帧的
+        if(d.name) out.name = d.name;
+        out.input = d.input && typeof d.input === "object" ? d.input : {};
+        if(d.job) out.job = d.job;
+        restarted = changed = true;
+      }
+    }else out.generation = gen;
+  }
+  if(rev !== null){
+    if(out.revision !== null && rev < out.revision) return;
+    out.revision = rev;
+  }
+  if(out.task_id !== task && (gen === null || out.generation === gen)){
+    // 同代内换任务（前台转后台）：文本从头开始
     out.task_id = task;
     out.text = ""; out.bytes = 0; out.lines = 0; out.done = false; out.status = "";
     if(d.job) out.job = d.job;
     changed = true;
-  }else if(out.done && !d.done){
-    return;   // 结束之后同任务的迟到事件不回退
+  }else if(out.done && !d.done && rev === null){
+    return;   // 没有版本时：结束之后同任务的迟到事件不回退
   }
   if(!out.name && d.name) out.name = d.name;
-  // 末尾裁到上限后长度不再增长：文本更长、带着结束，或已读字节数更多才算新的一帧
-  if(text.length > out.text.length || d.done || bytes > out.bytes){
+  // 有版本：较新的帧（包括更短/为空的）直接覆盖；没有版本才用长度启发
+  if(rev !== null){
+    if(text !== out.text){ out.text = text; changed = true; }
+  }else if(text.length > out.text.length || d.done || bytes > out.bytes){
     if(text !== out.text){ out.text = text; changed = true; }
   }
   if(bytes > out.bytes){ out.bytes = bytes; changed = true; }
@@ -2270,6 +2382,8 @@ function applyToolOutput(d){
     liveParts.set(block.id, block);
     changed = true;
   }
+  if(restarted && out.name) block.name = out.name;
+  if(restarted) block.input = out.input;
   if(!block.name && out.name) block.name = out.name;
   block.output = out;
   if(changed || !block.el) renderLivePartsSoon();
@@ -2364,6 +2478,7 @@ function groupByProject(){
       starred: starredProjects.has(cwd),
       working: ss.filter(s => s.state === "working").length,
       unread: ss.filter(s => unreadSessions.has(s.id)).length,
+      secretDetected: ss.some(s => s.project_secret_detected === true),
       wt: ss.filter(s => s.cwd && s.cwd !== s.project).length,
       out: ss.reduce((a, s) => a + sessionOutput(s), 0),
       last: Math.max(...ss.map(s => s.last_event_at || 0)),
@@ -2379,7 +2494,7 @@ function groupByProject(){
 /* ---------- 渲染：项目侧栏 ---------- */
 function renderSidebar(projects){
   const sig = JSON.stringify([view.project, !!view.pending,
-    projects.map(p => [p.cwd, p.sessions.length, p.working, p.wt, p.last, p.unread, !!p.starred])]);
+    projects.map(p => [p.cwd, p.sessions.length, p.working, p.wt, p.last, p.unread, !!p.starred, p.secretDetected])]);
   if(sig === lastSidebarSig) return;
   lastSidebarSig = sig;
   document.getElementById("projs").innerHTML = projects.map(p => `
@@ -2387,6 +2502,7 @@ function renderSidebar(projects){
       <div class="pname">${esc(projName(p.cwd))}
         ${p.working ? `<span class="b working">${p.working}</span>` : ""}
         ${p.unread ? `<span class="chip" aria-label="${p.unread} 个会话有新回复">${p.unread} 新回复</span>` : ""}</div>
+      ${p.secretDetected ? '<div class="project-secret-badge"><span class="chip pending" title="本次服务运行中曾发现疑似密钥">发现疑似密钥</span></div>' : ""}
       <div class="pmeta">${p.sessions.length} 会话${p.wt ? ` · ${p.wt} 子目录` : ""} · ${relTime(p.last)}</div>
       <div class="pacts">
         <button class="starbtn ${p.starred ? "on" : ""}" data-cwd="${esc(p.cwd)}"
@@ -2488,9 +2604,88 @@ function filterProjectSessions(items, conditions){
       s.first_user_message, s.last_user_message].some(value => String(value ?? "").toLowerCase().includes(query));
   }).sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned));
 }
+/* 密钥报告只保存在页面内存；工具栏及重试按钮不随列表/结果重画。 */
+const secretReports = new Map();
+const SECRET_RULE_NAMES = new Map([
+  ["anthropic-token", "Anthropic 令牌"], ["github-token", "GitHub 令牌"],
+  ["gitlab-token", "GitLab 令牌"], ["private-key", "私钥"],
+]);
+function bindSecretReport(panel){
+  const project = panel.key;
+  if(!secretReports.has(project)) secretReports.set(project, {open: false, result: null, error: "", request: null});
+  const state = secretReports.get(project);
+  const toggle = document.getElementById("secrettoggle"), box = document.getElementById("secretreport");
+  const current = () => curPanel === panel && !toggle.hidden && !view.session && !view.new && !view.pending
+    && !view.hosted && !view.usage && view.project === project;
+  const retry = document.getElementById("secretretry"), status = document.getElementById("secretstatus");
+  const findings = document.getElementById("secretfindings");
+  let painted;
+  const paint = () => {
+    toggle.setAttribute("aria-expanded", String(state.open));
+    box.hidden = toggle.hidden || !state.open;
+    retry.setAttribute("aria-disabled", String(!!state.request));  // 保持键盘焦点；实际禁重入由请求实例守卫
+    const data = state.result;
+    const summary = data ? `已检查 ${data.scanned} 份记录，跳过 ${data.skipped} 份。` : "";
+    const text = state.request ? "正在检查此项目…" : state.error || (!data ? "尚未检查。"
+      : (data.incomplete ? "部分完成：还有记录未能完整检查。"
+         : data.findings.length ? "检查完成。" : "未发现疑似密钥。") + summary);
+    if(status.textContent !== text) status.textContent = text;
+    if(painted === data) return;
+    painted = data;
+    findings.innerHTML = (data?.findings || []).map(row => {
+      const sid = esc(row.sid), name = SECRET_RULE_NAMES.get(row.rule) || "疑似密钥";
+      const link = row.linkable ? `<a data-secret-sid="${sid}" href="${esc(routePath({project, session: row.sid, secretCheck: true}))}">${sid}</a>` : sid;
+      return `<li>${link} · 第 ${row.line} 行 · ${name} · ${row.count} 次</li>`;
+    }).join("");
+  };
+  const scan = async () => {
+    if(!current() || !state.open || state.request) return;
+    const request = state.request = {};
+    // 请求归项目而不是旧 DOM；切走再回来继续等原请求，不会撞上服务仍在运行的同一次检查。
+    const ownsRequest = () => state.request === request;
+    state.error = "";
+    state.result = null;
+    paint();
+    try{
+      const r = await fetchT("/projects/secret-scan", {method: "POST",
+        headers: {"Content-Type": "application/json"}, body: JSON.stringify({project})});
+      if(!ownsRequest()) return;
+      if(r.status === 429){ state.error = "已有密钥检查在运行，请稍后重试。"; return; }
+      if(!r.ok) throw Error();
+      const data = await r.json();
+      const count = n => Number.isSafeInteger(n) && n >= 0;
+      if(!Array.isArray(data?.findings) || !count(data.scanned) || !count(data.skipped)
+        || typeof data.incomplete !== "boolean" || !data.findings.every(row => typeof row?.sid === "string"
+          && row.sid && count(row.line) && count(row.count) && typeof row.linkable === "boolean")) throw Error();
+      if(ownsRequest()) state.result = data;
+    }catch(e){
+      if(ownsRequest()) state.error = "密钥检查失败，请重试。";
+    }finally{
+      if(ownsRequest()){
+        state.request = null;
+        if(curPanel?.type === "list" && curPanel.key === project && view.project === project)
+          curPanel.paintSecretReport?.();
+      }
+    }
+  };
+  toggle.onclick = () => {
+    if(!current()) return;
+    state.open = !state.open;
+    paint();
+    if(state.open && !state.result && !state.error) return scan();
+  };
+  retry.onclick = scan;
+  findings.onclick = event => {
+    const a = event.target.closest?.("[data-secret-sid]");
+    if(!a || !current() || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    navigate({project, session: a.dataset.secretSid, secretCheck: true});
+  };
+  panel.paintSecretReport = paint;
+}
 function renderSessionList(p){
   const samePanel = curPanel?.type === "list" && curPanel.key === p.cwd;
-  curPanel = {type: "list", key: p.cwd};
+  if(!samePanel) curPanel = {type: "list", key: p.cwd};
   const conditions = listConditions(p.cwd);
   const sig = JSON.stringify([p.cwd, p.sessions, p.out, conditions, [...unreadSessions]]);
   if(samePanel && sig === lastListSig) return;
@@ -2509,8 +2704,16 @@ function renderSessionList(p){
             <option value="hosted">托管中</option><option value="pending">待审批</option><option value="unread">新回复</option></select></div>
         <div><label for="sessionscope">归档范围</label><select id="sessionscope"><option value="active">未归档</option><option value="archived">已归档</option><option value="all">全部记录</option></select></div>
         <button class="back" id="clearconditions">清除条件</button>
+        <button class="back" id="secrettoggle" type="button" aria-controls="secretreport" aria-expanded="false">密钥检查</button>
         <span class="mut" id="listcount" role="status"></span>
       </div>
+      <section class="info-panel" id="secretreport" aria-label="密钥检查报告" hidden>
+        <p class="mut">只读检查，不会修改记录。看板展示默认对内置规则识别的文字密钥打码；
+图片、附件和任意项目文件不做识别，仍可能包含未遮盖的内容。</p>
+        <p id="secretstatus" role="status"></p>
+        <button class="back" id="secretretry" type="button">重新检查</button>
+        <ul id="secretfindings"></ul>
+      </section>
       <div id="sessioncards"></div>`;
     const search = document.getElementById("sessionquery"), select = document.getElementById("sessionfilter");
     const scope = document.getElementById("sessionscope");
@@ -2527,7 +2730,11 @@ function renderSessionList(p){
       search.value = ""; select.value = "all"; scope.value = "active"; refresh();
     };
     bindCc(p.cwd);
+    bindSecretReport(curPanel);
   }
+  const canScan = p.cwd !== "?" && p.sessions.some(s => s.project === p.cwd);
+  document.getElementById("secrettoggle").hidden = !canScan;
+  curPanel.paintSecretReport?.();
   document.getElementById("listmeta").textContent = `${p.cwd} · ${p.sessions.length} 会话 · 输出合计 ${fmtTok(p.out)} tok`;
   const matching = filterProjectSessions(p.sessions, conditions);
   document.getElementById("listcount").textContent = `匹配 ${matching.length} / 共 ${p.sessions.length}`;
@@ -2700,10 +2907,14 @@ function diffStatsHtml(stats){
   return `<span class="tool-stats">${added ? "+" + added : ""}` +
     `${added && removed ? " " : ""}${removed ? '<span class="del">-' + removed + "</span>" : ""}</span>`;
 }
+function transcriptUrl(sid, endpoint = "", query = ""){
+  if(view.secretCheck) query += (query ? "&" : "") + "project=" + encodeURIComponent(view.project || "");
+  return "/sessions/" + encodeURIComponent(sid) + endpoint + (query ? "?" + query : "");
+}
 function toolFullLink(r){
   if(!r?.full_ref || !convState.id) return "";
   // 新标签按纯文本读取，避免把整份日志塞进会话 DOM 和刷新签名。
-  const url = `/sessions/${encodeURIComponent(convState.id)}/tool-result?ref=${encodeURIComponent(r.full_ref)}`;
+  const url = transcriptUrl(convState.id, "/tool-result", "ref=" + encodeURIComponent(r.full_ref));
   return `<a class="back tool-full" href="${esc(url)}" target="_blank" rel="noopener" title="在新标签页查看完整工具结果">查看全文 ↗</a>`;
 }
 function toolResultHtml(p){
@@ -2736,7 +2947,9 @@ function agentCardHtml(p){
   const launchAck = /Async agent launched/i.test(String(p.result && p.result.text || ""));
   const resultText = p.result && p.result.text && p.result.text !== "图片" && !launchAck
     ? `<div class="agent-body">${esc(p.result.text)}</div>` : "";
-  const link = agentId && convState.id
+  const canOpen = agentId && convState.id && (!view.secretCheck ||
+    (/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(convState.id) && /^[\da-f]{1,64}$/i.test(agentId)));
+  const link = canOpen
     ? `<button class="back" data-open-subagent="${esc(convState.id + "::agent-" + agentId)}">查看子代理</button>` : "";
   // 运行中的卡默认展开；完成后切回旧 key 自动收起（用户手动状态按 key 记忆）
   const running = state === "running";
@@ -2771,7 +2984,7 @@ function quietKeeps(parts){
   }
   return false;
 }
-function toolPartHtml(p){
+function toolPartHtml(p, keyBase){
   if(p.type === "tool_result"){
     // 独立展示的结果（对应工具调用在已加载窗口之外）：成功的整体可隐藏，失败的保留
     const q = (p.is_error || p.kind === "error") ? "" : Q_HIDE;
@@ -2803,11 +3016,11 @@ function toolPartHtml(p){
     (notes ? `<div class="mut">${esc(notes)}</div>` : "") +
     (args ? `<pre class="tool-out tool-args">${esc(args)}</pre>` : "") +
     (hidden
-      ? `<details class="fold tool-result-fold"${detailsAttrs("toolresult:" + (p.tool_use_id || hashText(p.result.text || "")))}>` +
+      ? `<details class="fold tool-result-fold"${detailsAttrs(p.tool_use_id || keyBase ? "toolresult:" + (p.tool_use_id || keyBase) : "")}>` +
         `<summary>结果</summary>${toolResultHtml(p)}</details>`
       : toolResultHtml(p)) + `</details>`;
 }
-function toolGroupHtml(run){
+function toolGroupHtml(run, keys = []){
   const view = toolView(run[0]);
   const previews = run.slice(0, 2).map(p => toolView(p).value).filter(Boolean);
   const extra = run.length - previews.length;
@@ -2820,8 +3033,8 @@ function toolGroupHtml(run){
   }
   const running = run.filter(p => toolStatus(p) === "running").length;
   const errors = run.filter(p => toolStatus(p) === "error").length;
-  const key = "toolgroup:" + (run[0].tool_use_id || hashText(view.label + "|" + previews.join("|")))
-    + (running ? ":running" : "");
+  const base = run[0].tool_use_id || keys[0];
+  const key = base ? "toolgroup:" + base + (running ? ":running" : "") : "";
   // 组内全部“完成”才整组可隐藏；含失败、运行中、待结果的组保留
   const q = run.every(p => toolStatus(p) === "done") ? Q_HIDE : "";
   return `<details class="tool-group"${q}${detailsAttrs(key, running > 0)}>` +
@@ -2831,7 +3044,7 @@ function toolGroupHtml(run){
     (running ? `<span class="tool-status running">${running} 运行中</span>` : "") +
     (errors ? `<span class="tool-status error">${errors} 失败</span>` : "") +
     diffStatsHtml(stats) + `</summary><div class="tool-group-body">` +
-    run.map(toolPartHtml).join("") + `</div></details>`;
+    run.map((part, i) => toolPartHtml(part, keys[i])).join("") + `</div></details>`;
 }
 // 服务端把旧窗口的独立工具结果并入旧块的工具卡后，本地已加载列表里
 // 同名孤儿结果已被吸收：合并时去掉这些 part，避免同一结果展示两次
@@ -2864,15 +3077,19 @@ function mergeEarlierMessages(older, newer){
 function convGroups(messages){
   // 连续同角色合并为一组渲染；组对象每次新建，签名按内容比较
   const groups = [];
+  const occurrences = new Map();
   for(const m of messages){
     const last = groups[groups.length - 1];
-    if(last && last.role === m.role) last.parts.push(...m.parts);
-    else groups.push({role: m.role, ts: m.ts, parts: [...m.parts]});
+    const stamp = Number.isFinite(m.ts) ? m.ts : 0;
+    const ordinal = occurrences.get(stamp) || 0;
+    occurrences.set(stamp, ordinal + 1);
+    const keys = m.parts.map((_, i) => `msg:${convState.id || ""}:${stamp}:${ordinal}:${i}`);
+    if(last && last.role === m.role){ last.parts.push(...m.parts); last.keys.push(...keys); }
+    else groups.push({role: m.role, ts: m.ts, parts: [...m.parts], keys});
   }
   return groups;
 }
-function compactCardHtml(p){
-  const key = "compact:" + (p.ts || "") + ":" + hashText(p.text || "");
+function compactCardHtml(p, key){
   const meta = [];
   if(p.trigger) meta.push(p.trigger === "manual" ? "手动" : p.trigger);
   if(p.pre_tokens) meta.push("压缩前 " + fmtTok(p.pre_tokens) + " tok");
@@ -2881,19 +3098,19 @@ function compactCardHtml(p){
     (meta.length ? " · " + esc(meta.join(" · ")) : "") + `</summary>` +
     `<div class="mut">${esc(p.text || "")}</div></details>`;
 }
-function compactSummaryHtml(p){
-  return `<details class="fold compact-summary"${detailsAttrs("compactsum:" + hashText(p.text || ""))}>` +
+function compactSummaryHtml(p, key){
+  return `<details class="fold compact-summary"${detailsAttrs(key)}>` +
     `<summary>压缩摘要</summary><div class="sysbody">${esc(p.text || "")}</div></details>`;
 }
-function thinkingHtml(p){
+function thinkingHtml(p, key){
   const text = p.text || "";
   // 流式预览记录的时长带到正式卡；刷新后 map 为空，只显示“思考过程”
   const secs = thinkingDurations.get(thinkingKey(text));
-  return `<details class="thinking"${detailsAttrs("think:" + hashText(text))}>` +
+  return `<details class="thinking"${detailsAttrs(key)}>` +
     `<summary>思考过程${secs ? " · 思考了 " + secs + " 秒" : ""}</summary>` +
     `<div class="think-body">${esc(text)}</div></details>`;
 }
-function convPartHtml(p, role){
+function convPartHtml(p, role, key){
   if(p.type === "text")
     return role === "user" ? `<div class="ubody">${esc(p.text)}</div>`
          : role === "assistant" ? `<div class="abody">${md(p.text)}</div>`
@@ -2901,16 +3118,15 @@ function convPartHtml(p, role){
   if(p.type === "command")
     return `<div class="cmd">⌘ <code>${esc(p.command)}</code>${p.args ? " " + esc(p.args) : ""}</div>`;
   if(p.type === "command_output")
-    // 无独立 id，key 由内容派生，重渲染后展开状态可恢复
-    return `<details class="fold"${detailsAttrs("cmdout:" + p.text)}><summary>命令输出</summary><pre class="tool-out">${esc(p.text)}</pre></details>`;
+    return `<details class="fold"${detailsAttrs(key)}><summary>命令输出</summary><pre class="tool-out">${esc(p.text)}</pre></details>`;
   if(p.type === "image") return imageHtml(p);
-  if(p.type === "thinking") return thinkingHtml(p);
-  if(p.type === "compact") return compactCardHtml(p);
-  if(p.type === "compact_summary") return compactSummaryHtml(p);
+  if(p.type === "thinking") return thinkingHtml(p, key);
+  if(p.type === "compact") return compactCardHtml(p, key);
+  if(p.type === "compact_summary") return compactSummaryHtml(p, key);
   if(["tool", "tool_result", "tool_note", "error"].includes(p.type)) return toolPartHtml(p);
   return "";
 }
-function renderGroupParts(parts, role){
+function renderGroupParts(parts, role, keys = []){
   let out = "";
   for(let i = 0; i < parts.length;){
     const part = parts[i];
@@ -2919,11 +3135,11 @@ function renderGroupParts(parts, role){
       let end = i + 1;
       while(end < parts.length && parts[end].type === "tool" && parts[end].name === part.name) end++;
       const run = parts.slice(i, end);
-      out += run.length >= 2 ? toolGroupHtml(run) : toolPartHtml(part);
+      out += run.length >= 2 ? toolGroupHtml(run, keys.slice(i, end)) : toolPartHtml(part, keys[i]);
       i = end;
       continue;
     }
-    out += convPartHtml(part, role);
+    out += convPartHtml(part, role, keys[i]);
     i++;
   }
   return out;
@@ -2933,7 +3149,7 @@ function groupCopyText(g){
     .map(p => p.text || "").join("\n\n").trim();
 }
 function convGroupHtml(g){
-  const body = renderGroupParts(g.parts, g.role);
+  const body = renderGroupParts(g.parts, g.role, g.keys);
   const who = {user: "用户", assistant: "助手", tool: "工具", system: "系统"}[g.role] || g.role;
   const when = g.ts ? new Date(g.ts*1000).toLocaleString() : "";
   const copy = (g.role === "user" || g.role === "assistant") && groupCopyText(g)
@@ -2949,6 +3165,17 @@ function convHtml(messages){
 function interactionHtml(it){
   const preview = it.preview || {};
   const iid = esc(it.id);
+    if(preview.unavailable){
+      // 预览无法安全生成时不能盲批：只给拒绝/跳过
+      return `<div class="inter-card" data-iid="${iid}" data-sig="${iid}:${esc(it.state)}">
+        <div class="inter-head"><span class="inter-kind">需要审批</span>
+          <code class="inter-tool">${esc(it.tool_name || "")}</code></div>
+        <div class="inter-reason">审批预览无法安全显示，只能拒绝或跳过。</div>
+        <div class="inter-actions">
+          <button class="back" data-act="deny"
+            data-reason="Preview unavailable; declined for safety.">跳过</button>
+        </div></div>`;
+    }
     if(it.kind === "plan"){
       return `<div class="inter-card" data-iid="${iid}" data-sig="${iid}:${esc(it.state)}">
         <div class="inter-head"><span class="inter-kind">计划待确认</span>
@@ -2961,17 +3188,20 @@ function interactionHtml(it){
         </div></div>`;
     }
     if(it.kind === "choice"){
+      // 浏览器拿到的题干/选项可能已打码：作答按序号提交，不把显示文本当答案
+      const indexed = !!it.answers_indexed;
       const questions = (it.questions || []).map((q, qi) => {
         const name = iid + "-q" + qi;
-        const options = (q.options || []).map(o => {
+        const options = (q.options || []).map((o, oi) => {
           const type = q.multiSelect ? "checkbox" : "radio";
+          const value = indexed ? `data-option="${oi}"` : `data-label="${esc(o.label)}"`;
           return `<label class="choice-opt"><input type="${type}" name="${esc(name)}" ` +
-            `data-label="${esc(o.label)}"><span>${esc(o.label)}</span>` +
+            `${value}><span>${esc(o.label)}</span>` +
             (o.description ? `<span class="opt-desc">${esc(o.description)}</span>` : "") +
             (o.preview ? `<span class="opt-preview">${esc(o.preview)}</span>` : "") +
             `</label>`;
         }).join("");
-        return `<div class="choice-q" data-q="${esc(q.question)}">
+        return `<div class="choice-q" data-qi="${qi}">
           ${q.header ? `<div class="choice-head">${esc(q.header)}</div>` : ""}
           <div class="choice-text"><b>${esc(q.question)}</b>${
             q.multiSelect ? ' <span class="mut">（可多选）</span>' : ""}</div>
@@ -3005,17 +3235,21 @@ function interactionHtml(it){
       </div></div>`;
 }
 function collectChoiceAnswers(card){
-  const answers = {};
+  // 与问题同序的序号答案：{free} 或 {options:[0 基序号]}；显示文本不能当答案
+  const answers = [];
   if(!card || !card.querySelectorAll) return answers;
   for(const q of card.querySelectorAll(".choice-q")){
-    const text = q.dataset.q;
-    const freeEl = q.querySelector(".choice-free");
-    const free = freeEl ? freeEl.value.trim() : "";
-    const picked = [...q.querySelectorAll("input:checked")].map(x => x.dataset.label);
-    if(free) answers[text] = free;
-    else if(picked.length) answers[text] = picked.join(", ");
+    const freeEl = q.querySelector ? q.querySelector(".choice-free") : null;
+    const free = freeEl ? String(freeEl.value || "").trim() : "";
+    const picked = [...q.querySelectorAll("input:checked")]
+      .map(x => Number(x.dataset.option))
+      .filter(n => Number.isInteger(n) && n >= 0);
+    answers.push(free ? {free} : {options: picked});
   }
   return answers;
+}
+function choiceAnswersComplete(answers){
+  return (answers || []).every(a => a && (a.free || (a.options && a.options.length)));
 }
 // choice 卡的互斥与提交启停：勾选选项清空该题的“其他答案”，
 // 输入文字取消该题勾选；所有问题都有答案前提交按钮保持禁用
@@ -3152,14 +3386,14 @@ async function respondInteraction(card, act, scope, reason){
   let body;
   if(act === "choice-submit"){
     const answers = collectChoiceAnswers(card);
-    const total = card.querySelectorAll ? card.querySelectorAll(".choice-q").length : 0;
-    if(Object.keys(answers).length !== total){
+    if(!choiceAnswersComplete(answers)){
       if(card.insertAdjacentHTML)
         card.insertAdjacentHTML("beforeend",
           '<div class="terror">请回答所有问题或点击跳过</div>');
       return;
     }
-    body = {behavior: "allow", answers};
+    // 服务端按原始题目还原答案；序号不会撞上打码占位
+    body = {behavior: "allow", answers_indexed: answers};
   } else if(act === "deny"){
     body = {behavior: "deny"};
     if(reason) body.reason = reason;
@@ -3272,9 +3506,9 @@ function renderConvList(){
   const el = document.getElementById("conv");
   if(!el) return;
   renderBgStrip();
-  const echo = pendingEcho[convState.id];
+  const echo = !view.secretCheck && pendingEcho[convState.id];
   if(echo && !echoVisible(convState.msgs, echo)) delete pendingEcho[convState.id];
-  const echoOut = pendingEcho[convState.id] ? echoHtml(pendingEcho[convState.id]) : "";
+  const echoOut = !view.secretCheck && pendingEcho[convState.id] ? echoHtml(pendingEcho[convState.id]) : "";
   // 聊天窗口顺序：旧消息在上、新消息和未落盘回显在下；加载更早的胶囊固定在顶部
   const groups = convGroups(convState.msgs);
   if(typeof el.insertBefore === "function" && el.querySelectorAll)
@@ -3307,15 +3541,16 @@ function groupRenderContext(g){
     .map(s => [s.tid, s.state || "", !!s.async, s.agent_id || ""])];
 }
 function convGroupSig(g){
-  return JSON.stringify([g.role, g.ts, g.parts, groupRenderContext(g)], function(key, value){
+  return JSON.stringify([g.role, g.ts, g.keys, g.parts, groupRenderContext(g)], function(key, value){
     // 图片以服务端内容哈希识别；签名和 Map key 不再复制整段 base64。
     return key === "data" && this.image_id ? undefined : value;
   });
 }
 function renderConvDom(el, groups, echoStr){
-  if(convDom.id !== convState.id){
-    // 切换会话：旧节点全部作废，清空容器重新开始
-    convDom = {id: convState.id, nodes: new Map(), echo: null};
+  const projectScope = view.secretCheck ? view.project : null;
+  if(convDom.id !== convState.id || convDom.projectScope !== projectScope){
+    // 同一 SID 跨范围也必须重画：旧节点的工具全文链接和子代理入口不能复用。
+    convDom = {id: convState.id, projectScope, nodes: new Map(), echo: null};
     for(const child of el.querySelectorAll("*")){
       if(child.id !== "livebubble" && child.id !== "liveparts" && child.remove) child.remove();
     }
@@ -3390,27 +3625,53 @@ function reconcileTools(updates){
   }
   return changed;
 }
+const SECRET_CONV_UNAVAILABLE = "无法在该项目中打开此会话，请返回项目列表重新检查。";
+function reportTranscriptDenied(response, current, payload, sid){
+  if(!view.secretCheck || !current()) return false;
+  // 旧服务可能静默忽略 project；成功详情和每个消息窗口都须证明范围。
+  const mismatched = sid && response.ok && (payload?.report_readonly !== true
+    || payload.project !== view.project || payload.id !== sid);
+  if(!mismatched && ![404, 409].includes(response.status)) return false;
+  // 归属失效后不要留下上一轮正文或工具全文入口，也不能回退到裸 SID。
+  convState = {id: null, msgs: [], total: 0, cursor: 0, start: 0, size: -1,
+    hasMore: false, loadingEarlier: false, detail: null};
+  const conv = curPanel?.type === "conv" && document.getElementById("conv");
+  if(conv){
+    conv.innerHTML = `<div class="empty" role="status">${SECRET_CONV_UNAVAILABLE}</div>`;
+    const parent = document.getElementById("openparent");
+    if(parent) parent.hidden = true;
+    updateConvCount();
+  }else{
+    document.getElementById("main").innerHTML = '<button class="back" id="back" type="button">返回项目列表</button>' +
+      `<div class="empty" role="status">${SECRET_CONV_UNAVAILABLE}</div>`;
+    document.getElementById("back").onclick = () => navigate({project: view.project});
+  }
+  curPanel = null;   // 重试成功时重建头部与受限的父会话入口
+  return true;
+}
 async function loadEarlier(){
-  if(!convState.id || !queueMatch(convState.id) || !convState.hasMore || convState.loadingEarlier) return;
+  if(!convState.id || view.session !== convState.id || view.new || !panelMatch(convState.id)
+     || !convState.hasMore || convState.loadingEarlier) return;
   const generation = ++convRequestGeneration;
   convLoading = null;   // 分页与增量共享索引，取代尚未提交的旧刷新。
   convState.loadingEarlier = generation;
   const state = convState, id = state.id, route = routeGeneration;
+  const current = () => view.session === id && convState === state
+    && route === routeGeneration && generation === convRequestGeneration;
   const convEl = document.getElementById("conv");
   const oldHeight = convEl?.scrollHeight || 0, oldScroll = convEl?.scrollTop || 0;
   try{
-    const r = await fetch(`/sessions/${encodeURIComponent(convState.id)}/messages` +
-      `?before=${convState.start}&limit=100`);
+    const r = await fetchT(transcriptUrl(id, "/messages", `before=${state.start}&limit=100`));
+    if(reportTranscriptDenied(r, current)) return;
     const page = await r.json();
-    if(!r.ok || page.error || view.session !== id || convState !== state
-       || route !== routeGeneration || generation !== convRequestGeneration) return;
+    if(reportTranscriptDenied(r, current, page, id) || !r.ok || page.error || !current()) return;
     if(changedGeneration(page)) return await renderConversation(id, true);
     convState.msgs = mergeEarlierMessages(page.messages || [], convState.msgs);
     convState.start = page.start;
     convState.hasMore = !!page.has_more;
     convState.total = page.total;
     convState.size = page.size;
-    for(let echo = pendingEcho[convState.id]; echo; echo = echo.previous)
+    for(let echo = !view.secretCheck && pendingEcho[convState.id]; echo; echo = echo.previous)
       if(echo.after != null) echo.after += page.shift || 0;
     convState.cursor += page.shift || 0;   // 服务端前插了新块，末尾索引整体后移
     renderConvList();
@@ -3431,8 +3692,9 @@ async function renderConversation(id, force){
   if(!id || !composerRouteMatch(id)) return;  // 过期入口不能占用请求号、废掉新会话的加载
   if(!force && (convLoading?.id === id && convLoading.route === routeGeneration
      || convState.id === id && convState.loadingEarlier)) return;
+  const restricted = !!view.secretCheck;
   const request = {id, generation: ++convRequestGeneration, route: routeGeneration,
-                   approvalVersion: approvalState(id).version, liveVersion: liveTextVersion};
+                   approvalVersion: restricted ? undefined : approvalState(id).version, liveVersion: liveTextVersion};
   convLoading = request;
   const current = () => request.generation === convRequestGeneration
     && request.route === routeGeneration && view.session === id;
@@ -3446,16 +3708,19 @@ async function renderConversation(id, force){
       if(isNew && !main.innerHTML) main.innerHTML = '<div class="empty">加载中…</div>';
       // 详情与消息同时发起、分开等待（均带超时）：消息失败不能拖垮整个会话页，下一轮刷新自动重试
       const dSentAt = Date.now();   // 详情请求发出的时刻：实时输出列表的新鲜度下限
-      const dReq = fetchT("/sessions/" + encodeURIComponent(id));
-      const mReq = fetchT(`/sessions/${encodeURIComponent(id)}/messages?limit=100`);
+      const dReq = fetchT(transcriptUrl(id));
+      const mReq = fetchT(transcriptUrl(id, "/messages", "limit=100"));
       mReq.catch(() => {});   // 详情侧提前返回时消息请求不得变成未处理拒绝
       const dRes = await dReq;
+      if(reportTranscriptDenied(dRes, current)) return;
       const d = await dRes.json();
       if(!current()) return;   // 已切换走
       if(!dRes.ok){
-        if(isNew) main.innerHTML = `<div class="empty">会话详情加载失败（HTTP ${dRes.status}），稍候自动重试…</div>`;
+        if(isNew) main.innerHTML = restricted ? '<div class="empty">会话详情加载失败，请稍后重试。</div>'
+          : `<div class="empty">会话详情加载失败（HTTP ${dRes.status}），稍候自动重试…</div>`;
         return;
       }
+      if(restricted && reportTranscriptDenied(dRes, current, d, id)) return;
       if(d.error){   // 转录尚未被轮询发现（常见于刚创建的会话）
         if(isNew) main.innerHTML = '<div class="empty">会话转录尚未就绪，稍候自动刷新…</div>';
         return;
@@ -3463,10 +3728,13 @@ async function renderConversation(id, force){
       let m = null, mErr = "";
       try{
         const mRes = await mReq;
+        if(reportTranscriptDenied(mRes, current)) return;
         m = await mRes.json();
+        if(reportTranscriptDenied(mRes, current, m, id)) return;
         if(!mRes.ok || m.error) mErr = (m && m.error) || `HTTP ${mRes.status}`;
       }catch(e){ mErr = e.message || String(e); }   // 超时/断网：报给用户，等下一轮重试
       if(!current()) return;
+      if(restricted && mErr) mErr = "暂时无法读取记录";
       // 刷新拉取失败但已有渲染内容：保留现有消息，只更新头部/审批，不打扰阅读
       const keepOld = mErr && convState.id === id && convState.msgs.length > 0;
       if(!keepOld)
@@ -3481,23 +3749,23 @@ async function renderConversation(id, force){
               <button class="back" id="back" aria-label="返回项目列表"
                       title="返回项目列表">←<span class="back-label"> 返回</span></button>
               <h2>
-                <span class="b ${d.state}" id="statebadge">${STATE_ZH[d.state] || d.state}</span>
-                <span id="hostchips">${hostChips(d)}</span>
-                <span id="detailtitle">${esc(sessTitle(mergeMetadata(d)))}</span>
+                <span class="b ${esc(d.state || "")}" id="statebadge">${esc(STATE_ZH[d.state] || d.state || "")}</span>
+                ${restricted ? "" : `<span id="hostchips">${hostChips(d)}</span>`}
+                <span id="detailtitle">${esc(sessTitle(restricted ? d : mergeMetadata(d)))}</span>
                 <span class="mut conv-cwd">${esc(d.cwd || "")}</span></h2>
               <button class="back" id="zenbtn" title="沉浸模式：隐藏顶部栏与概览，扩大消息区"
                       aria-label="沉浸模式：隐藏顶部栏与概览，扩大消息区" aria-pressed="false">⛶<span class="back-label"> 沉浸</span></button>
               <button class="back" id="quietbtn" title="降噪模式：隐藏已完成的工具卡，只看对话正文"
                       aria-label="降噪模式：隐藏已完成的工具卡，只看对话正文" aria-pressed="false">≋<span class="back-label"> 降噪</span></button>
             </div>
-            <div id="overviewwrap">${overviewHtml(mergeMetadata(d))}</div>
-            <div id="interruptedbox"></div>
+            <div id="overviewwrap">${overviewHtml(restricted ? d : mergeMetadata(d))}</div>
+            ${restricted ? "" : `<div id="interruptedbox"></div>
             <div id="interactions"></div>
-            <div id="apierr" class="apierr" style="display:none"></div>
+            <div id="apierr" class="apierr" style="display:none"></div>`}
           </div>
-          <div id="bgstrip" hidden></div>
+          ${restricted ? "" : '<div id="bgstrip" hidden></div>'}
           <div id="conv"></div>
-          ${d.is_subagent ? subagentComposerHtml(d) : composerHtml("conv", d)}`;
+          ${restricted || d.is_subagent ? readonlyComposerHtml(d, restricted) : composerHtml("conv", d)}`;
         toggleTplPop(false);
         const backBtn = document.getElementById("back");
         backBtn.onclick = () => {
@@ -3525,56 +3793,65 @@ async function renderConversation(id, force){
         }
         // 输入区由 bindMessageDraft 按目标 key 恢复，不从其他面板复制。
         curPanel = {type: "conv", key: id};
-        bindSendBox(id, d);   // 子代理只读视图没有 sendbtn，函数会直接返回
-        bindModel(id, d.selected_model);
-        loadModelOptions(id, d.cwd);
+        if(!restricted){
+          bindSendBox(id, d);   // 子代理只读视图没有 sendbtn，函数会直接返回
+          bindModel(id, d.selected_model);
+          loadModelOptions(id, d.cwd);
+          connectSessionSse(id);
+        }
         const parentBtn = document.getElementById("openparent");
-        if(parentBtn) parentBtn.onclick = () =>
-          navigate({project: view.project, session: d.parent_id, new: false});
-        connectSessionSse(id);
+        if(parentBtn && d.parent_id) parentBtn.onclick = () =>
+          navigate({project: view.project, session: d.parent_id, new: false, secretCheck: restricted});
       }
       // 返回尚未替换的旧面板时仅同步过期草稿；请求期间 input 已更新版本则不碰输入框。
       const box = document.getElementById("msgbox");
-      if(!isNew && (box?.dataset.draftKey !== id
+      if(!restricted && !isNew && (box?.dataset.draftKey !== id
          || Number(box.dataset.draftVersion) !== messageDrafts.get(id)?.version)) bindMessageDraft(id);
       const detailChanged = applySessionDetail(d, dSentAt, request.approvalVersion);
-      loadQueue(id);
-      renderInteractions(d.interactions || []);
-      renderInterrupted(d);
+      if(!restricted){
+        loadQueue(id);
+        renderInteractions(d.interactions || []);
+        renderInterrupted(d);
+      }
       if(keepOld){ if(detailChanged) renderConvList(); return; }   // 消息保留，仅状态变化时重绘
-      syncLiveBubble(d, request.liveVersion);
+      if(!restricted) syncLiveBubble(d, request.liveVersion);
       renderConvList();
       if(mErr){   // 消息没取到：框架已在，把失败原因摆在消息区里，而不是整页空白
         const convEl = document.getElementById("conv");
         if(convEl) convEl.innerHTML = `<div class="empty">消息加载失败：${esc(mErr)}，稍候自动重试…</div>`;
       }
       if(isNew){
-        updateSendSt(id);   // 恢复进行中任务的状态显示（需先设 curPanel，面板守卫才放行）
+        if(!restricted) updateSendSt(id);   // 恢复进行中任务的状态显示
         scrollConvBottom();   // 聊天窗口：进入时停在最新消息
       }
-      if(!mErr) confirmDisplayedMessages(id, requestEnd);
+      if(!mErr && !restricted) confirmDisplayedMessages(id, requestEnd);
       return;
     }
 
     // 同面板刷新：只更新数据区域，不重建输入区
     const dSentAt = Date.now();
-    const dRes = await fetchT("/sessions/" + encodeURIComponent(id));
+    const dRes = await fetchT(transcriptUrl(id));
+    if(reportTranscriptDenied(dRes, current)) return;
     const d = await dRes.json();
-    if(!current()) return;
-    if(!dRes.ok || d.error) return;
+    if(!current() || !dRes.ok) return;
+    if(restricted && reportTranscriptDenied(dRes, current, d, id)) return;
+    if(d.error) return;
     const detailChanged = applySessionDetail(d, dSentAt, request.approvalVersion);
-    loadQueue(id);
-    renderInteractions(d.interactions || []);
-    renderInterrupted(d);
-    updateSendSt(id);
+    if(!restricted){
+      loadQueue(id);
+      renderInteractions(d.interactions || []);
+      renderInterrupted(d);
+      updateSendSt(id);
+    }
     let requestEnd = turnEndHighWater.get(id) || 0;
     // 放弃已加载的窗口、重新取最近一页：文件被截断/替换，或本地窗口已对不上服务端。
     // 期间切走了会话或取失败时返回 false，什么都不动
     const resetToRecent = async () => {
       requestEnd = turnEndHighWater.get(id) || 0;
-      const freshRes = await fetchT(`/sessions/${encodeURIComponent(id)}/messages?limit=100`);
+      const freshRes = await fetchT(transcriptUrl(id, "/messages", "limit=100"));
+      if(reportTranscriptDenied(freshRes, current)) return false;
       const fresh = await freshRes.json();
-      if(!freshRes.ok || fresh.error || !current()) return false;
+      if(reportTranscriptDenied(freshRes, current, fresh, id) || !freshRes.ok || fresh.error || !current()) return false;
       convState = {id, generation: fresh.generation, msgs: (fresh.messages || []).slice(),
                    total: fresh.total || 0, cursor: fresh.end || 0,
                    start: fresh.start || 0, size: fresh.size || 0,
@@ -3584,10 +3861,10 @@ async function renderConversation(id, force){
       scrollConvBottom();
       return true;
     };
-    const mRes = await fetchT(`/sessions/${encodeURIComponent(id)}/messages` +
-      `?from=${convState.cursor}&limit=500` + reconcileQuery());
+    const mRes = await fetchT(transcriptUrl(id, "/messages", `from=${convState.cursor}&limit=500` + reconcileQuery()));
+    if(reportTranscriptDenied(mRes, current)) return;
     const m = await mRes.json();
-    if(!mRes.ok || m.error || !current()) return;
+    if(reportTranscriptDenied(mRes, current, m, id) || !mRes.ok || m.error || !current()) return;
     if(convState.id !== id || changedGeneration(m) || m.size < convState.size || m.total < convState.total){
       // 文件被截断/替换：重新取最近一页（没取到就什么都不确认，下一轮再试）
       if(!(await resetToRecent())) return;
@@ -3602,8 +3879,10 @@ async function renderConversation(id, force){
       const from = Math.max(0, convState.cursor - overlap);
       let tailRes = null, tail = null;
       try{
-        tailRes = await fetchT(`/sessions/${encodeURIComponent(id)}/messages?from=${from}&limit=500`);
+        tailRes = await fetchT(transcriptUrl(id, "/messages", `from=${from}&limit=500`));
+        if(reportTranscriptDenied(tailRes, current)) return;
         tail = await tailRes.json();
+        if(reportTranscriptDenied(tailRes, current, tail, id)) return;
       }catch(e){ tailRes = null; }   // 超时、断网、非 JSON：拿不到就退回只追加
       if(!current()) return;
       const msgs = tail && tail.messages;
@@ -3635,7 +3914,7 @@ async function renderConversation(id, force){
         }
         reconcileTools(m.updates);
         reconcileLiveParts();   // 正式 part 已落盘：先移除被覆盖的预览再渲染，避免重复
-        syncLiveBubble(d, request.liveVersion);
+        if(!restricted) syncLiveBubble(d, request.liveVersion);
         renderConvList();
         if(nearBottom) scrollConvBottom();
       }
@@ -3660,10 +3939,12 @@ async function renderConversation(id, force){
         }
       }
     }
-    confirmDisplayedMessages(id, requestEnd);
+    if(!restricted) confirmDisplayedMessages(id, requestEnd);
   }catch(e){
-    // 渲染链路异常不能静默吞掉：至少留下控制台线索，页面在下一轮刷新重试
-    if(typeof console !== "undefined" && console.error) console.error("会话视图渲染失败:", e);
+    // 报告视图只显示固定提示，不输出任意响应错误内容。
+    if(restricted){
+      if(current() && !convState.id) main.textContent = "会话加载失败，请稍后重试。";
+    }else if(typeof console !== "undefined" && console.error) console.error("会话视图渲染失败:", e);
   }
   finally{ if(convLoading === request) convLoading = null; }
 }
@@ -3675,7 +3956,7 @@ function queueState(sid){
   if(!queueStates.has(sid)) queueStates.set(sid, {generation: 0, snapshot: null, error: "", notice: "", pop: null, cancelling: new Set()});
   return queueStates.get(sid);
 }
-function queueMatch(sid){ return view.session === sid && !view.new && panelMatch(sid); }
+function queueMatch(sid){ return view.session === sid && !view.new && !view.secretCheck && panelMatch(sid); }
 function queueJobHtml(job, kind, sid){
   const state = queueState(sid), status = {running: "执行中", queued: "等待中", done: "已完成", failed: "失败", cancelled: "已取消"}[job.status] || job.status || "";
   const position = kind === "queued" ? (job.position == null ? "待派发" : "FIFO #" + job.position) : status;
@@ -4032,7 +4313,8 @@ function reconcileJob(sid, job, expectedToken){
   // 同一个任务终态不可逆，旧快照/旧单 job 回包不能复活或改写它。
   if(["done", "failed", "cancelled"].includes(latest.status)) return;
   const token = latest.token;
-  Object.assign(latest, {status: job.status, result: job.result, error: job.error});
+  // 不复制 result/error 原文：服务端已打码，前端也不把不可信文本当展示数据
+  Object.assign(latest, {status: job.status});
   if(job.status === "done" || job.status === "cancelled") latest.finishedAt = Date.now();
   if(terminal){
     if(job.status === "failed") markEchoFailed(sid, token);
@@ -4066,16 +4348,16 @@ function moveSubmission(source, target, token){
   return true;
 }
 function submissionEcho(key, text, token, jobId, images = []){
-  // after 是提交前的消息末尾；分页前插时同步 shift，不匹配历史同文。
-  // noHistory 表示提交时面板里还没有任何消息，此时任何匹配文本的新消息都只能是本次发送。
+  // 本机草稿不能用来渲染或逐字比对（服务端展示已打码）：只记提交身份与水位。
+  // 斜杠命令只留布尔值，命令名本身也可能命中敏感模式。
   const known = convState.id === key
     ? Math.max(convState.total || 0, convState.cursor || 0,
                (convState.msgs || []).length) : 0;
-  const after = known;
   const previous = pendingEcho[key];
-  return {text, images, token, jobId, after, noHistory: !known,
+  return {command: String(text || "").trim().startsWith("/"),
+    images, token, jobId, after: known, noHistory: !known,
     submittedAt: Date.now() / 1000,
-    previous: previous && !previous.failed && previous.text.trim() === text.trim()
+    previous: previous && !previous.failed
       && echoVisible(convState.id === key ? convState.msgs : [], previous) ? previous : null};
 }
 
@@ -4092,30 +4374,27 @@ function sendJobText(id){
   // 自动刷新会整体重渲染对话视图，旧引用会指向已替换的节点导致界面停在"发送中…"
   const j = sendJobs[id];
   if(!j) return "";
-  // 斜杠命令用命令本身做状态前缀，和普通消息的"发送中/Claude 正在处理"区分开
-  const cmd = typeof j.text === "string" && j.text.trim().startsWith("/")
-    ? "命令 " + j.text.trim().split(/\s+/)[0] : "";
-  if(j.status === "sending") return cmd ? `${cmd} 发送中…` : "发送中…";
-  if(j.status === "queued") return cmd ? `${cmd} 排队中…` : "排队中…";
+  // 只显示状态：草稿原文和 job 的错误/结果文本都可能命中敏感模式
+  const cmd = j.command ? "命令" : "";
+  if(j.status === "sending") return cmd ? `${cmd}发送中…` : "发送中…";
+  if(j.status === "queued") return cmd ? `${cmd}排队中…` : "排队中…";
   if(j.status === "running") return cmd ? `正在执行${cmd}…` : "Claude 正在处理…";
   // 完成提示只在输入区上方短暂浮现，不占用发送区高度
   if(j.status === "done")
     return j.finishedAt && Date.now() - j.finishedAt < SEND_DONE_HIDE_MS ? "已完成" : "";
   if(j.status === "cancelled")
     return j.finishedAt && Date.now() - j.finishedAt < SEND_DONE_HIDE_MS ? "已取消" : "";
-  if(j.status === "unknown") return j.error || "状态查询未知，任务可能仍在执行";
-  if(j.status === "failed") return "失败: " + (j.error || "未知错误");
+  if(j.status === "unknown") return "状态查询未知，任务可能仍在执行";
+  if(j.status === "failed") return "失败";
   return "";
 }
 function echoVisible(messages, echo){
-  if(!echo || (!echo.text && !(echo.images || []).length) || !messages) return false;
+  if(!echo || !messages || echo.token === undefined) return false;
   if(echo.failed) return true; // 失败回显是错误反馈，不由普通转录对账消费。
-  // 同文连续提交需要不同的新消息确认；前一条未对账时，不能借它的转录清除后一条。
+  // 服务端只回打码后的正文，本机草稿不能拿来逐字比对：按提交水位找对应角色的
+  // 第一条新消息即可。同一发送的身份（token）决定它何时退场。
   const waiting = [];
-  for(let e = echo; e; e = e.previous) if(!e.failed && e.text.trim() === echo.text.trim()) waiting.unshift(e);
-  // 有提交水位（after）时必须以水位为扫描下界。繁忙回合两次刷新之间很容易追加
-  // 20 条以上助手消息，若再用“末尾 20 条”截断，真实 user 消息会落在窗口外，
-  // 回显永远停在“发送中…”。末尾窗口只兜底没有水位的旧数据。
+  for(let e = echo; e; e = e.previous) waiting.unshift(e);
   const tail = Math.max(0, messages.length - Math.max(20, waiting.length));
   let next = 0;
   for(const e of waiting){
@@ -4123,24 +4402,21 @@ function echoVisible(messages, echo){
     let found = false;
     for(let i = Math.max(next, first, e.after == null ? tail : 0); i < messages.length; i++){
       const m = messages[i];
-      // 有水位（after）时只按位置对账；仅当提交前没有任何消息可作参照时，
-      // 才用 submittedAt 排除更早的同文历史。手机时钟偏差会让真实消息 ts 早于
-      // submittedAt，不能在所有情况下都拿两者比较，否则回显会与消息重复显示。
-      if(!e.after && !e.noHistory && e.submittedAt && m.ts && m.ts < e.submittedAt) continue;
-      const matches = (m.parts || []).some(p =>
-        p.type === "command" && (p.command + (p.args ? " " + p.args : "")) === e.text.trim()
-        || m.role === "user" && p.type === "text" && (p.text || "").trim() === e.text.trim()
-        || m.role === "user" && p.type === "image" && !e.text.trim() && (e.images || []).length);
-      if(matches){ found = true; next = i + 1; break; }
+      const parts = m.parts || [];
+      if(e.command ? parts.some(p => p.type === "command")
+                   : m.role === "user" && parts.some(p => p.type === "text" || p.type === "image")){
+        found = true; next = i + 1; break;
+      }
     }
     if(!found) return true;
   }
   return false;
 }
 function echoHtml(echo){
+  // 正文按服务端口径打码显示；本机草稿不含可信摘要时只显示固定状态
   return `<div class="msg user pending${echo.failed ? " failed" : ""}">` +
     `<div class="mhead">用户 · ${echo.failed ? "发送失败" : "发送中…"}</div>` +
-    `<div class="ubody">${esc(echo.text)}</div>` +
+    `<div class="ubody mut">${echo.failed ? "消息未送达" : "消息已提交，等待转录确认"}</div>` +
     (echo.images || []).map(image => imageHtml(image, image.name || "待发送图片")).join("") + `</div>`;
 }
 function markEchoFailed(key, token){
@@ -4182,8 +4458,10 @@ function updateSendSt(id){
     // 否则提示不到一秒就被冲掉；输入区被重画、状态行换成新节点时把提示文字补回去（此前重画一次
     // 提示就丢了）。发送状态与图片错误照常优先
     const flash = sendStFlash;
+    // 发送状态优先；但任务已失败时，显式提示（审批失败原因等）比笼统的“失败”更有用
     const flashing = flash && flash.id === id && flash.until > Date.now()
-      && !images.pending && !images.error && !jobText;
+      && !images.pending && !images.error
+      && (!jobText || sendJobs[id]?.status === "failed");
     if(flashing){ if(st.textContent !== flash.text) st.textContent = flash.text; }
     else if(st.textContent !== next) st.textContent = next;
   }
@@ -4268,7 +4546,8 @@ function bindNewBox(p){
     const selectedModel = modelSnapshot(key);
     if(selectedModel === undefined) return;
     const token = ++submissionToken;
-    sendJobs[key] = {token, status: "sending", requested_model: selectedModel, text};
+    sendJobs[key] = {token, status: "sending", requested_model: selectedModel,
+      command: text.trim().startsWith("/")};
     const echo = submissionEcho(key, text, token, null, images);   // 时间与窗口属于提交，不属于稍后的 sid 发现。
     let accepted = false;
     const owns = () => ownsSubmission(sid || key, token);
@@ -4320,11 +4599,13 @@ function bindNewBox(p){
       const j = await r.json();
       if(!owns()) return;
       if(r.status !== 202){
-        sendJobs[key] = {token, text, status: "failed", error: j.error || ("HTTP " + r.status)};
+        sendJobs[key] = {token, command: text.trim().startsWith("/"), status: "failed",
+                          error: j.error || ("HTTP " + r.status)};
         updateSendSt(key); return;
       }
       accepted = true;
-      sendJobs[key] = {token, text, jobId: j.job_id, status: j.status || "queued"};
+      sendJobs[key] = {token, command: text.trim().startsWith("/"), jobId: j.job_id,
+                          status: j.status || "queued"};
       echo.jobId = j.job_id;
       clearSubmittedDraft(submitted);
       clearSubmittedImages(submittedImages);
@@ -4356,7 +4637,8 @@ function bindNewBox(p){
             if(h && h.session_id){
               if(!enterSession(h.session_id)) break;
             }else if(h && h.status === "exited"){
-              sendJobs[key] = {token, text, jobId: j.job_id, status: "failed",
+              sendJobs[key] = {token, command: text.trim().startsWith("/"), jobId: j.job_id,
+                               status: "failed",
                                error: "claude 进程已退出: " + (h.stderr_tail || []).slice(-3).join(" | ")};
               updateSendSt(key);
               break;
@@ -4534,7 +4816,8 @@ function bindSendBox(id, d){
     const expected = exec.hosted ? exec.hosted_id : null;
     const token = ++submissionToken;
     const echo = submissionEcho(id, text, token, null, images);
-    sendJobs[id] = {token, status: "sending", requested_model: selectedModel, text};
+    sendJobs[id] = {token, status: "sending", requested_model: selectedModel,
+      command: text.trim().startsWith("/")};
     let accepted = false;
     updateSendSt(id);
     try{
@@ -4553,14 +4836,16 @@ function bindSendBox(id, d){
       const j = await r.json();
       if(!ownsSubmission(id, token)) return;
       if(r.status !== 202){
-        sendJobs[id] = {token, text, status: "failed", error: j.error || ("HTTP " + r.status)};
+        sendJobs[id] = {token, command: text.trim().startsWith("/"), status: "failed",
+                         error: j.error || ("HTTP " + r.status)};
         if(r.status === 409 && current()) renderConversation(id, true);
         updateSendSt(id); return;
       }
       accepted = true;
       clearSubmittedDraft(submitted);
       clearSubmittedImages(submittedImages);
-      sendJobs[id] = {token, jobId: j.job_id, status: j.status || "queued", text};
+      sendJobs[id] = {token, jobId: j.job_id, status: j.status || "queued",
+                        command: text.trim().startsWith("/")};
       pendingEcho[id] = {...echo, jobId: j.job_id};
       if(current()){
         // 202 与下一次详情之间也可立即追发，不能再启动第二个进程。
@@ -4605,13 +4890,18 @@ function historyApi(){
 }
 function readRoute(){
   const loc = typeof window !== "undefined" ? window.location : null;
-  return loc ? parseRoute(loc.pathname) : null;
+  const route = loc ? parseRoute(loc.pathname) : null;
+  if(route?.session && /(?:^\?|&)secret-check=1(?:&|$)/.test(loc.search || "")){
+    route.secretCheck = true;
+    delete route.fullProject;  // 此 URL 明确指向受限会话，不按同名项目目录消歧
+  }
+  return route;
 }
 function syncUrl(v, replace){
   const h = historyApi(), loc = h ? window.location : null;
   if(!h || !loc) return;
   const next = routePath(v);
-  if(next === loc.pathname) return;
+  if(next === loc.pathname + (loc.search || "")) return;
   try{ (replace ? h.replaceState : h.pushState).call(h, null, "", next); }catch(e){ }
 }
 function clearSessionView(){
@@ -4635,11 +4925,14 @@ let sessionReturn = null;   // 进入会话前的来源视图，会话页「返�
 function navigate(next, opts){
   saveComposerDraft();   // 此时路由尚未改变；以旧输入框所属 key 保存，不能依赖 curPanel。
   next = next || {project: null, session: null, new: false};
-  const leaving = (view.session || null) !== (next.session || null);
+  const leaving = (view.session || null) !== (next.session || null)
+    || !!view.secretCheck !== !!next.secretCheck
+    || (next.secretCheck && next.project !== view.project);
   const sameComposer = (!leaving && (next.session || (next.new && view.new && next.project === view.project)));
   // 从非会话视图进入会话时记录来源，会话页「返回」回到来处（托管/待处理列表）；
   // 会话间切换（/clear 换新 sid 等）不覆盖；刷新或直链进入没有来源，回退默认项目列表
-  if(next.session && !view.session)
+  if(next.secretCheck) sessionReturn = null;   // 报告只读页始终返回所属项目
+  else if(next.session && !view.session)
     sessionReturn = {project: view.project || null, pending: !!view.pending,
                      hosted: !!view.hosted, new: false};
   view = next;
@@ -5001,7 +5294,14 @@ function renderHostedBadge(){
   el.style.display = total ? "inline-block" : "none";
   el.textContent = "托管 " + total;
 }
-function renderMain(){
+function renderMain(listOnly = false){
+  if(listOnly && view.session){
+    renderSidebar(groupByProject());
+    document.getElementById("total").textContent = `(${sessions.length})`;
+    renderPendingBadge();
+    renderHostedBadge();
+    return;
+  }
   // 离开用量面板：停掉它的 10 秒刷新，在途请求的结果作废（loadUsage 按 seq 判断）
   if(!view.usage && usageTimer){ clearTimeout(usageTimer); usageTimer = 0; usageSeq++; }
   // 会话视图的聊天窗口布局类：显式切换，替代 main:has(>#conv)（旧引擎也可靠生效）
@@ -5037,7 +5337,7 @@ function renderMain(){
       if(oldErr){ oldErr.textContent = ""; oldErr.style.display = "none"; }
     }
     // 单段文件 URL 同步判定直接跳预览，零探测请求；已知会话不被劫持
-    const su = sessionFileRedirectUrl(view.session);
+    const su = view.secretCheck ? null : sessionFileRedirectUrl(view.session);
     if(su && location.replace) return location.replace(su);
     syncUrl(view, true);   // 旧格式编码地址自动规整成可读路径
     renderConversation(view.session, false);
@@ -5055,16 +5355,20 @@ function renderMain(){
     if(view.new){ renderNewSession(p); return; }
     renderSessionList(p);
   }
-  else main.innerHTML = '<div class="empty">暂无会话</div>';
+  else{
+    curPanel = null;
+    main.innerHTML = '<div class="empty">暂无会话</div>';
+  }
 }
 
 /* ---------- 数据 ---------- */
 let loading = false;        // 上一轮 /sessions 还没回来就跳过本轮定时刷新，
                             // 否则大转录的慢请求会堆积、占满浏览器同源连接池，
                             // 后续请求（如发消息的 POST）永远排不上队
-async function load(){
-  if(loading) return;
+async function load(listOnly = false){
+  if(loading || (listOnly && !secretListDirty)) return;
   loading = true;
+  secretListDirty = false;   // 在途期间新到的提示可能没进入这个响应，完成后补一次
   lastListLoad = Date.now();
   const version = sessionsVersion;
   try{
@@ -5072,15 +5376,76 @@ async function load(){
     const next = await r.json();
     if(version !== sessionsVersion) return;   // 请求期间已有 SSE 快照，旧 HTTP 列表不能覆盖它。
     if(!r.ok) throw Error("HTTP " + r.status);
-    applySessions(next);
+    applySessions(next, listOnly);
     document.getElementById("err").textContent = "";
     document.getElementById("updated").textContent = "更新于 " + new Date().toLocaleTimeString();
   }catch(e){
     document.getElementById("err").textContent = "连接失败: " + e.message;
   }finally{
     loading = false;
+    if(secretListDirty && listTimer === null && !document.hidden) scheduleListRefresh(true);
   }
 }
+
+/* ---------- 重新加载会话 ---------- */
+const reloadState = {pending: false, timer: null};
+function reloadButtonHtml(){ return '↻<span class="hdr-label"> 重载</span>'; }
+function finishReload(data){
+  reloadState.pending = false;
+  clearTimeout(reloadState.timer);
+  reloadState.timer = null;
+  const btn = document.getElementById("reloadbtn");
+  if(btn){ btn.disabled = false; btn.innerHTML = reloadButtonHtml(); }
+  if(!data) return;
+  const parts = [`新增 ${data.added || 0}`, `移除 ${data.removed || 0}`];
+  if(data.partial) parts.push("部分完成");
+  const text = "已重新加载：" + parts.join("、");
+  if(btn){
+    btn.textContent = data.partial ? "↻ 部分完成" : "↻ 已重载";
+    setTimeout(() => { if(!reloadState.pending && btn) btn.innerHTML = reloadButtonHtml(); }, 4000);
+  }
+  const checkView = () => {
+    const updated = document.getElementById("updated");
+    if(updated) updated.textContent = text;
+    if(view.secretCheck || !view.session || sessions.some(s => s.id === view.session)) return;
+    const project = sessions.some(s => s.project === view.project) ? view.project : null;
+    navigate({project, session: null, new: false});
+  };
+  // load() 成功后会写「更新于 …」，结果放它后面；若已有列表请求在途，
+  // 最多等三个刷新间隔再取，避免用重载前的旧响应判断当前会话是否还在。
+  const runCheck = tries => {
+    if(loading && tries > 0){
+      setTimeout(() => runCheck(tries - 1), listGap());
+      return;
+    }
+    Promise.resolve(load()).finally(checkView);
+  };
+  runCheck(3);
+}
+function reloadFailed(message){
+  reloadState.pending = false;
+  clearTimeout(reloadState.timer);
+  reloadState.timer = null;
+  const btn = document.getElementById("reloadbtn");
+  if(btn){ btn.disabled = false; btn.innerHTML = reloadButtonHtml(); }
+  const err = document.getElementById("err");
+  if(err) err.textContent = "重新加载失败：" + message;
+}
+document.getElementById("reloadbtn").addEventListener("click", async () => {
+  if(reloadState.pending) return;
+  if(!window.confirm("重新加载会按磁盘现状重新登记会话；已不在原路径的会话会被移除并清理缓存。确定继续？")) return;
+  reloadState.pending = true;
+  const btn = document.getElementById("reloadbtn");
+  btn.disabled = true; btn.textContent = "… 重载中";
+  try{
+    const r = await fetchT("/sessions/reload", {method:"POST",
+      headers:{"Content-Type":"application/json"}, body:"{}"});
+    const d = await r.json();
+    if(!r.ok) throw Error(d.error || ("HTTP " + r.status));
+    if(reloadState.pending)
+      reloadState.timer = setTimeout(() => reloadFailed("重新加载仍未完成，稍后自动刷新"), 60000);
+  }catch(e){ reloadFailed(e.message || String(e)); }
+});
 
 /* ---------- 交互 ---------- */
 const asideEl = document.getElementById("projs"), maskEl = document.getElementById("mask");
@@ -5556,7 +5921,7 @@ function handleConvClick(event){
   if(image){ openLightbox(image.src, image.alt); return; }
   const subagent = closest("[data-open-subagent]");
   if(subagent && subagent.dataset){
-    navigate({project: view.project, session: subagent.dataset.openSubagent, new: false});
+    navigate({project: view.project, session: subagent.dataset.openSubagent, new: false, secretCheck: view.secretCheck});
     return;
   }
   if(closest("[data-bg-expand]")){
@@ -5589,6 +5954,7 @@ if(document.addEventListener){
   document.addEventListener("visibilitychange", () => {
     if(document.hidden) return;
     reconnectStaleSse(45000);   // 锁屏/睡眠可能让 socket 假死且无错误事件
+    if(secretListDirty && listTimer === null) scheduleListRefresh(true);
     markDisplayedRead();
     if(view.session && unreadSessions.has(view.session)) scheduleConvRefresh(view.session);
   });
@@ -5621,7 +5987,7 @@ setInterval(() => {
     if(idle && lastApiError.ts && Date.now() / 1000 - lastApiError.ts > 180) clearApiError();
     else renderApiError(lastApiError);
   }
-  if(view.session) updateSendSt(view.session);
+  if(view.session && !view.secretCheck) updateSendSt(view.session);
 }, 1000);
 
 // 启动时先按地址栏恢复视图，再等首次 /sessions 数据渲染；

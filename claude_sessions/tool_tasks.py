@@ -20,24 +20,29 @@ import codecs
 import glob
 import os
 import re
+import stat
 import tempfile
 import threading
 import time
 from pathlib import Path
 
-TAIL_CHARS = 8192          # 每个任务只保留末尾这么多字符
-TICK_BYTES = 1 << 20       # 一次轮询每个任务最多读这么多字节，落后更多就跳到文件末尾
+from .secret_display import HIDDEN_TEXT, StreamMask, mask_clip
+
+TAIL_CHARS = 8192          # 每个任务只保留打码后的末尾
+TICK_BYTES = 1 << 20       # 一次轮询每个任务顺序追赶的字节预算（不跳读）
+_BOUNDARY_BYTES = 4096     # 按打开句柄验证文件开头和已确认 offset 前的边界
 LOCATE_SECONDS = 10.0      # 输出文件这么多秒内还没出现就不再找（结束时照常收尾）
 MAX_TASKS = 16             # 同时跟踪的任务上限，超出的不登记
 # task_updated 的这些状态说明任务仍在执行，忽略；其余（killed/stopped/completed…）按结束收尾
 RUNNING_STATES = ("running", "pending", "starting", "queued")
 
-# CSI 序列（颜色、光标）与 OSC 序列（窗口标题等）
-ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
-# 末尾可能是还没写完的转义序列：先不发出，等后续字节到齐再判定，网页才不会卡在半截转义上
-ANSI_PARTIAL_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*|\][^\x07\x1b]*\x1b?)?$")
-# 超过这个长度的“半截转义”多半是二进制数据，不再扣着
-_ANSI_HOLD_MAX = 256
+# 识别 CSI（颜色/光标）、OSC（标题）、DCS/SOS/PM/APC 字符串及普通 ESC 转义。
+ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)"
+                     r"|[PX^_][^\x1b]*\x1b\\|[ -/]+[0-~]|[0-OQ-WYZ\\`-~])")
+ANSI_PARTIAL_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*|\][^\x07\x1b]*\x1b?"
+                             r"|[PX^_][^\x1b]*\x1b?|[ -/]+)?\Z")
+_ANSI_HOLD_MAX = 256  # 控制序列过长而仍未结束：隐藏，而不是把缓冲内容当正常文本
+_BAD_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 
 
 def tasks_root():
@@ -84,6 +89,7 @@ class ToolTaskTracker:
         self._thread = None
         self.tasks_dir = None               # 定位成功的输出目录缓存，连同它所属的会话 id
         self.tasks_dir_sid = None
+        self._generation = 0
 
     def _session_id(self):
         return self.sid() if callable(self.sid) else self.sid
@@ -92,21 +98,25 @@ class ToolTaskTracker:
 
     def start(self, task_id, tool_use_id, job_id, name="", input_data=None,
               description="", background=False):
-        """登记一条开始执行的命令；重复的 task_id、超过上限或已停止时忽略。"""
+        """登记执行中的命令；input_data 是调用者已打码的白名单投影。"""
         with self.lock:
             if (self._stopped.is_set() or not _plain_id(task_id)
                     or task_id in self.tasks or len(self.tasks) >= MAX_TASKS):
                 return
+            self._generation += 1
             self.tasks[task_id] = {
                 "task_id": task_id, "tool_use_id": tool_use_id, "job": job_id,
-                "name": name if isinstance(name, str) else "",
+                "name": mask_clip(name, 120) if isinstance(name, str) else "",
                 "input": dict(input_data) if isinstance(input_data, dict) else {},
-                "description": description if isinstance(description, str) else "",
+                "description": mask_clip(description, 300) if isinstance(description, str) else "",
                 "background": bool(background),
+                "generation": self._generation, "revision": 0, "sent_revision": 0,
                 "started_mono": time.monotonic(), "gave_up": False,
+                # file_id / sample：按实际打开的句柄核对还是同一份文件、同一段内容
+                "file_id": None, "sample": b"",
                 "offset": 0, "text": "", "esc": "", "bytes": 0, "lines": 0,
-                "encoding": "utf-8", "decoder": _new_decoder("utf-8"), "errors": "strict",
-                "sent": "", "last_emit": None,
+                "encoding": "utf-8", "decoder": _new_decoder("utf-8"), "ascii": True,
+                "mask": StreamMask(), "last_emit": None,
             }
             self._ensure_thread_locked()
 
@@ -121,10 +131,15 @@ class ToolTaskTracker:
             rec = self.tasks.pop(task_id, None)
             if rec is None:
                 return False
-            self._advance_locked(rec, final=True)
-            self._flush_locked(rec)
+            self._advance_locked(rec)
+            if rec["mask"] is not None:
+                # 流结束只放出判定过的尾巴；未闭合的私钥/令牌前缀一律隐藏
+                tail = rec["mask"].finish()
+                if tail:
+                    self._append_visible_locked(rec, tail)
+            rec["revision"] += 1
             event = self._event(rec, done=True,
-                                status=status if isinstance(status, str) and status
+                                status=mask_clip(status, 80) if isinstance(status, str) and status
                                 else "completed")
             self._closing.append(rec)
         try:
@@ -168,16 +183,17 @@ class ToolTaskTracker:
     # ---------- 轮询 ----------
 
     def poll(self):
-        """轮询一遍：读每个任务新增的字节，文本有变化的按节流发事件。"""
+        """轮询一遍：读每个任务新增的字节，文本/状态有变化的按节流发事件。"""
         events = []
         with self.lock:
             now = time.monotonic()
             for rec in list(self.tasks.values()):
                 self._advance_locked(rec)
-                if (rec["text"] and rec["text"] != rec["sent"]
+                if (rec["revision"] > rec["sent_revision"]
                         and (rec["last_emit"] is None
                              or now - rec["last_emit"] >= self.emit_interval)):
-                    rec["sent"], rec["last_emit"] = rec["text"], now
+                    rec["sent_revision"] = rec["revision"]
+                    rec["last_emit"] = now
                     events.append(self._event(rec))
         for event in events:
             self.emit(event)
@@ -233,62 +249,79 @@ class ToolTaskTracker:
         return match
 
     def _advance_locked(self, rec, final=False):
-        """读输出文件新增的字节并累计到记录上。
+        """按已确认的 offset 顺序读新增字节；无法证明连续时不发布猜测的内容。
 
-        final 为真是结束前的补读：文件没了或变短，就带着已读到的末尾收尾（只增不减）。
+        每次读取前用实际打开的句柄核对：文件身份没变、已确认 offset 之前
+        那段边界样本没被改写、文件没有变短。任一不满足就停止发布这个任务
+        （保留已经打码的文本），绝不把另一次写入的内容当成续写。
+        final 为真时只做同样的补读，不刷新未确认的尾巴。
         """
+        if rec["mask"] is None:
+            return False
         path = self._locate_locked(rec)
         if path is None:
-            return
+            return False
         try:
-            size = os.stat(path).st_size
+            stream = open(path, "rb")
         except OSError:
-            return                          # 文件刚好被删或被独占打开：这次不读
-        if size < rec["offset"]:
-            if final:
-                return
-            self._reset_reader(rec)         # 文件被清空重写：从头读
-        start = rec["offset"]
-        skipped = False
-        if size - start > TICK_BYTES:
-            start = size - TICK_BYTES       # 落后太多（一次读不完）：跳到末尾只读最后一段
-            skipped = True
-        if skipped:
-            # 解码器里没解完的半个字符、扣着的半截转义序列都属于被跳过的那一段：带着它们解
-            # 新读到的字节会出错（UTF-8 的续字节被当成 GBK，满屏乱码）。换一个同编码、
-            # 同出错模式的新解码器，已判定的编码与 replace 模式都保留
-            rec["decoder"] = _new_decoder(rec["encoding"], errors=rec["errors"])
-            rec["esc"] = ""
-        try:
-            with open(path, "rb") as stream:
-                stream.seek(start)
-                raw = stream.read(size - start)
-        except OSError:
-            return
+            return False                      # 文件刚好被删或被独占打开：这次不读
+        with stream:
+            try:
+                stat = os.fstat(stream.fileno())
+            except OSError:
+                return False
+            identity = (stat.st_dev, stat.st_ino)
+            size = stat.st_size
+            if rec["file_id"] is None:
+                rec["file_id"] = identity
+            elif identity != rec["file_id"]:
+                return self._untrusted_locked(rec)      # 同名换了一份文件
+            if size < rec["offset"]:
+                return self._untrusted_locked(rec)      # 变短：新内容未必是续写
+            sample = rec["sample"]
+            if sample:
+                try:
+                    stream.seek(rec["offset"] - len(sample))
+                    if stream.read(len(sample)) != sample:
+                        return self._untrusted_locked(rec)  # 已确认区域被改写
+                except OSError:
+                    return False
+            if size == rec["offset"]:
+                return False
+            start = rec["offset"]
+            try:
+                raw = stream.read(min(TICK_BYTES, size - start))
+            except OSError:
+                return False
         if not raw:
-            return
+            return False
         rec["offset"] = start + len(raw)
-        data = raw
-        if skipped:
-            # 从文件中间读起会切在多字节字符上（UTF-8 的续字节当 GBK 解就是满屏乱码）：
-            # 丢掉开头不完整的一行。换行不会出现在 UTF-8 / GBK 的多字节字符里，行首一定是字符边界
-            nl = raw.find(b"\n")
-            data = raw[nl + 1:] if nl >= 0 else raw
-        if not data:
-            return
-        rec["bytes"] += len(data)
-        text = self._decode_locked(rec, data)
+        rec["sample"] = (rec["sample"] + raw)[-_BOUNDARY_BYTES:]
+        rec["bytes"] += len(raw)
+        text = self._decode_locked(rec, raw)
         if text is None:
-            # 换了编码：从头重读一遍（记录已归零，不会再触发换编码；仍解不出按 replace 解）
+            # 换了编码：从头重读一遍（记录已归零，不会再触发换编码）
             self._reset_reader(rec)
             self._advance_locked(rec, final)
-            return
+            return True
+        rec["revision"] += 1
         self._append_locked(rec, text)
+        return True
+
+    @staticmethod
+    def _untrusted_locked(rec):
+        # 证据链断了：不再读这个文件，只保留已安全发布的文本
+        rec["mask"] = None
+        rec["esc"] = ""
+        rec["revision"] += 1
+        return False
 
     @staticmethod
     def _reset_reader(rec):
         rec.update(offset=0, text="", esc="", bytes=0, lines=0,
-                   decoder=_new_decoder(rec["encoding"]), errors="strict")
+                   decoder=_new_decoder(rec["encoding"]), errors="strict",
+                   mask=StreamMask(), sample=b"", ascii=True,
+                   revision=rec["revision"] + 1)
 
     def _decode_locked(self, rec, data):
         """把新读到的字节交给任务的解码器，返回解出的文本；要求调用方换编码重读时返回 None。
@@ -306,8 +339,7 @@ class ToolTaskTracker:
             # 出错位置之前的字节都已严格解出。e.object 是解码器实际拿到的整段
             # （含上一片末尾没解完的尾巴），所以前缀要按它的下标切
             valid_prefix = bytes(e.object or b"")[:e.start]
-        if (rec["encoding"] == "utf-8" and rec["text"].isascii()
-                and valid_prefix.isascii()):
+        if rec["encoding"] == "utf-8" and rec["ascii"] and valid_prefix.isascii():
             rec["encoding"] = "gb18030"
             return None
         # 出错后解码器还留着上一片末尾没解完的字节：一并交给新的解码器
@@ -318,23 +350,22 @@ class ToolTaskTracker:
 
     @staticmethod
     def _append_locked(rec, text):
-        """把解出的文本并进累计末尾：去转义序列、数行数、裁到 TAIL_CHARS。"""
+        """解出的文本先去转义序列，再经流式打码，最后才裁到 TAIL_CHARS 末尾。"""
         text = ANSI_RE.sub("", rec["esc"] + text)
         rec["esc"] = ""
         tail = ANSI_PARTIAL_RE.search(text)
         if tail and len(text) - tail.start() <= _ANSI_HOLD_MAX:
             rec["esc"], text = text[tail.start():], text[:tail.start()]
-        rec["text"] = (rec["text"] + text)[-TAIL_CHARS:]
+        rec["ascii"] = rec["ascii"] and text.isascii()
+        # 行数按原始输出计：隐藏的私钥/候选主体也算进度，不受打码影响
         rec["lines"] += text.count("\n")
+        if text:
+            ToolTaskTracker._append_visible_locked(rec, rec["mask"].feed(text))
 
-    def _flush_locked(self, rec):
-        """结束：把转义缓冲与解码器里没解完的尾巴按替换字符补进文本。"""
-        pending, _ = rec["decoder"].getstate()
-        leftover = rec["esc"] + pending.decode(rec["encoding"], errors="replace")
-        rec["esc"] = ""
-        if leftover:
-            rec["text"] = (rec["text"] + leftover)[-TAIL_CHARS:]
-            rec["lines"] += leftover.count("\n")
+    @staticmethod
+    def _append_visible_locked(rec, shown):
+        if shown:
+            rec["text"] = (rec["text"] + shown)[-TAIL_CHARS:]
 
     @staticmethod
     def _event(rec, done=False, status=""):
@@ -343,4 +374,5 @@ class ToolTaskTracker:
                 "input": dict(rec["input"]), "description": rec["description"],
                 "background": rec["background"], "text": rec["text"],
                 "bytes": rec["bytes"], "lines": rec["lines"],
+                "generation": rec["generation"], "revision": rec["revision"],
                 "done": done, "status": status}

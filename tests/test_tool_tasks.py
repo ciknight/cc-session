@@ -70,14 +70,54 @@ class ToolTaskTrackerTests(unittest.TestCase):
         self.assertEqual([(e["text"], e["done"], e["status"]) for e in self.outputs()[-1:]],
                          [("line 1\n", True, "failed")])
 
-    def test_shrunk_file_is_read_from_the_start(self):
+    def test_truncation_does_not_expose_an_unknown_private_key_tail(self):
         self.start()
-        self.output("t-1.output", b"old-1\nold-2\n")
+        payload = b"SYNTHETIC_PRIVATE_BODY"
+        self.output("t-1.output", b"old\n-----BEGIN OPENSSH PRIVATE KEY-----\n" + payload)
         self.tracker.poll()
-        (self.folder / "t-1.output").write_bytes(b"new\n")
+        first = self.tracker.snapshot()[0]
+        self.assertNotIn(payload.decode(), first["text"])
+        (self.folder / "t-1.output").write_bytes(payload + b"\n")
         self.tracker.poll()
-        last = self.outputs()[-1]
-        self.assertEqual((last["text"], last["bytes"], last["lines"]), ("new\n", 4, 1))
+        last = self.tracker.snapshot()[0]
+        self.assertNotIn(payload.decode(), last["text"])
+        self.assertEqual(last["generation"], first["generation"])
+        self.assertGreater(last["revision"], first["revision"])
+        self.assertEqual(last, self.outputs()[-1])
+        self.assertTrue(self.tracker.finish("t-1"))
+        self.assertGreater(self.outputs()[-1]["revision"], last["revision"])
+        self.assertNotIn(payload.decode(), self.outputs()[-1]["text"])
+
+    def test_different_open_file_is_never_read_at_old_offset(self):
+        self.start()
+        self.output("t-1.output", b"safe\n")
+        self.tracker.poll()
+        original = self.tracker.snapshot()[0]
+        path = self.folder / "t-1.output"
+        replacement = self.folder / "replacement"
+        replacement.write_bytes(b"safe\nSYNTHETIC_PRIVATE_BODY\n")
+        replacement.replace(path)
+        self.tracker.poll()
+        current = self.tracker.snapshot()[0]
+        self.assertNotIn("SYNTHETIC_PRIVATE_BODY", current["text"])
+        self.assertGreater(current["revision"], original["revision"])
+
+    def test_changed_read_boundary_is_rejected_even_if_same_file_grows(self):
+        self.start()
+        self.output("t-1.output", b"plain\n")
+        self.tracker.poll()
+        (self.folder / "t-1.output").write_bytes(b"other\nSYNTHETIC_PRIVATE_BODY\n")
+        self.tracker.poll()
+        self.assertNotIn("SYNTHETIC_PRIVATE_BODY", self.tracker.snapshot()[0]["text"])
+
+    def test_same_task_id_next_registration_has_a_different_generation(self):
+        self.start()
+        first = self.tracker.snapshot()[0]
+        self.tracker.finish(first["task_id"])
+        self.start()
+        next_task = self.tracker.snapshot()[0]
+        self.assertGreater(next_task["generation"], first["generation"])
+        self.assertEqual(next_task["task_id"], first["task_id"])
 
     def test_parallel_tasks_are_tracked_separately(self):
         self.start("t-1", "toolu_1")
@@ -111,59 +151,57 @@ class ToolTaskTrackerTests(unittest.TestCase):
         self.assertEqual([(e["task_id"], e["text"]) for e in self.outputs()],
                          [("t-1", "first\n"), ("t-1", "first\n"), ("t-2", "second\n")])
 
-    def test_tail_is_capped_and_fast_output_skips_ahead(self):
+    def test_tail_is_capped_after_masking_and_backlog_is_read_in_order(self):
         self.start()
-        self.output("t-1.output", b"x" * 5000 + b"\n")
+        self.output("t-1.output", b"x" * 9000 + b"\n")
         self.tracker.poll()
-        self.output("t-1.output", b"y" * 5000 + b"\n")
-        self.tracker.poll()
-        last = self.outputs()[-1]
-        self.assertEqual(len(last["text"]), tool_tasks.TAIL_CHARS)
-        self.assertTrue(last["text"].endswith("y" * 5000 + "\n"))
-        self.assertEqual(last["bytes"], 10002)
-        self.output("t-1.output", b"z" * tool_tasks.TICK_BYTES + b"cut\n" + b"tail\n")
-        self.tracker.poll()          # 一次读不完：跳到末尾，只保留最后一段
-        last = self.outputs()[-1]
-        self.assertTrue(last["text"].endswith("tail\n"))     # 跳到的位置在半行上：丢到行首
-        self.assertEqual(last["bytes"], 10002 + 5)
-        self.assertEqual(len(last["text"]), tool_tasks.TAIL_CHARS)
-
-    def test_skip_read_drops_stale_decoder_state(self):
-        # 第一轮只读到半个多字节字符；随后落后超过 TICK_BYTES 触发跳读。旧解码器里留着的
-        # 半个字符属于被跳过的那一段：带着它解，出错后会把后面的 UTF-8 全按 GBK 解成乱码
-        self.start()
-        self.output("t-1.output", b"head\n\xe4")
-        self.tracker.poll()
-        self.output("t-1.output", b"x\n" * 600000 + "结论：完成\n".encode())
-        self.tracker.poll()
-        self.tracker.finish("t-1")
-        self.assertTrue(self.outputs()[-1]["text"].endswith("结论：完成\n"))
-        self.assertNotIn("�", self.outputs()[-1]["text"])
-
-    def test_skip_read_keeps_the_detected_encoding_and_error_mode(self):
-        # 已判为 gb18030、出错模式已是 replace 的任务：跳读换的新解码器保持两者
-        self.start()
-        self.output("t-1.output", "中文输出\n".encode("gb18030") + b"\xffok\n")
-        self.tracker.poll()
-        rec = self.tracker.tasks["t-1"]
-        self.assertEqual((rec["encoding"], rec["errors"]), ("gb18030", "replace"))
-        self.output("t-1.output",
-                    b"x\n" * 600000 + "结论：完成\n".encode("gb18030") + b"\xff\n")
-        self.tracker.poll()
-        self.assertEqual((rec["encoding"], rec["errors"]), ("gb18030", "replace"))
-        self.assertEqual(rec["decoder"].errors, "replace")
-        self.assertTrue(self.outputs()[-1]["text"].endswith("结论：完成\n�\n"))
-
-    def test_skip_read_drops_a_partial_escape_sequence(self):
-        # 第一轮末尾是半截转义序列（扣在 esc 里等后续字节）；跳读后它属于被跳过的那一段，
-        # 不能拿去拼新读到的文本——否则新文本的第一个字符会被当成转义序列的结尾吃掉
+        self.assertEqual(len(self.outputs()[-1]["text"]), tool_tasks.TAIL_CHARS)
+        payload = b"DEFGHIJKLMNOPQRSTUVWXYZ0123456789" * 5
+        newer = b"-----BEGIN OPENSSH PRIVATE KEY-----\n" + payload + b"\n"
+        newer += b"-----END OPENSSH PRIVATE KEY-----\ntail\n"
+        self.output("t-1.output", newer)
         with unittest.mock.patch.object(tool_tasks, "TICK_BYTES", 64):
-            self.start()
-            self.output("t-1.output", b"head\n\x1b[")
+            for consumed in range(64, len(newer) + 64, 64):
+                self.tracker.poll()
+                latest = self.tracker.snapshot()[0]
+                self.assertNotIn(payload[:12].decode(), latest["text"])
+                self.assertEqual(latest["bytes"], 9001 + min(consumed, len(newer)))
+        self.assertEqual(latest["lines"], 5)
+        self.assertTrue(latest["text"].endswith("<redacted-private-key>\ntail\n"))
+        self.assertTrue(all(payload[:12].decode() not in e["text"] for e in self.outputs()))
+
+    def test_token_across_ansi_and_decode_boundaries_is_never_published(self):
+        self.start()
+        chunks = [b"head\n\xe4", b"\xb8\xad sk-a\x1b[", b"32mnt-",
+                  b"SYNTHETIC012345678901234567", b"\x1b[0m\ntail\n"]
+        for chunk in chunks:
+            self.output("t-1.output", chunk)
             self.tracker.poll()
-            self.output("t-1.output", b"x\n" * 40 + b"tail\n")
-            self.tracker.poll()
-        self.assertTrue(self.outputs()[-1]["text"].endswith("x\n" * 29 + "tail\n"))
+            text = self.tracker.snapshot()[0]["text"]
+            self.assertNotIn("sk-a", text)
+            self.assertNotIn("SYNTHETIC", text)
+        self.tracker.finish("t-1")
+        self.assertEqual(self.outputs()[-1]["text"], "head\n中 <redacted-token>\ntail\n")
+        self.assertEqual(self.outputs()[-1]["bytes"], sum(map(len, chunks)))
+        self.assertTrue(all("sk-a" not in e["text"] for e in self.outputs()))
+
+    def test_decoding_error_never_releases_pending_or_future_unknown_text(self):
+        self.start()
+        self.output("t-1.output", "中文\n-----BEGIN OPENSSH PRIVATE KEY-----\n".encode())
+        self.tracker.poll()
+        self.output("t-1.output", b"\xffSYNTHETIC_PRIVATE_BODY\n")
+        self.tracker.poll()
+        self.output("t-1.output", b"MORE_SYNTHETIC_PRIVATE_BODY\n")
+        self.tracker.finish("t-1")
+        self.assertTrue(all("SYNTHETIC_PRIVATE_BODY" not in e["text"] for e in self.outputs()))
+
+    def test_finish_does_not_flush_unterminated_osc_payload(self):
+        self.start()
+        self.output("t-1.output", b"head\n\x1b]0;SYNTHETIC_OSC_PAYLOAD")
+        self.tracker.finish("t-1")
+        self.assertIn("head\n", self.outputs()[-1]["text"])
+        self.assertNotIn("SYNTHETIC_OSC_PAYLOAD", self.outputs()[-1]["text"])
+        self.assertNotIn("\x1b", self.outputs()[-1]["text"])
 
     def test_late_poll_does_not_revive_a_finished_task(self):
         self.start()

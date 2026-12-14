@@ -1,8 +1,12 @@
+import hashlib
+import io
 import json
 import unittest
+from unittest.mock import patch
 
 import monitor
-from claude_sessions.transcript import _parse_message_chunk, classify_user_line
+from claude_sessions import config
+from claude_sessions.transcript import _parse_message_chunk, classify_user_line, read_tool_result
 
 
 def line(obj):
@@ -32,6 +36,87 @@ class UserLineClassifyTests(unittest.TestCase):
 
 
 class ParseMessageTests(unittest.TestCase):
+    def test_visible_history_masks_before_clip_and_never_exports_signatures(self):
+        token = "ghp_" + "T" * 36
+        private = "-----BEGIN OPENSSH PRIVATE KEY-----\nSYNTHETICPAYLOAD\n-----END OPENSSH PRIVATE KEY-----"
+        fixtures = [
+            ("user", {}, token + " 后文", "text", "<redacted-token> 后文"),
+            ("assistant", {}, [{"type": "thinking", "thinking": private + "\n正常思考",
+                               "signature": token}, {"type": "redacted_thinking", "data": token}],
+             "thinking", "<redacted-private-key>\n正常思考"),
+            ("user", {"isCompactSummary": True}, "摘要 " + token, "compact_summary", "摘要 <redacted-token>"),
+            ("user", {"isMeta": True, "sourceToolUseID": token}, "备注 " + token,
+             "tool_note", "备注 <redacted-token>"),
+            ("user", {}, "<local-command-stdout>输出 " + token + "</local-command-stdout>",
+             "command_output", "输出 <redacted-token>"),
+        ]
+        for role, flags, content, part_type, expected in fixtures:
+            with self.subTest(part_type=part_type):
+                parsed = monitor.parse_msg_line(line({"type": role, "message": {"content": content}, **flags}))
+                part, = parsed["parts"]
+                self.assertEqual((part["type"], part["text"]), (part_type, expected))
+                self.assertNotIn("signature", part)
+                if part_type == "tool_note":
+                    self.assertEqual(part["tool_use_id"], token)  # 对账字段不按正文处理
+        result = monitor.parse_msg_line(line({"type": "assistant", "message": {"content": token + " 尾"}}),
+                                        clip_len=20)
+        self.assertEqual(result["parts"][0]["text"], "<redacted-token> 尾")
+
+    def test_tool_input_masks_complete_values_and_suppresses_unsafe_paths(self):
+        token = "ghp_" + "T" * 36
+        command = "x" * 475 + " " + token + " 完成"
+        # 让候选跨过 input_data、旧 input 以及 summary 的首个裁剪边界。
+        rec = {"type": "assistant", "message": {"content": [{"type": "tool_use",
+               "id": token, "name": "Bash", "input": {"command": command,
+               "file_path": "/tmp/" + token + "/a.txt",
+               "plan": "o" * 150 + " " + token}}]}}
+        part = monitor.parse_msg_line(line(rec))["parts"][0]
+        self.assertEqual(part["tool_use_id"], token)
+        self.assertEqual(part["input_data"]["command"], "x" * 475 + " <redacted-token> 完成")
+        self.assertNotIn("file_path", part["input_data"])
+        self.assertNotIn("ghp_", part["input"])
+        self.assertIn("<redacted-token>", part["input"])
+
+    def test_tool_result_preview_and_full_reference_use_same_mask(self):
+        token = "ghp_" + "T" * 36
+        use = {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t", "name": "Bash"}]}}
+        ret = {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t",
+               "content": "fallback"}]}, "toolUseResult": {"stdout": "x" * 19 + " " + token + " 还有后文",
+               "filePath": "/tmp/" + token + "/a.txt"}}
+        first, second = line(use).encode(), line(ret).encode()
+        raw = first + b"\n" + second + b"\n"
+        with patch.object(config, "TOOL_RESULT_PREVIEW_CHARS", 30):
+            messages, tail = _parse_message_chunk(raw, {})
+            part = messages[0]["parts"][0]["result"]
+            self.assertEqual(tail, b"")
+            self.assertNotIn("file_path", part)
+            self.assertNotIn("ghp_", part["text"])
+            self.assertTrue(part["truncated"])
+            ref = f"{len(first) + 1}-0-{hashlib.sha256(second).hexdigest()}"
+            self.assertEqual(part["full_ref"], ref)
+            self.assertEqual(read_tool_result(None, ref, source=io.BytesIO(raw)),
+                             "x" * 19 + " <redacted-token> 还有后文")
+            self.assertIsNone(read_tool_result(None, ref, source=io.BytesIO(raw.replace(b"fallback", b"changed!"))))
+
+    def test_structured_diff_preserves_prefixes_but_hides_uncertain_pem(self):
+        token = "ghp_" + "T" * 36
+        def result(lines):
+            rec = {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t"}]},
+                   "toolUseResult": {"structuredPatch": [{"oldStart": 4, "newStart": 4, "lines": lines}]}}
+            return monitor.parse_msg_line(line(rec))["parts"][0]
+        known = result(["-" + token, "+normal", "+-----BEGIN PRIVATE KEY-----",
+                        "+SYNTHETICPEMPAYLOAD", "+-----END PRIVATE KEY-----", " context"])
+        self.assertIn("-<redacted-token>\n+normal", known["text"])
+        self.assertIn("\n+<redacted-private-key>", known["text"])
+        self.assertTrue(known["text"].endswith("\n context"))
+        self.assertNotIn("SYNTHETICPEMPAYLOAD", known["text"])
+        for lines in (["+-----BEGIN PRIVATE KEY-----", "+SYNTHETICPEMPAYLOAD"],
+                      ["+SYNTHETICPEMPAYLOAD", "+-----END PRIVATE KEY-----"]):
+            uncertain = result(lines)
+            self.assertEqual(uncertain["stats"], {"added": 2, "removed": 0})
+            self.assertNotIn("SYNTHETICPEMPAYLOAD", uncertain["text"])
+            self.assertNotIn("PRIVATE KEY-----", uncertain["text"])
+
     def test_long_conversation_parts_keep_full_text(self):
         text = "原文🌟" * 10000 + "最后一行"
         for role, block, extra, expected in [

@@ -15,6 +15,22 @@ uv run monitor.py --port 9000 --stale 600
 uv run monitor.py --webhook http://localhost:3000/hook
 ```
 
+打开看板，选择项目后点工具栏「密钥检查」即可只读检查该项目已登记的主会话（含归档、归并的子目录
+和 worktree）以及其子代理。报告只列会话、物理 JSONL 行号、类型和次数，不附原值；身份唯一时可以
+打开对应会话的只读视图：会逐行核验当前转录归属，不与普通会话共用消息缓存，不能安全复核或转录
+超过 32 MiB 时不打开。检查至多使用 20 秒软预算、128 MiB 读取量、100,000 行读取、10,000 个登记或目录条目
+及 200 条报告；超限、文件变化或归属不明时标明部分完成。只用内置检测规则，不读取用户凭据配置。
+轮询读到新完整记录并命中时，侧栏项目显示「发现疑似密钥」（内存标记，服务重启清空）。看板展示
+默认打码：会话列表/详情、消息与工具结果、实时流式文本/思考/工具参数、命令实时输出、审批预览、
+提问选项、作业摘要与错误都在服务端发出前替换为 `<redacted-token>` / `<redacted-private-key>`
+（预览无法安全生成时只允许拒绝/跳过）；原始转录、实际发送给模型的内容和审批回写的
+`updatedInput` 保持原样，webhook 事件也不做全面打码。图片、附件和任意项目文件不做 OCR 或解码
+搜索；通用文件预览拒绝直接读取 `CLAUDE_DIR` 内部记录、命令输出根与标准 `~/.cc-switch` 配置，
+这不是对宿主机文件接口的访问控制，也不保证找出已复制到工作目录的副本。**本版本不写转录**
+（`SECRET_TRANSCRIPT_WRITES = False`）：Windows 上虽能阻止并发追加，但无法保证原子替换时目标名称
+仍指向刚确认的文件。不提供命令、全量入口或替换；已发出的副本（浏览器、通知、日志、备份）无法
+追回，实际泄露的凭据需在签发处撤销或轮换。
+
 - 依赖管理用 [uv](https://docs.astral.sh/uv/)：`uv add <pkg>` 添加依赖，改完 `pyproject.toml` 后 `uv lock`。
 - 无测试框架、无 lint 配置；直接依赖 Jinja2 与 psutil（系统面板采样），其余为标准库。
 - 单元测试：`PYTHONPATH=. uv run python -m unittest discover -s tests -p 'test_*.py' -v`；
@@ -30,11 +46,14 @@ uv run monitor.py --webhook http://localhost:3000/hook
 
 - `core.py` — `Monitor`：会话注册表、轮询扫描、远程消息/队列、审批协调、事件分发（协调中枢）、
   用量汇总入口（`usage_report`）
-- `usage_history.py` — 已清理转录的用量历史与三张汇总表，锁序 `history_lock → mon.lock`
+- `usage_history.py` — 已清理转录的用量历史与三张汇总表（按 SID 去重与在线对账），锁序 `history_lock → mon.lock`
 - `hosted.py` — `Hosted`：常驻 claude 进程（stream-json 双向）
 - `session.py` — `Session`：单个转录的累计状态与列表/详情投影
 - `transcript.py` — 转录行解析（`parse_msg_line` 等对话消息提取）
-- `http_api.py` — `make_handler`：REST/SSE/hook 回调/静态资源
+- `secret_rules.py` — 内置检测规则（PEM/OpenSSH 私钥与已知 token 格式），离线检查与展示共用；
+  `secret_display.py` — 展示打码（`mask_text` / `mask_clip` / 流式 `StreamMask`，失败关闭）；
+  `secret_browser.py` — 浏览器事件投影（`browser_event`：打码展示字段、去机器用 `tool_input`）；
+  `secret_report.py` — 项目级只读检查；`http_api.py` — `make_handler`：REST/SSE/hook 回调/静态资源
 - `interactions.py` — `Interaction` 与审批预览；`system.py` — 系统采样、电源与推迟睡眠；
   `orphans.py` — 托管残留进程观察；`commands.py` — slash 命令扫描；
   `turn_ledger.py` — 正在执行的托管回合登记表（原子写、宽松加载）；
@@ -65,6 +84,15 @@ uv run monitor.py --webhook http://localhost:3000/hook
    写入并保留旧条目，避免大 base64 行反复编码落盘。单行解析异常只记录并跳过，
    不能让整批从同一位置反复回放。每 `config.LIVENESS_SCAN_SECONDS` 秒读取
    `CLAUDE_DIR/sessions/<pid>.json`，用 PID 存活校验外部 CLI 是否仍在运行（见「状态机」）。
+   运行期间可经 `POST /sessions/reload` 安排一次对账：扫描线程在下一轮 `scan_once` 开头
+   只登记/stat 全部路径（不解析正文），强制移除转录已不在原路径的会话（忽略 30 秒宽限与
+   项目目录存在性，保留 `cli_live`、托管存活、`busy`、`starting_sids`、正在脱敏和正在解析的
+   会话），清理其扫描/消息缓存并广播 transient `sessions_reloaded`；正文仍按上述额度回填。
+   登记时从文件头补出 `cwd`，避免列表短暂按存储目录名归组。创建时间早于服务启动的文件、
+   以及重载登记的新/换代会话，首次回填静默历史事件。登记遍历不完整
+   （新路径暂时读不到）时本轮保留待清理会话、不归档并标 `partial`；`_retire_missing` 也会
+   避开“本轮枚举到但没能登记的同 SID 路径”，避免新路径恢复前把旧用量归档（已登记的同 SID
+   路径不算，同一 SID 出现在多个项目目录是既有情况）。
 2. **行解析**（`handle_line`）：逐行 JSON 解析，更新 `Session` 的 cwd/git 分支/模型/token 用量
    （含按"本地日期|模型"累计的用量桶）/工具统计/任务清单/状态等。事件经 `emit` 分发给 SSE 订阅者和可选 webhook
    （webhook 走单 worker 有界队列，容量 1000，满时丢弃新事件并限频记日志）；
@@ -116,7 +144,10 @@ uv run monitor.py --webhook http://localhost:3000/hook
    仅托管支持，会话级不持久化）。`POST /sessions/<id>/resume` 重新托管没跑完的托管回合并发
    续跑提示（同会话 5 分钟内最多 3 次；404 会话不存在、409 没有被打断的回合或还有进程开着它、
    400 目录不可用），`POST /sessions/<id>/dismiss-interrupted` 忽略它；两者与其他执行类写接口
-   一样要求 JSON 内容类型。
+   一样要求 JSON 内容类型。`POST /sessions/reload` 异步安排重载：`projects` 根不是目录或
+   扫描线程未运行时返回 503，重复请求合并返回 202 `{"queued": true, "pending": bool}`；
+   完成后通过 SSE transient `sessions_reloaded`（`{added, removed, kept, partial, total}`）
+   通知，前端 header「↻ 重载」按钮据此刷新列表。
    `GET /projects/starred` 读取项目星标（含 `revision`），`POST /projects/starred`（body
    `{"cwd": 项目路径, "starred": bool}`）切换星标并广播 `projects_starred_changed`（transient，
    带全量列表与 `revision`），全局 SSE 快照带 `starred_projects` + `starred_revision`；
@@ -230,6 +261,20 @@ uv run monitor.py --webhook http://localhost:3000/hook
 - **模型投影**：`Session.model` 表示最近一条真实回复的模型（跳过 `<synthetic>`）；
   列表/详情的 `active_model` 表示当前实际生效的模型（托管 `process_model` 优先，
   其次用户保存的选择，最后回退 `model`），网页展示用它，切换模型后立即反映。
+- **展示打码**：`secret_display` 在服务端生成展示值——批量文本用 `mask_text`/`mask_clip`
+  （先按完整原文识别再裁剪，占位符整个保留），实时流用 `StreamMask`（已知前缀立即出占位并吞掉
+  候选主体；私钥从 BEGIN 遮到同标签 END；`feed` 只发确定的“安全前缀”，`finish` 不原样放出未判定
+  尾巴，扫描失败或超上限整值换成 `HIDDEN_TEXT`）。接入点都在“真实输出被裁剪/摘要前”：转录解析
+  （正文、思考、压缩摘要、工具参数白名单、diff 的 PEM 配对、工具结果与全文）、`handle_line` 的
+  标题/首末消息/任务/子代理/API 错误、作业摘要与结果、托管 `stream_text`/思考/工具预览、
+  `tool_tasks` 的命令输出（解码与去 ANSI 之后、`TAIL_CHARS` 裁剪之前）、`stderr_tail` 与审批/提问
+  预览。`Monitor.emit` 给 SSE 与 `sess.recent` 放 `secret_browser.browser_event` 投影，webhook 仍收
+  原始事件；交互卡的浏览器版本去掉 `tool_input`、问题/选项按序号作答（`answers_indexed`），
+  服务端从仍待处理的原题还原答案；预览 `unavailable` 时只能拒绝/跳过。`util.api_error_fields`/
+  `result_error_text` 提供 `text_transform`，在分类/拼接完成、首次裁剪前接入。扫描缓存恢复时把
+  旧条目里的展示字段再洗一遍（旧缓存是打码前写入的）；`message.id`、`tool_use_id`、分页与用量
+  统计不受占位符影响。前端用版本对账流式文本/预览/命令输出（`revision`，工具输出另加
+  `generation`），较新但更短/为空的帧能覆盖旧显示；本地发送回显不再显示或逐字比对原草稿。
 - **双时钟**：`last_input_ts` 只由真实用户输入推进（排除 tool_result、isMeta、
   origin/promptSource 注入、中断标记），`last_event_ts` 是最后一条带时间戳的转录事件；
   列表按 `last_input_ts` 排序、回退 `last_event_ts`。
@@ -264,7 +309,12 @@ uv run monitor.py --webhook http://localhost:3000/hook
   首轮扫描结束后，或运行期间文件持续消失 30 秒后，将被清理会话的桶并进 `claude-sessions/usage-history.json`
   （v2 保留每路径贡献，恢复时用在线值替代，再归档时替换贡献；旧 v1 无法精确对账时保留原汇总并提示，历史不可读时拒绝覆盖）
   （按路径去重、原子写入、失败留待下次启动、按在线会话相同的项目归并规则），项目目录整个
-  不在的不算清理（盘没挂上时文件还会回来）。历史文件另记 `projects`（并入过的会话的项目根）：
+  不在的不算清理（盘没挂上时文件还会回来）。归档时从路径还原 SID：同一 SID 已在其它路径
+  在线的旧条目跳过，同 SID 的多份死转录只归档 `last_event_ts` 最新一份，历史里同一 SID
+  最多一条；重载与每次启动都会用 `reconcile_online` 扣掉旧版本留下的“SID 已在新路径在线”
+  条目，避免移动或重启后与在线用量双计。`GET /usage/stats` 的在线表按 SID 去重（取
+  `last_event_ts` 最新的一份，与 `unique_sessions` 一致），但会冲抵**所有**在线路径的
+  归档贡献，复制目录不再让用量翻倍。历史文件另记 `projects`（并入过的会话的项目根）：
   归并映射用「在线会话 ∪ 本批全部条目 ∪ 历史里记下的项目根」整批只算一次，祖先与子目录里的会话
   一起被清理、或祖先先被清理时仍落在同一行；在线表不变（祖先先被清理时，还在线的子目录会话
   暂时单独成行）。

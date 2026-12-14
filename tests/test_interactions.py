@@ -322,6 +322,67 @@ class InteractionTests(unittest.TestCase):
         self.assertTrue(self.wait_for(lambda: self.mon.jobs[job]["status"] == "done"))
         self.assertEqual(self.mon.jobs[job]["result"], "decision:allow")
 
+    def test_choice_answered_by_option_index_maps_back_to_original_label(self):
+        host, job = self.start_host("ask")
+        self.assertTrue(self.wait_for(lambda: self.mon.pending_interactions("fake-session")))
+        pending = self.mon.pending_interactions("fake-session")[0]
+        self.assertTrue(pending["answers_indexed"])
+        inter = self.mon.interactions[pending["id"]]
+        code, resp = self.mon.respond_interaction(
+            pending["id"], {"behavior": "allow", "answers_indexed": [{"options": [1]}]})
+        self.assertEqual(code, 200)
+        self.assertNotIn("tool_input", resp)
+        self.assertEqual(inter.answers, {"Q1": "B"})
+        self.assertTrue(self.wait_for(lambda: self.mon.jobs[job]["status"] == "done"))
+        self.assertEqual(self.mon.jobs[job]["result"], "decision:allow")
+
+    def test_choice_free_text_answer_uses_original_question_key(self):
+        host, job = self.start_host("ask")
+        self.assertTrue(self.wait_for(lambda: self.mon.pending_interactions("fake-session")))
+        pending = self.mon.pending_interactions("fake-session")[0]
+        inter = self.mon.interactions[pending["id"]]
+        code, _ = self.mon.respond_interaction(
+            pending["id"], {"behavior": "allow",
+                            "answers_indexed": [{"free": "  自定义  "}]})
+        self.assertEqual(code, 200)
+        self.assertEqual(inter.answers, {"Q1": "自定义"})
+
+    def test_choice_index_answers_reject_bad_input_without_resolving(self):
+        host, job = self.start_host("ask")
+        self.assertTrue(self.wait_for(lambda: self.mon.pending_interactions("fake-session")))
+        pending = self.mon.pending_interactions("fake-session")[0]
+        for payload in (
+                [{"options": [5]}],          # 序号越界
+                [{"options": [0, 1]}],       # 单选题给了两个
+                [],                          # 数量与问题不一致
+                [{"options": []}]):          # 没选也没填
+            code, _ = self.mon.respond_interaction(
+                pending["id"], {"behavior": "allow", "answers_indexed": payload})
+            self.assertEqual(code, 400, payload)
+        self.assertEqual(self.mon.interactions[pending["id"]].state, "pending")
+
+    def test_masked_placeholder_cannot_be_used_as_legacy_answer_key(self):
+        from claude_sessions.interactions import Interaction
+
+        value = "ghp_" + "U" * 36
+        question = {"question": "密钥 " + value,
+                    "options": [{"label": value}]}
+        inter = Interaction("i-placeholder", None, {
+            "tool_name": "AskUserQuestion",
+            "input": {"questions": [question]}}, session_id="fake-session",
+            kind="choice", questions=[question])
+        self.mon.interactions[inter.id] = inter
+        code, _ = self.mon.respond_interaction(
+            inter.id, {"behavior": "allow",
+                       "answers": {"密钥 <redacted-token>": value}})
+        self.assertEqual(code, 400)
+        self.assertEqual(inter.state, "pending")
+        # 序号作答仍可把原选项值交回协议
+        code, _ = self.mon.respond_interaction(
+            inter.id, {"behavior": "allow", "answers_indexed": [{"options": [0]}]})
+        self.assertEqual(code, 200)
+        self.assertEqual(inter.answers, {question["question"]: value})
+
     def test_exit_plan_mode_is_plan_kind(self):
         host, job = self.start_host("plan")
         self.assertTrue(self.wait_for(lambda: self.mon.pending_interactions("fake-session")))

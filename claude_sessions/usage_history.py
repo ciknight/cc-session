@@ -16,6 +16,16 @@ from . import config, usage, util
 _LEGACY_WARNING = "旧版用量历史只有汇总，转录恢复或追加后无法精确对账，已保留原汇总。"
 
 
+def _path_sid(key):
+    """从转录路径还原 session id；子代理路径还原为 <parent>::agent-<suffix>。"""
+    path = Path(key)
+    if path.parent.name == "subagents":
+        stem = path.stem
+        suffix = stem[6:] if stem.startswith("agent-") else stem
+        return f"{path.parent.parent.name}::agent-{suffix}"
+    return path.stem
+
+
 def _empty():
     return {"merged": set(), "projects": set(), "rows": {}, "files": {}}
 
@@ -148,7 +158,11 @@ def _save(path, history, signature):
 
 
 def archive_dead_usage(mon, dead):
-    """失败返回 False，调用方保留扫描缓存供重试。写前必须重新验证磁盘上的历史。"""
+    """失败返回 False，调用方保留扫描缓存供重试。写前必须重新验证磁盘上的历史。
+
+    同一 SID 仍在其它路径在线（文件被移动）或同一路径已恢复时跳过，不与在线用量
+    重复；同一 SID 的多份死转录只归档 last_event_ts 最新的一份。
+    """
     with mon.history_lock:
         mon._usage_history = None
         history = load_usage_history(mon)
@@ -158,16 +172,34 @@ def archive_dead_usage(mon, dead):
         merged, known = set(history["merged"]), set(history["projects"])
         files = history["files"].copy()
         rows = {k: list(v) for k, v in history["rows"].items()}
-        roots = {}
+        # 待清理的 key 必须排除，否则死条目会把自己算成“在线”，永远不归档。
+        dead_keys = set(dead)
+        with mon.lock:
+            online_paths = {str(s.path) for s in mon.sessions.values()
+                            if not s.is_subagent and str(s.path) not in dead_keys}
+            online_sids = {}
+            for s in mon.sessions.values():
+                if not s.is_subagent and str(s.path) not in dead_keys:
+                    online_sids.setdefault(s.id, set()).add(str(s.path))
+        groups = {}
         for key, entry in dead.items():
             if key in merged and key not in files:
                 continue    # v1 只知道已经并过，不能再叠加一次
             if Path(key).parent.name == "subagents":
                 merged.add(key)  # 子代理自己的缓存条目不并桶，已在父转录中
                 continue
+            if Path(key).exists() or key in online_paths:
+                continue    # 同一路径已恢复：在线用量优先
+            if _path_sid(key) in online_sids:
+                continue    # 同一 SID 已在其它路径在线（移动场景）
             state = entry.get("session") if isinstance(entry, dict) else None
             if not isinstance(state, dict):
                 return False
+            groups.setdefault(_path_sid(key), []).append((key, state))
+        # 同一 SID 只归档最近事件的一条；相同时间取路径字符串最大的一条，结果稳定。
+        roots = {}
+        for items in groups.values():
+            key, state = max(items, key=lambda item: (item[1].get("last_event_ts") or 0, item[0]))
             cwd = state.get("cwd")
             root = util.project_root(cwd) if isinstance(cwd, str) and cwd else None
             if root:
@@ -184,6 +216,12 @@ def archive_dead_usage(mon, dead):
                                 usage.AgentUsage.from_list(state.get("agent_usage")))
             current = {"offset": entry.get("offset", 0), "tail_sha256": entry.get("tail_sha256", ""),
                        "rows": part}
+            # 同一 SID 在历史里最多留一条：先扣掉其它路径的旧贡献。
+            sid = _path_sid(key)
+            for other in [p for p in files if p != key and _path_sid(p) == sid]:
+                _subtract(rows, files[other]["rows"])
+                files.pop(other)
+                merged.discard(other)
             if key in files:
                 if current == files[key]:
                     continue
@@ -204,6 +242,45 @@ def archive_dead_usage(mon, dead):
         return True
 
 
+def reconcile_online(mon):
+    """清理历史里 SID 已在新路径在线的旧归档条目；成功（含无变化）返回 True。"""
+    with mon.history_lock:
+        mon._usage_history = None
+        history = load_usage_history(mon)
+        if "error" in history:
+            util.safe_log(f"[usage] 用量历史对账失败: 不能读取原文件，拒绝覆盖: {history['error']}", flush=True)
+            return False
+        merged = set(history["merged"])
+        files = history["files"].copy()
+        rows = {k: list(v) for k, v in history["rows"].items()}
+        with mon.lock:
+            online_sids = {}
+            for s in mon.sessions.values():
+                if not s.is_subagent:
+                    online_sids.setdefault(s.id, set()).add(str(s.path))
+        changed = False
+        for key in list(files):
+            if Path(key).parent.name == "subagents":
+                continue
+            paths = online_sids.get(_path_sid(key))
+            if not paths or key in paths:
+                continue    # 未在线，或同一路径在线：由 usage_report 的在线值替换历史
+            _subtract(rows, files[key]["rows"])
+            files.pop(key)
+            merged.discard(key)
+            changed = True
+        if not changed:
+            return True
+        try:
+            _save(mon._usage_history_path(), {"merged": merged, "projects": set(history["projects"]),
+                                              "rows": rows, "files": files}, history.get("signature"))
+        except (OSError, ValueError, TypeError) as exc:
+            util.safe_log(f"[usage] 用量历史对账失败: {exc}", flush=True)
+            return False
+        mon._usage_history = None
+        return True
+
+
 def usage_report(mon, days=None):
     """按天、模型、项目汇总；已恢复的转录只取在线用量，不再叠加历史。"""
     now = util.now_ts()
@@ -213,9 +290,18 @@ def usage_report(mon, days=None):
         history = load_usage_history(mon)
         with mon.lock:
             pmap = mon.project_map()
+            online = [sess for sess in mon.sessions.values() if not sess.is_subagent]
+            online_paths = [str(sess.path) for sess in online]
+            # 同一 SID 可能出现在多个项目目录：在线表按 unique_sessions 的口径
+            # 只取最近活跃的一份，避免复制目录后用量翻倍。
+            best = {}
+            for sess in online:
+                cur = best.get(sess.id)
+                if cur is None or sess.last_event_ts > cur.last_event_ts:
+                    best[sess.id] = sess
             targets = [(sess, str(mon.project_of(sess, pmap) or util.project_root(sess.cwd)
                                   or sess.path.parent.name))
-                       for sess in mon.sessions.values() if not sess.is_subagent]
+                       for sess in best.values()]
     tables = {"day": {}, "model": {}, "project": {}}
     first_day = None
 
@@ -231,10 +317,12 @@ def usage_report(mon, days=None):
 
     pending = 0
     historical = history["rows"].copy()
-    for sess, project in targets:
-        archived = history["files"].get(str(sess.path))
+    # 所有在线路径的归档贡献都要冲抵；在线行本身只按去重后的 targets 计一次。
+    for path in online_paths:
+        archived = history["files"].get(path)
         if archived is not None:
             _subtract(historical, archived["rows"])
+    for sess, project in targets:
         with sess.usage_lock:
             rows = _bucket_rows(project, sess.usage_buckets, sess.agent_usage)
             if sess.usage_v != config.USAGE_VERSION or sess.agent_pending \

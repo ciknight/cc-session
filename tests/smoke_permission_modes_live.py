@@ -159,8 +159,11 @@ def main():
             return 2
         inter = pending[0]
         print(f"[smoke] 收到计划审批: tool={inter['tool_name']} preview={inter['preview'].get('kind')}")
-        # 规划模式下命令行会把计划写进 ~/.claude/plans/，结束时一并删掉
-        plan_file = (inter.get("tool_input") or {}).get("planFilePath")
+        # 规划模式下命令行会把计划写进 ~/.claude/plans/，结束时一并删掉。
+        # pending_interactions 现在只回浏览器投影（不含 tool_input），
+        # 冒烟脚本从内部交互对象取原控制数据。
+        raw = mon.interactions.get(inter["id"])
+        plan_file = (getattr(raw, "tool_input", None) or {}).get("planFilePath")
         if plan_file:
             plan_files.append(plan_file)
         code, body = mon.respond_interaction(inter["id"], {"behavior": "allow"})
