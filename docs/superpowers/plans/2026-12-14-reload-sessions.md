@@ -1102,7 +1102,8 @@ Expected: 退出码 0。不要提交。
   未运行时 503；重复请求合并（`pending` 表示此前是否已在排队）。
 - 重载流程：扫描线程在下一轮 `scan_once` 开头做只登记/stat 对账，强制移除转录
   已不在原路径的会话（忽略 30 秒宽限与项目目录存在性），保留 `scan_baseline` /
-  `cli_live` / 托管存活 / `busy` / `starting_sids` 会话。
+  `cli_live` / 托管存活 / `busy` / `starting_sids` / 正在脱敏的会话。登记时从文件头
+  补出 `cwd`，避免短暂按存储目录名归组。
 - 历史行静默：创建时间早于服务启动的文件与重载登记的新/换代会话首次回填不发事件；
   后续追加正常发。
 - 用量归档：`archive_dead_usage` 按 SID 跳过仍在其它路径在线的旧条目，同一 SID
@@ -1112,8 +1113,10 @@ Expected: 退出码 0。不要提交。
 - 缓存：重载结束前同步写 `scan-cache.json`；清理无活动请求的消息缓存。
 - 事件：transient `sessions_reloaded`，data `{added, removed, kept, partial, total}`；
   前端 header「↻ 重载」按钮，完成后刷新列表。
-- 遗留限制：实际项目工作目录改名不会重写转录 `cwd`；同一 SID 的多份**在线**转录
-  （复制而非移动）仍按现有口径分别计入 `/usage`，不在本次修复范围。
+- 遗留限制：实际项目工作目录改名不会重写转录 `cwd`。
+- `/usage` 在线表按 SID 去重（最近活跃一份，与 `unique_sessions` 一致），并冲抵
+  **所有**在线路径的归档贡献；登记遍历会从文件头补出 `cwd`，避免短暂按存储目录名
+  归组。
 
 - [ ] **Step 2: 运行全部 Python 测试**
 
@@ -1184,14 +1187,24 @@ Expected: 全部 PASS。
 ## 集中验证结果
 
 - `PYTHONPATH=. uv run python -m unittest discover -s tests -p 'test_*.py'`：
-  **754 tests OK**。
+  **757 tests OK**。
 - `node --test tests/test_frontend_controls.js`：**255 pass / 0 fail**。
 - 隔离 `CLAUDE_CONFIG_DIR` + 真实扫描线程/HTTP 端到端：把
   `projects/p1/<sid>.jsonl` 移到 `projects/p2/` 并删除 `p1`，`POST /sessions/reload`
-  返回 202；旧条目消失、新条目在线、`/usage/stats` 的 input 合计仍为 7（只计一份）。
+  返回 202；旧条目消失、新条目在线且 `cwd` 从文件头补出、`/usage/stats` 的 input
+  合计仍为 7（只计一份）。
 - 集中测试阶段修复：`_retire_missing` 的 `present_sids` 只统计**未登记**路径，避免
   同一 SID 出现在多个项目目录的既有情形被误保留（`test_pruned_parent_remembers...`）。
 - 审查阶段补修：`run()` 在 `scan_once` 失败且 reload pending 时不再 `continue`，
   而是正常等待一个间隔（`scan_failed` 守卫），避免目录暂时不可读时空转热循环；
   新增 `test_run_throttles_failed_scan_with_pending_reload`。
-- 审查阶段补测：前端“重载后当前会话消失退回项目列表”；前端用例总数 255。
+- 审查阶段补修：register-only 时从文件头（≤64 KiB、≤8 行）补出 `cwd`，消除重载后
+  短暂按存储目录名归组；新增 `test_register_only_primes_cwd_from_header`。
+- 审查阶段补修：`usage_report` 在线表按 SID 去重（最近活跃一份，与
+  `unique_sessions` 一致），并冲抵所有在线路径的归档贡献；新增
+  `test_usage_report_dedupes_same_sid_online_copies`。
+- 审查阶段补修：`secret_rewriting` 中的会话在 `_force_retire` / `_retire_missing`
+  中保留；扩展运行中保护测试。
+- 审查阶段补修：前端 `finishReload` 在 `loading` 时最多等待三个刷新间隔再取列表。
+- 审查阶段补测：transient `sessions_reloaded` 不进 webhook、不进 `recent`；前端
+  “重载后当前会话消失退回项目列表”。
