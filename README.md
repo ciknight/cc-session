@@ -37,7 +37,7 @@ Claude Code is great at running tasks. Once several sessions are active, keeping
 | **Rich conversation view** | Markdown responses, user messages, images, tool results, diffs, task lists, and subagent activity in a readable chat interface. |
 | **Persistent hosted sessions** | A long-running `stream-json` Claude process with streaming text, image attachments, queued follow-ups, model selection, effort controls, and interruption. |
 | **Flexible approvals** | Choose browser-based approval, Claude CLI permission handling, or automatic approval per hosted session. |
-| **Fast on large histories** | Incremental JSONL parsing, persistent scan caching, lazy subagent loading, and paginated message windows. |
+| **Fast on large histories** | Incremental JSONL parsing, persistent scan caching, multi-process backfill on cold start, lazy subagent loading, and paginated message windows. |
 | **Self-contained frontend** | Local frontend assets with no external CDN required; the backend uses Python, Jinja2, and psutil. |
 | **Browser notifications** | Alerts for new replies, pending approvals, and failures while the tab is hidden, with short-turn filtering and an unread count in the tab title. |
 | **System panel** | Host CPU and memory, optional sleep/timed sleep/restart, keep-awake while sessions work (Windows), and orphaned-process cleanup. |

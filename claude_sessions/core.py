@@ -27,7 +27,7 @@ from session_preferences import (_atomic_json_dump, APPROVAL_MODES, ApprovalPref
                                  model_args, validate_effort, validate_model)
 from cc_switch import CCSwitch
 
-from . import config, liveness, secret_processes, system, usage, usage_history, util
+from . import backfill, config, liveness, secret_processes, system, usage, usage_history, util
 from .secret_browser import browser_event
 from .secret_display import mask_text
 from .secret_pending import PendingSecrets
@@ -157,6 +157,12 @@ class Monitor:
         self.scan_cache_entries = {}
         self.cache_dirty = False
         self.last_cache_save = 0.0
+        # 冷回填的子进程池：按需启动，只处理需要整份重读的静音历史
+        self.backfill_pool = backfill.BackfillPool()
+        self.remote_started_at = None    # 本批并行回填的开始时刻；一批结束打一行日志
+        self.remote_finished = 0
+        # 轮询线程开始运行的时刻（单调时钟）；None 表示还没开始，子代理首读不交给子进程
+        self.started_monotonic = None
         # 旧扫描缓存的用量重算：没有 usage_v 的条目恢复后登记一个任务，由单条守护
         # 线程按登记顺序把缓存 offset 之前的用量重算一遍再并回会话；
         # 独立子代理转录的首读（任务带 "agent" 标签）共用这条线程和队列；
@@ -2067,6 +2073,11 @@ class Monitor:
         if register_only:
             # 只登记本轮对账需要的身份/offset：正文留给正常轮询分批解析。
             return created
+        if sess.remote_pending:
+            # 正文在子进程里解析：结果交回之前不读这个文件
+            return created
+        if self._dispatch_remote(sess, path, sid, parent_id, is_subagent, stamp, size):
+            return created
         offset = sess.offset
         buffered = len(sess.buf)
         unchanged = size == offset and b"\n" not in sess.buf
@@ -2110,24 +2121,7 @@ class Monitor:
         # 网页请求与审批仍能及时读到（略旧但完整的）累计状态。
         # 单行异常必须隔离：否则该行会让整个文件每轮从同一位置反复回放，
         # 已应用的状态被重复累计
-        parsed = offset - buffered
-        try:
-            for ln in lines:
-                start = parsed
-                parsed += len(ln) + 1
-                if not ln.strip():
-                    continue
-                self.replay.active = parsed <= sess.replay_until
-                self.replay.secret_line = ((start, ln)
-                                           if parsed > sess.secret_replay_until else None)
-                try:
-                    self.handle_line(sess, ln.decode("utf-8", "replace"))
-                except Exception as e:
-                    util.safe_log(f"[scan] 解析转录行失败 ({self._secret_label(sid)}:{parsed}): "
-                                  f"{type(e).__name__}")
-        finally:
-            self.replay.active = False
-            self.replay.secret_line = None
+        self._parse_lines(sess, lines, offset - buffered)
         with self.lock:
             sess.offset = offset + len(chunk)
             sess.buf = pending_buf
@@ -2142,6 +2136,157 @@ class Monitor:
         # 父转录本轮有新增：子代理转录跟读一次
         self._follow_agent_usage(sess, path, force=True)
         return created
+
+    def _parse_lines(self, sess, lines, start):
+        """解析一批完整行；start 是第一行在文件里的字节位置。
+
+        回填水位之前的行不推送事件，检测水位之前的行不做密钥检测（两个水位都由
+        调用方事先设在会话上）。轮询线程与冷回填的子进程共用这一段。
+        """
+        parsed = start
+        try:
+            for ln in lines:
+                begin = parsed
+                parsed += len(ln) + 1
+                if not ln.strip():
+                    continue
+                self.replay.active = parsed <= sess.replay_until
+                self.replay.secret_line = ((begin, ln)
+                                           if parsed > sess.secret_replay_until else None)
+                try:
+                    self.handle_line(sess, ln.decode("utf-8", "replace"))
+                except Exception as e:
+                    util.safe_log(f"[scan] 解析转录行失败 ({self._secret_label(sess.id)}:{parsed}): "
+                                  f"{type(e).__name__}")
+        finally:
+            self.replay.active = False
+            self.replay.secret_line = None
+
+    def _dispatch_remote(self, sess, path, sid, parent_id, is_subagent, stamp, size):
+        """需要整份重读的静音历史交给子进程解析；返回 True 表示本轮到此为止。
+
+        只派发还没读过、整份都在回填与检测水位之内的主转录：子进程按登记时的
+        长度解析，期间追加的字节和之后的轮询仍走上面的实时规则。子代理转录是
+        用户点名才加载的，量小，不绕进程池。
+        """
+        pool = self.backfill_pool
+        if (pool is None or sess.is_subagent or sess.remote_tried or sess.offset or sess.buf
+                or size < config.BACKFILL_MIN_BYTES
+                or sess.replay_until < size or sess.secret_replay_until < size):
+            return False
+        sess.remote_pending = True
+        sess.remote_tried = True
+        sess.backfilling = True
+        if sess.cwd is None:
+            # 列表先能按项目归组，不必等统计回来
+            sess.cwd = self._header_cwd(path)
+        identity = [stamp[0], stamp[1]]
+        with self.lock:
+            if self.remote_started_at is None:
+                self.remote_started_at = util.now_ts()
+        submitted = pool.submit(
+            backfill.parse_transcript, (str(path), sid, parent_id, is_subagent, size, identity),
+            lambda result: self._finish_remote(sess, path, sid, parent_id, is_subagent,
+                                               stamp, result))
+        if not submitted:
+            sess.remote_pending = False
+            sess.backfilling = False
+        return submitted
+
+    def _finish_remote(self, sess, path, sid, parent_id, is_subagent, stamp, result):
+        """子进程解析完毕（收集线程）：核对文件身份后，把结果当作缓存命中登记。
+
+        解析期间文件被替换、截短或已不在时，登记立即作废并按“只登记”重新登记，
+        正文留给下一轮（会话不会从列表里消失）。子进程失败时解除占位，轮询线程
+        从头部按原来的方式分批解析；服务关闭或进程池被中断时不记失败日志。
+        """
+        key = str(path)
+        interrupted = backfill.is_interruption(result) \
+            or bool(getattr(self.backfill_pool, "closed", False))
+        fresh = None
+        if isinstance(result, dict):
+            # 子进程交回的状态不合格时按失败处理，不能让会话一直占着位置
+            try:
+                fresh = self._remote_session(sess, path, sid, parent_id, is_subagent,
+                                             stamp, result)
+            except Exception as e:
+                result = e
+        with self.scan_locks_guard:
+            scan_lock = self.scan_locks.setdefault(key, threading.Lock())
+        reregister = False
+        with scan_lock:
+            with self.lock:
+                current = self.sessions.get(key) is sess
+                if fresh is not None and current:
+                    with sess.usage_lock:
+                        fresh.agent_usage = sess.agent_usage
+                        fresh.agent_pending = sess.agent_pending
+                        fresh.agent_checked_at = sess.agent_checked_at
+                    self.sessions[key] = fresh
+                elif isinstance(result, BaseException):
+                    if current:
+                        sess.remote_pending = False      # 退回逐轮解析
+                elif current:
+                    del self.sessions[key]               # 已换代或已不在
+                    reregister = True
+                if current:
+                    self.cache_dirty = True
+                self._note_remote_finished_locked(applied=fresh is not None and current,
+                                                  quiet=interrupted)
+            if fresh is not None and current:
+                # 回填结束后看一次子代理目录，它们的用量首读也交给进程池；
+                # 与轮询线程一样在父转录的扫描锁内做
+                self._follow_agent_usage(fresh, path, force=True)
+        if reregister:
+            # 立即重新登记：回填与检测水位按新文件计算，不留“会话不在”的空档
+            self._scan_path(path, sid, parent_id, is_subagent, register_only=True)
+        elif isinstance(result, BaseException) and not interrupted:
+            util.safe_log(f"[backfill] 并行解析失败，改由轮询线程解析 "
+                          f"({self._secret_label(sid)}): {type(result).__name__}", flush=True)
+
+    @staticmethod
+    def _remote_session(sess, path, sid, parent_id, is_subagent, stamp, result):
+        """按子进程交回的状态生成新会话；文件已换代或已不在时返回 None。
+
+        stamp 是派发时的 (设备号, 文件号, 修改时间, 长度)。长度没变而修改时间变了，
+        说明文件被原地改写过（文件号不变），同样按换代处理。
+        """
+        try:
+            now = path.stat()
+        except OSError:
+            return None
+        if ((now.st_dev, now.st_ino) != stamp[:2] or now.st_size < result["offset"]
+                or (now.st_size == stamp[3] and now.st_mtime_ns != stamp[2])):
+            return None
+        fresh = Monitor._new_session(sid, path, parent_id, is_subagent)
+        fresh.restore_cache(result["state"])
+        fresh.offset = result["offset"]
+        fresh.buf = result["buf"]
+        fresh.tail_sample = result["tail"]
+        fresh.file_stamp = (now.st_dev, now.st_ino, now.st_mtime_ns, now.st_size)
+        fresh.replay_until = sess.replay_until
+        fresh.secret_replay_until = sess.secret_replay_until
+        fresh.cli_live, fresh.seen_live = sess.cli_live, sess.seen_live
+        fresh.recent = sess.recent
+        fresh.backfilling = now.st_size > fresh.offset or b"\n" in fresh.buf
+        return fresh
+
+    def _note_remote_finished_locked(self, applied, quiet):
+        """一批并行回填全部交回后打一行用时；调用方持有 mon.lock。
+
+        只数真正登记上的；被取消或进程池被中断的那批不打汇总。
+        """
+        if applied:
+            self.remote_finished += 1
+        if any(s.remote_pending for s in self.sessions.values()) or self.remote_started_at is None:
+            return
+        started = self.remote_started_at
+        finished = self.remote_finished
+        self.remote_started_at = None
+        self.remote_finished = 0
+        if finished and not quiet:
+            util.safe_log(f"[backfill] 并行回填 {finished} 份转录，"
+                          f"用时 {util.now_ts() - started:.1f} 秒", flush=True)
 
     def request_reload(self):
         """安排一次重载：只排队并唤醒扫描线程，返回 (HTTP 状态码, 响应体)。"""
@@ -2779,7 +2924,19 @@ class Monitor:
         """登记一份子代理转录的首读：名字进 agent_pending，由后台线程从头读完。
 
         old 是要被替换掉的旧状态（没有桶、等着整份重读的那份）；首读时为 None。
+
+        服务刚启动、缓存缺失时这里有成千份子代理转录要读：这段时间内的首读交给
+        冷回填的子进程池；其余时候（以及没有进程池时）由后台线程从头读完。
         """
+        pool = self.backfill_pool
+        if old is None and pool is not None and self._agent_pool_active():
+            with sess.usage_lock:
+                sess.agent_pending.add(name)
+            if pool.submit(backfill.scan_agent, (str(path), name),
+                           lambda result: self._finish_remote_agent(sess, path, name, result)):
+                return
+            with sess.usage_lock:
+                sess.agent_pending.discard(name)
         with sess.usage_lock:
             sess.agent_pending.add(name)
         job = ("agent", sess, path, name, old)
@@ -2788,6 +2945,53 @@ class Monitor:
             return
         self.usage_recount_queue.put(job)
         self._start_usage_recount_thread()
+
+    def _agent_pool_active(self):
+        """子代理转录的首读是否交给子进程：轮询线程已开始运行、启动后的
+        BACKFILL_AGENT_WINDOW_SECONDS 之内，且不是测试用的同步模式。"""
+        if self.usage_recount_inline or self.started_monotonic is None:
+            return False
+        return time.monotonic() - self.started_monotonic < config.BACKFILL_AGENT_WINDOW_SECONDS
+
+    def _finish_remote_agent(self, sess, path, name, result):
+        """子进程读完一份子代理转录（收集线程）：核对文件身份后并回父会话。
+
+        读失败时与后台线程一样把名字留在 agent_pending（重启后会重来）；读完
+        发现文件已换代时丢掉结果，下一次看子代理目录时重新登记。
+        """
+        state = None
+        if backfill.is_interruption(result) or getattr(self.backfill_pool, "closed", False):
+            # 服务关闭或进程池被中断：不记失败；名字退回未登记，下次看目录时重来
+            with sess.usage_lock:
+                sess.agent_pending.discard(name)
+                sess.agent_checked_at = 0.0
+            return
+        replaced = False
+        if isinstance(result, tuple) and len(result) == 2 and isinstance(result[0], list):
+            row, end = result
+            try:
+                stamp = path.stat()
+            except OSError:
+                stamp = None
+            # 落盘形式有文件号时（9 个元素）核对；子进程没取到文件号的直接采信
+            identity = row[-1] if len(row) == 9 else [stamp.st_dev, stamp.st_ino] if stamp \
+                else None
+            if stamp is not None and identity == [stamp.st_dev, stamp.st_ino]:
+                state = usage.AgentUsage.from_list([row]).get(name)
+                if state is not None:
+                    state.pos = end
+            else:
+                replaced = True
+        if state is not None:
+            self._apply_agent_backfill(("agent", sess, path, name, None), state)
+        elif replaced:
+            # 读完发现文件已不在或换了：丢掉结果，下一次看子代理目录时重新登记
+            with sess.usage_lock:
+                sess.agent_pending.discard(name)
+                sess.agent_checked_at = 0.0
+        else:
+            # 读失败：与后台线程一样，名字留在 agent_pending，本次运行不再重试
+            util.safe_log(f"[usage] 子代理用量统计失败 ({path})", flush=True)
 
     def _run_agent_backfill(self, job):
         """从头读完一份子代理转录并并回父会话（首读，或给没有桶的旧状态补桶）。
@@ -2914,6 +3118,7 @@ class Monitor:
 
     def run(self, interval):
         self.scan_thread = threading.current_thread()
+        self.started_monotonic = time.monotonic()
         scan_failed = False
         try:
             while not self.shutdown_event.is_set():
@@ -2962,4 +3167,6 @@ class Monitor:
                     self.awake_held = False
                 except (OSError, system.SystemInfoUnavailable):
                     pass
+            # 正在并行回填的子进程不必做完：结束它们，未完成的转录留给下次启动
+            self.backfill_pool.close()
             self.maybe_save_cache(force=True)

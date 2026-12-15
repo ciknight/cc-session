@@ -86,6 +86,11 @@ class Session:
         self.replay_until = 0        # 初始文件末尾；仅该字节位置之前的完整行是历史
         self.secret_replay_until = 0 # 检测水位独立于事件静音，按文件创建时间确定
         self.backfilling = False     # 回填未追平时不判断中断或销账
+        # 正文已交给子进程并行回填、结果还没回来（仅内存态，不随缓存落盘）：
+        # 期间轮询线程不读这个文件
+        self.remote_pending = False
+        # 已经派发过一次：失败后不再派发，由轮询线程解析（避免坏文件每轮重试）
+        self.remote_tried = False
         self.recent = deque(maxlen=50)
         self.tail_sample = b""        # 文件末尾 4 KiB，用于校验扫描缓存没有过期
 

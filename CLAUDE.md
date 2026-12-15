@@ -65,7 +65,7 @@ uv run monitor.py --webhook http://localhost:3000/hook
 
 **可替换依赖约定**：`config` 常量、`system` 电源/采样函数、`util.now_ts` 时钟一律以
 模块属性访问（`config.X` / `system.X` / `util.now_ts()`），测试 patch 对应模块属性即全局生效；
-其余纯函数自由 from import。根级另有扫描缓存 `scan_cache.py` + 会话偏好
+其余纯函数自由 from import。根级另有扫描缓存 `scan_cache.py` + 冷回填的子进程池 `claude_sessions/backfill.py` + 会话偏好
 `session_preferences.py` + cc-switch 适配 `cc_switch.py` + Jinja 模板 `templates/index.html` +
 独立文件预览页 `templates/preview.html` +
 本地前端依赖 `static/marked.min.js`、`static/purify.min.js`（不依赖外网 CDN）。
@@ -221,6 +221,21 @@ uv run monitor.py --webhook http://localhost:3000/hook
 - **扫描缓存**：`scan_cache.py` 把每个转录的 offset、末尾 4 KiB 校验值和累计 Session 状态存到
   `CLAUDE_DIR/claude-sessions/scan-cache.json`；重启时校验一致就只读追加字节，截断/重写/缓存损坏
   时回退全量解析。默认只缓存主会话，开启 `--scan-subagents` 时降低落盘频率。
+- **冷回填并行化**（`backfill.py`）：缓存缺失或失效、要整份重读的主转录（不足
+  `config.BACKFILL_MIN_BYTES` 的除外）在登记后交给子进程池解析，而不是由轮询线程每轮读
+  4 MiB：子进程跑的是同一套逐行解析（`Monitor._parse_lines` → `handle_line`），交回的
+  `{offset, buf, tail, state}` 与缓存条目同形，主进程核对文件身份后按“缓存命中”登记。
+  只派发**静音的历史**——整份文件都在 `replay_until` 与 `secret_replay_until` 之内（文件早于
+  服务启动），并按登记时的长度解析，之后追加的字节仍由轮询线程按实时规则处理（事件、密钥
+  检测都不漏）。派发期间 `Session.remote_pending` 为真（仅内存态），轮询线程跳过该文件、
+  不判中断；落盘的是解析前的空状态。交回时文件已被替换/截短/不在则撤销登记、下一轮重新
+  登记；子进程失败则 `remote_tried` 让该会话退回逐轮解析，不重复派发。子进程数为
+  `config.BACKFILL_WORKERS`（None 按逻辑处理器数自动，至多 8 个；0 关闭），进程池按需启动、
+  闲置 `BACKFILL_IDLE_SECONDS` 后关闭，子进程崩溃后 `BACKFILL_RETRY_SECONDS` 内不派发，
+  优先级低于正常（不与用户手头的工作争抢）；服务关闭时直接结束正在解析的子进程。
+  子代理转录的用量首读在轮询线程开始运行后的 `BACKFILL_AGENT_WINDOW_SECONDS` 内也走进程池
+  （`_agent_pool_active`；缓存缺失时成批要读），其余时候仍由后台线程读完；
+  `usage_recount_inline` 同步模式下从不派发。一批交回后打印 `[backfill] 并行回填 N 份转录，用时 X 秒`。
 - **worktree 归并**（`project_root`）：`<proj>/.claude/worktrees/<name>` 视为属于 `<proj>`，
   看板按项目分组依赖此逻辑。
 - **状态机**：`working`（有活动且助手未完成回复）/ `idle`（`system/turn_duration`；

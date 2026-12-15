@@ -30,6 +30,18 @@ SCAN_MAX_BYTES_PER_TICK = 4 * 1024 * 1024
 # 超大 base64 行不应让每个缓存周期都把几十 MB 编码落盘
 SCAN_CACHE_BUF_LIMIT = 8 * 1024 * 1024
 
+# 冷回填（扫描缓存缺失或失效、要整份重读的转录）交给子进程并行解析：
+# BACKFILL_WORKERS 为子进程数，None 按逻辑处理器数自动（至多 8 个），0 关闭；
+# 不足 BACKFILL_MIN_BYTES 的转录仍由轮询线程直接解析（进程往返反而不划算）；
+# 进程池闲置 BACKFILL_IDLE_SECONDS 后关闭，子进程崩溃后 BACKFILL_RETRY_SECONDS 内不派发
+BACKFILL_WORKERS = None
+BACKFILL_MIN_BYTES = 256 * 1024
+BACKFILL_IDLE_SECONDS = 30.0
+BACKFILL_RETRY_SECONDS = 5.0
+# 子代理转录的用量首读只在服务启动后这段时间内交给子进程（缓存缺失时成批要读）；
+# 运行期间新出现的子代理转录只有一两份，仍由后台线程读完
+BACKFILL_AGENT_WINDOW_SECONDS = 120.0
+
 # 发布安全门槛，不接受环境变量、命令行或网页覆盖。Windows 原子改名仅按目标名称，
 # 不能同时持续禁止第三方改名并按预期文件身份提交；后台与网页版均只读，测试用假转录覆盖写入实现。
 SECRET_TRANSCRIPT_WRITES = False
