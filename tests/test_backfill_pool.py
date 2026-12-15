@@ -477,14 +477,19 @@ class BackfillPoolProcessTests(unittest.TestCase):
                 return real_wait(futures, return_when=return_when)
 
             with patch.object(backfill, "wait", flaky), patch.object(sys, "stdout", io.StringIO()):
-                pool.submit(_identity_of_process, (), lambda r: (results.append(r), done.set()))
-                self.assertTrue(done.wait(60))
+                # 收集线程出错时，任务的回调在它“还活着、但已经不再处理任务”的
+                # 瞬间被调用；此刻（在回调里）再提交的任务必须有人接收
+                def first(result):
+                    results.append(result)
+                    pool.submit(_identity_of_process, (), results.append)
+
+                pool.submit(_identity_of_process, (), first)
+                deadline = time.monotonic() + 60
+                while len(results) < 2 and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertEqual(len(results), 2, "收集线程出错后提交的任务没有人接收")
                 self.assertIsInstance(results[0], BaseException)   # 没完成的任务按失败交回
-                done.clear()
-                self.assertTrue(pool.submit(_identity_of_process, (),
-                                            lambda r: (results.append(r), done.set())))
-                self.assertTrue(done.wait(60))
-            self.assertNotIsInstance(results[1], BaseException)
+                self.assertNotIsInstance(results[1], BaseException)
         finally:
             pool.close()
 

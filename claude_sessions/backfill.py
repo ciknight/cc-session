@@ -221,22 +221,34 @@ class BackfillPool:
         """收集线程：把完成的任务交回调用方。
 
         线程无论怎样结束（闲置退出、服务关闭，或自身出错），都不会留下已派发却
-        没有交回的任务：没交回的任务按失败通知调用方，由它们退回原路径。
+        没有交回的任务：自身出错时，没交回的任务按失败通知调用方，由它们退回原路径。
         """
-        idle_since = None
+        failed = False
         try:
             self._collect_loop()
         except Exception as e:
+            failed = True
             _log(f"[backfill] 收集线程异常退出，未完成的转录改由轮询线程解析: {type(e).__name__}")
         finally:
-            with self.lock:
-                remaining = dict(self.pending)
-                self.pending.clear()
-            for callback in remaining.values():
-                try:
-                    callback(RuntimeError("backfill collector stopped"))
-                except Exception:
-                    pass
+            if failed:
+                with self.lock:
+                    self._release_collector_locked()
+                    remaining = dict(self.pending)
+                    self.pending.clear()
+                for callback in remaining.values():
+                    try:
+                        callback(RuntimeError("backfill collector stopped"))
+                    except Exception:
+                        pass
+
+    def _release_collector_locked(self):
+        """收集线程退出前调用（持有 lock）：先把自己从“当前收集线程”上摘掉。
+
+        摘掉之后提交的任务会启动新的收集线程；不摘的话，本线程“还活着但不再
+        处理任务”的最后一瞬里提交的任务就永远没人接收。
+        """
+        if self.thread is threading.current_thread():
+            self.thread = None
 
     def _collect_loop(self):
         idle_since = None
@@ -244,6 +256,7 @@ class BackfillPool:
             with self.lock:
                 pending = dict(self.pending)
                 if not pending and self.closed:
+                    self._release_collector_locked()
                     self._drop_executor()
                     return
             if not pending:
@@ -255,6 +268,7 @@ class BackfillPool:
                         if self.pending:
                             idle_since = None
                             continue
+                        self._release_collector_locked()
                         self._drop_executor()      # 闲置够了：关掉进程池，下次派发再启动
                         return
                 self.wake.wait(0.5)
