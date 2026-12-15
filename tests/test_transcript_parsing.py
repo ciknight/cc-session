@@ -6,7 +6,8 @@ from unittest.mock import patch
 
 import monitor
 from claude_sessions import config
-from claude_sessions.transcript import _parse_message_chunk, classify_user_line, read_tool_result
+from claude_sessions.transcript import (_parse_message_chunk, _parse_iso, classify_user_line,
+                                        read_tool_result)
 
 
 def line(obj):
@@ -302,6 +303,55 @@ class ParseMessageTests(unittest.TestCase):
         self.assertEqual(msg["parts"][0]["type"], "command")
         self.assertEqual(msg["parts"][0]["command"], "/model")
         self.assertEqual(msg["parts"][0]["args"], "deepseek-v4.1-flash")
+
+    def test_message_absorbed_mid_turn_is_a_user_message(self):
+        # 回合执行中追发的消息：CLI 只记一行 queued_command 附件，不写 user 行
+        def attachment(prompt, mode="prompt"):
+            return line({"type": "attachment", "timestamp": "2026-12-14T14:52:05.935Z",
+                         "attachment": {"type": "queued_command", "commandMode": mode,
+                                        "prompt": prompt, "origin": {"kind": "human"}}})
+        token = "ghp_" + "T" * 36
+        for prompt, expected in (("按照推荐来", "按照推荐来"), ("key " + token, "key <redacted-token>")):
+            with self.subTest(prompt=expected):
+                msg = monitor.parse_msg_line(attachment(prompt))
+                self.assertEqual(msg["role"], "user")
+                self.assertEqual(msg["ts"], _parse_iso("2026-12-14T14:52:05.935Z"))
+                self.assertEqual(msg["parts"], [{"type": "text", "text": expected}])
+
+        # 其余附件、后台任务通知、代理间消息不是用户消息
+        for skipped in (attachment("done", mode="task-notification"),
+                        attachment("<agent-message from=\"a\">hi</agent-message>"),
+                        attachment("<task-notification>\n<task-id>t</task-id></task-notification>"),
+                        attachment("   "),
+                        # 新版命令行给每条附件记来源：不是真人发来的即使标签不认识也不算
+                        line({"type": "attachment", "timestamp": "2026-12-14T14:52:05.935Z",
+                              "attachment": {"type": "queued_command", "commandMode": "prompt",
+                                             "prompt": "别的会话发来的", "origin": {"kind": "peer"}}}),
+                        line({"type": "attachment", "timestamp": "2026-12-14T14:52:05.935Z",
+                              "attachment": {"type": "hook_success", "hookName": "x"}}),
+                        line({"type": "attachment", "timestamp": "2026-12-14T14:52:05.935Z"})):
+            with self.subTest(skipped=skipped):
+                self.assertIsNone(monitor.parse_msg_line(skipped))
+
+    def test_absorbed_message_keeps_its_place_in_the_conversation(self):
+        # 附件行写在被吸收的位置：排在工具结果之后、模型回应之前
+        def user(content):
+            return {"type": "user", "timestamp": "2026-12-14T14:52:08.446Z",
+                    "message": {"role": "user", "content": content}}
+        absorbed = {"type": "attachment", "timestamp": "2026-12-14T14:52:05.935Z",
+                    "attachment": {"type": "queued_command", "commandMode": "prompt",
+                                   "prompt": "按照推荐来"}}
+        tool = {"type": "assistant", "timestamp": "2026-12-14T14:52:00Z",
+                "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Read", "input": {}}]}}
+        chunk = b"\n".join(line(obj).encode() for obj in (
+            tool, user([{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]),
+            absorbed,
+            {"type": "assistant", "timestamp": "2026-12-14T14:52:15Z",
+             "message": {"content": [{"type": "text", "text": "好"}]}})) + b"\n"
+        msgs, _ = _parse_message_chunk(chunk, {})
+        self.assertEqual([(m["role"], m["parts"][-1]["type"], m["parts"][-1].get("text", "ok"))
+                          for m in msgs], [("assistant", "tool", "ok"), ("user", "text", "按照推荐来"),
+                                           ("assistant", "text", "好")])
 
     def test_command_line_without_args(self):
         obj = {

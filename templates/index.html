@@ -3506,9 +3506,16 @@ function renderConvList(){
   const el = document.getElementById("conv");
   if(!el) return;
   renderBgStrip();
-  const echo = !view.secretCheck && pendingEcho[convState.id];
-  if(echo && !echoVisible(convState.msgs, echo)) delete pendingEcho[convState.id];
-  const echoOut = !view.secretCheck && pendingEcho[convState.id] ? echoHtml(pendingEcho[convState.id]) : "";
+  let echo = !view.secretCheck && pendingEcho[convState.id], echoChain = [];
+  if(echo && echoVisible(convState.msgs, echo)){
+    // 已落盘的链头摘掉，其余从旧到新全部显示：前一条不因后发一条就从对话里消失
+    const {chain, landed} = landedEchoes(convState.msgs, echo);
+    if(chain[landed]) chain[landed].previous = null;
+    echoChain = chain.slice(landed);
+  }else if(echo){
+    delete pendingEcho[convState.id];
+  }
+  const echoOut = echoChain.map(e => echoHtml(e, sendJobs[convState.id])).join("");
   // 聊天窗口顺序：旧消息在上、新消息和未落盘回显在下；加载更早的胶囊固定在顶部
   const groups = convGroups(convState.msgs);
   if(typeof el.insertBefore === "function" && el.querySelectorAll)
@@ -4307,19 +4314,27 @@ async function cancelQueueJob(sid, jobId){
 function reconcileJob(sid, job, expectedToken){
   const terminal = ["done", "failed", "cancelled"].includes(job.status);
   if(!terminal && !["running", "queued"].includes(job.status)) return;
-  if(job.status === "failed" || job.status === "cancelled") discardEchoPredecessor(sid, job.id);
+  if(terminal){
+    // 链上更早的回显跟着自己的任务收尾；它现在是对话里可见的气泡，摘掉后要立刻重画
+    if(discardEchoJob(sid, job.id) && sendJobs[sid]?.jobId !== job.id
+        && queueMatch(sid) && convState.id === sid) renderConvList();
+  }
   const latest = sendJobs[sid];
   if(!latest || latest.jobId !== job.id || expectedToken != null && latest.token !== expectedToken) return;
   // 同一个任务终态不可逆，旧快照/旧单 job 回包不能复活或改写它。
   if(["done", "failed", "cancelled"].includes(latest.status)) return;
   const token = latest.token;
   // 不复制 result/error 原文：服务端已打码，前端也不把不可信文本当展示数据
+  const statusChanged = latest.status !== job.status;
   Object.assign(latest, {status: job.status});
   if(job.status === "done" || job.status === "cancelled") latest.finishedAt = Date.now();
   if(terminal){
     if(job.status === "failed") markEchoFailed(sid, token);
-    else settleEcho(sid, token);
+    else settleEcho(sid, token, job.status === "done");
     latest.token = submissionToken = Math.max(submissionToken, Number(token) || 0) + 1;
+  }else if(statusChanged && queueMatch(sid) && convState.id === sid){
+    // 任务从排队变为处理中：气泡头跟着标注当前进度（终态由上面的收尾负责重画）
+    renderConvList();
   }
   updateSendSt(sid);
   // 到点重算一次状态，让“已完成/已取消”胶囊按时消失（平时没有刷新时也能收掉）
@@ -4329,11 +4344,21 @@ function reconcileJob(sid, job, expectedToken){
       SEND_DONE_HIDE_MS + 50);
   }
 }
-function discardEchoPredecessor(sid, jobId){
+function discardEchoJob(sid, jobId){
+  // 把已结束任务对应的回显从链上摘掉，返回是否有变化。最新这次提交自己的回显
+  // 由收尾逻辑处理（失败要标红留在原位），这里不动链头属于它的情况。
+  let changed = false;
+  while(pendingEcho[sid]?.jobId === jobId && sendJobs[sid]?.jobId !== jobId){
+    const head = pendingEcho[sid];
+    if(head.previous) pendingEcho[sid] = head.previous;
+    else delete pendingEcho[sid];
+    changed = true;
+  }
   for(let echo = pendingEcho[sid]; echo?.previous; ){
-    if(echo.previous.jobId === jobId) echo.previous = echo.previous.previous;
+    if(echo.previous.jobId === jobId){ echo.previous = echo.previous.previous; changed = true; }
     else echo = echo.previous;
   }
+  return changed;
 }
 function ownsSubmission(key, token){ return sendJobs[key]?.token === token; }
 function moveSubmission(source, target, token){
@@ -4391,32 +4416,46 @@ function sendJobText(id){
 function echoVisible(messages, echo){
   if(!echo || !messages || echo.token === undefined) return false;
   if(echo.failed) return true; // 失败回显是错误反馈，不由普通转录对账消费。
+  const {chain, landed} = landedEchoes(messages, echo);
+  return landed < chain.length;
+}
+function landedEchoes(messages, echo){
+  // 回显是一条链：链头是最新一条，previous 指向更早的。返回从旧到新的数组和
+  // 其中已在转录里出现的条数——命令行按顺序处理，落盘的总是最前面的一段。
   // 服务端只回打码后的正文，本机草稿不能拿来逐字比对：按提交水位找对应角色的
   // 第一条新消息即可。同一发送的身份（token）决定它何时退场。
-  const waiting = [];
-  for(let e = echo; e; e = e.previous) waiting.unshift(e);
-  const tail = Math.max(0, messages.length - Math.max(20, waiting.length));
-  let next = 0;
-  for(const e of waiting){
+  const chain = [];
+  for(let e = echo; e; e = e.previous) chain.unshift(e);
+  const tail = Math.max(0, messages.length - Math.max(20, chain.length));
+  let next = 0, landed = 0;
+  for(const e of chain){
+    if(e.failed) break;
     const first = e.after == null ? 0 : Math.max(0, e.after - (convState.start || 0));
-    let found = false;
+    let hit = -1;
     for(let i = Math.max(next, first, e.after == null ? tail : 0); i < messages.length; i++){
       const m = messages[i];
       const parts = m.parts || [];
       if(e.command ? parts.some(p => p.type === "command")
                    : m.role === "user" && parts.some(p => p.type === "text" || p.type === "image")){
-        found = true; next = i + 1; break;
+        hit = i; break;
       }
     }
-    if(!found) return true;
+    if(hit < 0) break;
+    next = hit + 1;
+    landed++;
   }
-  return false;
+  return {chain, landed};
 }
-function echoHtml(echo){
-  // 正文按服务端口径打码显示；本机草稿不含可信摘要时只显示固定状态
+function echoHtml(echo, job){
+  // 正文用服务端回包里打码后的文本：本机草稿不参与展示；回包没有正文时只显示固定状态
+  const status = job && job.jobId === echo.jobId ? job.status : "queued";
+  const state = echo.failed ? "发送失败" : status === "sending" ? "发送中…"
+    : status === "queued" ? "排队中" : "处理中";
+  const body = echo.failed ? '<div class="ubody mut">消息未送达</div>'
+    : echo.text == null ? '<div class="ubody mut">消息已提交，等待转录确认</div>'
+    : `<div class="ubody">${esc(echo.text)}</div>`;
   return `<div class="msg user pending${echo.failed ? " failed" : ""}">` +
-    `<div class="mhead">用户 · ${echo.failed ? "发送失败" : "发送中…"}</div>` +
-    `<div class="ubody mut">${echo.failed ? "消息未送达" : "消息已提交，等待转录确认"}</div>` +
+    `<div class="mhead">用户 · ${state}</div>` + body +
     (echo.images || []).map(image => imageHtml(image, image.name || "待发送图片")).join("") + `</div>`;
 }
 function markEchoFailed(key, token){
@@ -4428,12 +4467,16 @@ function markEchoFailed(key, token){
     if(queueMatch(key) && convState.id === key) renderConvList();
   }
 }
-function settleEcho(key, token){
+function settleEcho(key, token, earlierDone){
   // job 到达非 failed 终态时消息必已落盘：未对账的回显直接清除兜底
   // （超长命令被后端截断、对账永不命中的场景），避免永久停在“发送中…”
   const e = pendingEcho[key];
   if(e && e.token === token && !e.failed){
-    delete pendingEcho[key];
+    // 正常完成：命令行按顺序处理，更早的追发必然都已处理过，整条链一起清。
+    // 被取消的这条没被处理，更早的回显可能还在排队——只摘这一条（链头），
+    // 它们由自己的任务收尾或转录对账
+    if(earlierDone || !e.previous) delete pendingEcho[key];
+    else pendingEcho[key] = e.previous;
     if(queueMatch(key) && convState.id === key) renderConvList();
   }
 }
@@ -4607,6 +4650,7 @@ function bindNewBox(p){
       sendJobs[key] = {token, command: text.trim().startsWith("/"), jobId: j.job_id,
                           status: j.status || "queued"};
       echo.jobId = j.job_id;
+      if(typeof j.text === "string") echo.text = j.text;   // 服务端打码后的正文，同会话页回显
       clearSubmittedDraft(submitted);
       clearSubmittedImages(submittedImages);
       const deadline = Date.now() + SEND_POLL_TIMEOUT_MS;
@@ -4846,7 +4890,9 @@ function bindSendBox(id, d){
       clearSubmittedImages(submittedImages);
       sendJobs[id] = {token, jobId: j.job_id, status: j.status || "queued",
                         command: text.trim().startsWith("/")};
-      pendingEcho[id] = {...echo, jobId: j.job_id};
+      // 接收后的回显用服务端打码的正文；没有正文的回包（旧服务）仍只显示固定状态
+      pendingEcho[id] = {...echo, jobId: j.job_id,
+                         ...(typeof j.text === "string" ? {text: j.text} : {})};
       if(current()){
         // 202 与下一次详情之间也可立即追发，不能再启动第二个进程。
         if(useHost && j.hosted_id && !panel.execution.hosted){

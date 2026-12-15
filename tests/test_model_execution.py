@@ -533,6 +533,27 @@ class ExecutionTests(unittest.TestCase):
         self.assertNotIn('aW1hZ2U=', host.pending[0][1]['text'])
         host.status = 'exited'
 
+    def test_accepted_response_carries_masked_text_for_echo(self):
+        # 回包带服务端打码后的正文：网页在转录落盘前据此回显，本机草稿不参与展示
+        token = "ghp_" + "T" * 36
+        completed = subprocess.CompletedProcess([], 0, json.dumps({"result": "ok"}), "")
+        with patch.object(core.subprocess, "run", return_value=completed):
+            code, response = self.mon.send_message('existing', 'hello ' + token)
+            self.assertEqual(code, 202)
+            self.assertEqual(response['text'], 'hello <redacted-token>')
+            self.wait_done(response['job_id'])
+            code, response = self.mon.new_session(str(self.root), '看图 ' + token, images=[{
+                'media_type': 'image/png', 'data': 'aW1hZ2U='}])
+            self.assertEqual(code, 202)
+            self.assertEqual(response['text'], '看图 <redacted-token>')
+            self.wait_done(response['job_id'])
+        host, _ = self.start_host(text='first')
+        code, response = host.send('second ' + token)
+        self.assertEqual(code, 202)
+        self.assertEqual(response['text'], 'second <redacted-token>')
+        self.assertNotIn('aW1hZ2U=', json.dumps(response))
+        self.assertNotIn(token, json.dumps(response))
+
     def test_invalid_image_does_not_create_job(self):
         for image in ({'media_type': 'image/png', 'data': 'not base64!'},
                       {'media_type': [], 'data': 'aW1hZ2U='}):

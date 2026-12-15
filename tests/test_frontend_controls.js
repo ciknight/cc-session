@@ -1440,6 +1440,100 @@ test('发送 202 后 pendingEcho 记录并在完成后清除', async () => {
   assert.equal(b.run(`pendingEcho["sid"]`), undefined, "job 完成后回显应兜底清除");
 });
 
+test('回显：接收后显示服务端打码正文并按任务状态标注，不渲染本机草稿', async () => {
+  // 会话运行中追发：命令行已收下消息，但转录要等这一轮处理到它才有 user 行。
+  // 这段时间气泡显示服务端口径的正文，状态是排队/处理中，而不是停在“发送中”。
+  const raw = 'ghp_SYNTHETIC_TEST_SECRET 继续 <b>加粗</b> & 其它';
+  let gate, polls = 0;
+  const b = boot(async url => {
+    if(url === '/sessions/sid/message') return {ok:true, status:202, json:async()=>({
+      job_id:'j1', status:'queued', text:'<redacted-token> 继续 <b>加粗</b> & 其它'})};
+    if(url === '/jobs/j1'){ polls++; return new Promise(r => { gate = r; }); }
+    return response({});
+  });
+  b.context.setTimeout = callback => { callback(); return 1; };
+  b.run('load=()=>{}; view={session:"sid"}; curPanel={type:"conv",key:"sid"};'
+        + 'convState={id:"sid",msgs:[],start:0,cursor:0,total:0}; bindSendBox("sid", {})');
+  typeDraft(b, raw);
+  const sent = b.node('sendbtn').onclick();
+  for(let i = 0; i < 40; i++) await Promise.resolve();
+  assert.equal(polls, 1, '发送请求已接受，正在跟踪任务');
+  let html = b.node('conv').innerHTML;
+  assert.match(html, /<div class="ubody">&lt;redacted-token&gt; 继续 &lt;b&gt;加粗&lt;\/b&gt; &amp; 其它<\/div>/,
+    '气泡应原样显示服务端打码后的正文（HTML 转义）');
+  assert.match(html, /用户 · 排队中/);
+  for(const gone of [/SYNTHETIC_TEST_SECRET/, /<b>加粗/, /发送中/, /等待转录确认/])
+    assert.doesNotMatch(html, gone, String(gone));
+  // 命令行开始处理这条消息、转录行还没到：按处理中展示，正文不变
+  b.run('sendJobs.sid.status="running"; renderConvList()');
+  html = b.node('conv').innerHTML;
+  assert.match(html, /用户 · 处理中/);
+  assert.match(html, /&lt;redacted-token&gt; 继续/);
+  // 转录出现这条消息（回合中被吸收时是 queued_command 附件行）：回显退场
+  b.run('convState.msgs=[{role:"user",ts:2,parts:[{type:"text",text:"<redacted-token> 继续 <b>加粗</b> & 其它"}]}];'
+        + 'convState.total=1; convState.cursor=1; renderConvList()');
+  assert.equal(b.run('pendingEcho.sid'), undefined);
+  assert.match(b.node('conv').innerHTML, /<div class="ubody">&lt;redacted-token&gt; 继续/);
+  gate(response({status:'done'})); await sent;
+});
+
+test('回显：回包没有正文时仍只显示占位，纯图片消息不显示占位', () => {
+  const b = boot();
+  b.run('convState={id:"sid",msgs:[],total:0}; sendJobs.sid={token:1,jobId:"j",status:"queued"}');
+  b.run('pendingEcho.sid={token:1,jobId:"j",after:0}; renderConvList()');
+  assert.match(b.node('conv').innerHTML, /消息已提交，等待转录确认/);
+  b.run('pendingEcho.sid={token:2,jobId:"j",after:0,text:""}; renderConvList()');
+  assert.match(b.node('conv').innerHTML, /用户 · 排队中/);
+  assert.doesNotMatch(b.node('conv').innerHTML, /消息已提交/);
+});
+
+test('回显链：追发多条时未落盘的全部显示，已落盘的链头摘掉', () => {
+  const b = boot();
+  b.run('convState={id:"sid",msgs:[],start:0,cursor:0,total:0};'
+      + 'sendJobs.sid={token:2,jobId:"jb",status:"queued"};');
+  const chain = 'pendingEcho.sid={token:2,jobId:"jb",after:0,text:"第二条",'
+      + 'previous:{token:1,jobId:"ja",after:0,text:"第一条"}};';
+  // 前一条还没被命令行处理到：不能因为后发了一条就从对话里消失，按发送顺序排在前面
+  b.run(chain + 'renderConvList()');
+  let html = b.node('conv').innerHTML;
+  assert.ok(html.indexOf('>第一条<') < html.indexOf('>第二条<'), '从旧到新排列');
+  assert.equal((html.match(/用户 · 排队中/g) || []).length, 2);
+  // 前一条被接收、转录里有了它：只摘掉这一条，后一条继续显示
+  b.run('convState.msgs=[{role:"user",ts:1,parts:[{type:"text",text:"第一条"}]}]; convState.total=1; renderConvList()');
+  assert.equal(b.run('pendingEcho.sid?.text'), '第二条');
+  assert.ok(b.run('pendingEcho.sid?.previous == null'), '已落盘的第一条从链上摘掉');
+  html = b.node('conv').innerHTML;
+  assert.match(html, /class="msg user"><div class="mhead">用户 · [^<]+(?:<button[^>]*>复制<\/button>)?<\/div><div class="ubody">第一条<\/div>/,
+    '第一条只剩转录里的正式气泡');
+  assert.equal((html.match(/用户 · 排队中/g) || []).length, 1);
+  assert.match(html, /ubody">第二条/);
+  b.run('convState.msgs.push({role:"user",ts:2,parts:[{type:"text",text:"第二条"}]}); convState.total=2; renderConvList()');
+  assert.equal(b.run('pendingEcho.sid'), undefined);
+  // 最新一条失败时标红留在原位，前面还在排队的那条照常显示
+  b.run('convState.msgs=[]; convState.total=0;' + chain + 'pendingEcho.sid.failed=true; renderConvList()');
+  html = b.node('conv').innerHTML;
+  assert.match(html, /用户 · 排队中<\/div><div class="ubody">第一条/);
+  assert.match(html, /pending failed"><div class="mhead">用户 · 发送失败/);
+});
+
+test('回显链：任务收尾只动自己那条回显，并立即重画', () => {
+  const b = boot();
+  b.run('view={session:"sid"}; curPanel={type:"conv",key:"sid"};'
+      + 'convState={id:"sid",msgs:[],start:0,cursor:0,total:0}; sendJobs.sid={token:2,jobId:"jb",status:"queued"};'
+      + 'pendingEcho.sid={token:2,jobId:"jb",after:0,text:"第二条",'
+      + 'previous:{token:1,jobId:"ja",after:0,text:"第一条"}}; renderConvList()');
+  assert.match(b.node('conv').innerHTML, /ubody">第一条/);
+  // 最新一条被取消：它退出，前面还在排队的那条不能跟着消失
+  b.run('reconcileJob("sid", {id:"jb", status:"cancelled"})');
+  assert.equal(b.run('pendingEcho.sid?.text'), '第一条');
+  assert.doesNotMatch(b.node('conv').innerHTML, /第二条/);
+  assert.match(b.node('conv').innerHTML, /用户 · 排队中<\/div><div class="ubody">第一条/);
+  // 前一条自己的任务结束（消息必已落盘，哪怕对账没命中）：它的回显才退出
+  b.run('reconcileJob("sid", {id:"ja", status:"done"})');
+  assert.equal(b.run('pendingEcho.sid'), undefined);
+  assert.doesNotMatch(b.node('conv').innerHTML, /第一条/);
+});
+
 test('job 终态失败后回显标记发送失败', async () => {
   const b = boot(async(url) => {
     if(url === "/sessions/sid/message") return {ok:true, status:202, json:async()=>({job_id:"j1"})};
@@ -1956,15 +2050,41 @@ test('新建回显：提交1000、user1000.1、发现sid1002，running即可对�
     now=1002000;
     // 用户可在sid发现查询返回前从列表进入已出现的会话；其中已有本次user。
     b.run('navigate({project:"/p",session:"created"})'); await flush();
+    // 回显搬到发现的 sid 上时仍是提交时的水位，不借发现会话时的窗口。
+    // 搬过去后任务转为 running 会立即重画：真实 user 已可见，回显当场退场，
+    // 所以水位要在搬移完成、对账之前采样
+    b.run('var moved=null; const _rj=reconcileJob; reconcileJob=(...a)=>{'
+        + 'if(pendingEcho.created&&!moved) moved={...pendingEcho.created}; return _rj(...a);};');
     jobs.shift()(response({status:'running',session:hosted?'hid':undefined,result_session_id:hosted?undefined:'created'})); await flush();
     assert.equal(b.run('sendJobs.created.status'),'running');
-    assert.equal(b.run('pendingEcho.created.submittedAt'),1000);
-    assert.equal(b.run('pendingEcho.created.after'),0);
-    b.run('renderConvList()');
+    assert.equal(b.run('moved?.submittedAt'),1000);
+    assert.equal(b.run('moved?.after'),0);
     assert.equal(b.run('pendingEcho.created'),undefined,'真实user已落盘，无须等job终态清回显');
     assert.doesNotMatch(b.node('conv').innerHTML,/pending/);
     jobs.shift()(response({status:'done',session:'created'})); await pending;
   }
+});
+
+test('新建会话：发现的会话里回显同样显示服务端打码正文，不渲染草稿', async () => {
+  let now=1000000; const jobs=[];
+  const b=boot(async(url,opts={})=>{
+    if(url==='/new'&&opts.method==='POST') return {status:202,json:async()=>({job_id:'j',status:'running',text:'<redacted-token> first'})};
+    if(url==='/jobs/j') return new Promise(r=>jobs.push(r));
+    if(url.includes('/messages')) return response({size:10,total:0,end:0,messages:[]});
+    return frontendFetch(url);
+  });
+  b.context.Date=class extends Date {static now(){return now;}};
+  b.context.setTimeout=callback=>{callback();return 1;};
+  b.run('sessions=[{id:"created",project:"/p"}]; navigate({project:"/p",new:true})');
+  typeDraft(b,'ghp_SYNTHETIC_TEST_SECRET first');
+  const pending=b.node('sendbtn').onclick(); await flush();
+  // 转录里还没有这条消息：进入发现的会话后气泡显示服务端口径的正文
+  jobs.shift()(response({status:'running',result_session_id:'created'})); await flush();
+  b.run('renderConvList()');
+  assert.match(b.node('conv').innerHTML, /&lt;redacted-token&gt; first/);
+  assert.match(b.node('conv').innerHTML, /用户 · 处理中/);
+  assert.doesNotMatch(b.node('conv').innerHTML + b.run('JSON.stringify(pendingEcho)'), /SYNTHETIC_TEST_SECRET/);
+  jobs.shift()(response({status:'done',session:'created'})); await pending;
 });
 
 test('新建校正：持续采用job.session，保留echo与草稿，不抢切走路由或覆盖较新目标', async () => {
@@ -4947,7 +5067,7 @@ test('打码：原始命令仍发送，但接受、失败和转录对账不用�
   await b.node('sendbtn').onclick();
   assert.equal(calls[0].text,raw);
   for(const text of Object.values(observed)) assert.doesNotMatch(text,/SYNTHETIC_TEST_SECRET/);
-  assert.match(observed.html,/发送中/);
+  assert.match(observed.html,/排队中/);
   assert.doesNotMatch(b.node('conv').innerHTML+b.node('sendst').textContent,/SYNTHETIC_TEST_SECRET/);
   assert.match(b.node('conv').innerHTML,/发送失败/);
   assert.equal(b.run('echoVisible([{role:"system",parts:[{type:"command",command:"<redacted-token>"}]}], {token:2,after:0,command:true})'),false);

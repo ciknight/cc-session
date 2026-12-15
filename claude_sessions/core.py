@@ -33,7 +33,7 @@ from .secret_display import mask_text
 from .secret_pending import PendingSecrets
 from .secret_rewrite import rewrite_file
 from .secret_rules import SecretRules
-from .util import clip, message_content, message_summary, _arg_present
+from .util import clip, message_content, message_summary, message_text, _arg_present
 from .session import Session
 from .transcript import (AGENT_ID_RE, classify_user_line, TASK_TOOL_USE_ID_RE,
                          _result_text)
@@ -480,7 +480,7 @@ class Monitor:
             return code, {"error": error}
         if not queued:
             threading.Thread(target=self._run_job, args=(sess, job, text, selected), daemon=True).start()
-        return 202, {"job_id": job["id"], "status": status}
+        return 202, {"job_id": job["id"], "status": status, "text": mask_text(message_text(text))}
 
     def _run_job(self, sess, job, text, selected_model=None):
         # 一个线程顺序消费这一批，出错也不能把后面的消息永久留在队列里。
@@ -612,7 +612,7 @@ class Monitor:
             with self.lock:
                 job["status"] = "running"
             threading.Thread(target=self._run_new_job, args=(cwd, job, content, selected, key), daemon=True).start()
-        return 202, {"job_id": job["id"], "status": "running"}
+        return 202, {"job_id": job["id"], "status": "running", "text": mask_text(message_text(content))}
 
     def _run_new_job(self, cwd, job, text, selected_model=None, cwd_key=None):
         try:

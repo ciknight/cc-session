@@ -13,7 +13,7 @@ from session_preferences import (APPROVAL_MODES, EFFORT_LEVELS, default_model,
                                  effort_args, model_args, validate_model)
 
 from . import config, util
-from .util import clip, _arg_present, _arg_index, _merge_hook_settings
+from .util import clip, _arg_index, _arg_present, _merge_hook_settings, message_text
 from .interactions import Interaction
 from .secret_display import StreamMask, mask_text
 from .tool_tasks import ToolTaskTracker
@@ -277,6 +277,8 @@ class Hosted:
         except ValueError as e:
             return 400, {"error": str(e)}
         job = self.mon._new_job(self.session_id or self.hid, text, model, owner=self)
+        # 回包带服务端打码后的正文：网页在转录处理到这条消息之前据此回显
+        echo_text = mask_text(message_text(text))
         with self.ready:
             job["command_uuid"] = str(uuid.uuid4())
             job["session"] = self.session_id or self.hid
@@ -296,7 +298,8 @@ class Hosted:
                     self.fast_mode = fast
                 self.pending.append((text, job, model))
                 self.ready.notify_all()
-                code, response = 202, {"job_id": job["id"], "status": "queued", "hosted": self.hid}
+                code, response = 202, {"job_id": job["id"], "status": "queued", "hosted": self.hid,
+                                       "text": echo_text}
         self.mon.queue_changed(job["session"])
         return code, response
 

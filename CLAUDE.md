@@ -202,6 +202,10 @@ uv run monitor.py --webhook http://localhost:3000/hook
   用户与工具结果中的 base64 `image` block 保留为图片 part，并附 SHA-256 `image_id`
   供前端做轻量 DOM 签名；`toolUseResult.file.base64` 只是同图元数据，不重复渲染。
   `isMeta` 分 boilerplate / sourceToolUseID / origin 注入三种语义。
+  回合执行中追发的消息没有 user 行：命令行只在消息被模型接收的位置写一行
+  `attachment{type:queued_command, commandMode:prompt}`，按该位置解析成用户消息
+  （后台任务通知、`<agent-message>` 等代理间消息的同类附件不算；附件带 `origin.kind`
+  且不是 `human` 的也不算）。
   工具 part 额外带 `input_data`（白名单字段：command/file_path/pattern/prompt 等）与
   `summary`，diff 结果带 `stats`（增删行数），异步 Agent 回执提取 `agent_id`；
   `system/compact_boundary`、`isCompactSummary`、`thinking` block 分别解析为
@@ -289,7 +293,8 @@ uv run monitor.py --webhook http://localhost:3000/hook
   `result_error_text` 提供 `text_transform`，在分类/拼接完成、首次裁剪前接入。扫描缓存恢复时把
   旧条目里的展示字段再洗一遍（旧缓存是打码前写入的）；`message.id`、`tool_use_id`、分页与用量
   统计不受占位符影响。前端用版本对账流式文本/预览/命令输出（`revision`，工具输出另加
-  `generation`），较新但更短/为空的帧能覆盖旧显示；本地发送回显不再显示或逐字比对原草稿。
+  `generation`），较新但更短/为空的帧能覆盖旧显示；本地发送回显不显示、不逐字比对原草稿，
+  显示的是 202 回包里服务端打码后的 `text`（`/message`、`/new`、`/hosted` 都带）。
 - **双时钟**：`last_input_ts` 只由真实用户输入推进（排除 tool_result、isMeta、
   origin/promptSource 注入、中断标记），`last_event_ts` 是最后一条带时间戳的转录事件；
   列表按 `last_input_ts` 排序、回退 `last_event_ts`。
@@ -612,8 +617,11 @@ working 或失败后 180 秒内把错误顶在头部，更早的历史失败留�
 同一个 `composerHtml` 输入对话框；输入框下有斜杠指令提示面板（`wireCommandHints`，目录来自
 detail 轮询的 `commands`，非托管会话回退静态扫描），`<details>` 的展开状态按稳定 key 记录在 `detailsOpen`，
 自动刷新/整页刷新后恢复（`sessionStorage`）。子代理折叠区与会话卡片显示运行中数量
-（条目带状态圆点，运行中在前）；发送后对话末尾有本地回显气泡（`pendingEcho`，转录出现
-同文本 user 消息或 command part 后退场，失败标红）；斜杠命令渲染为命令气泡（输出折叠），
+（条目带状态圆点，运行中在前）；发送后对话末尾有本地回显气泡（`pendingEcho`：202 后显示
+服务端打码的正文，气泡头按任务状态标「排队中 / 处理中」——命令行已收下消息、只是还没处理到
+它，不再停在「发送中」；回包没有正文时只显示固定占位；转录出现对应角色的 user 消息或
+command part 后退场，失败标红；连续追发时未落盘的回显按发送顺序全部显示、各自落盘后逐条
+退场——最新一条正常完成时整条链一起清（更早的必然已处理），被取消时只摘它自己）；斜杠命令渲染为命令气泡（输出折叠），
 状态行显示"正在执行命令 /xxx…"。工具卡由 `TOOL_VIEW` 注册表驱动（按 Bash/Read/Edit/Grep/
 Agent 等给出摘要、类别色、状态与 diff 统计），运行中的卡默认展开、结果到达后自动收回
 （`detailsOpen` 用 `:running` 后缀隔离两阶段记忆，历史卡仍折叠），连续同名工具折叠成一组；

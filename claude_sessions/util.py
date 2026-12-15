@@ -358,6 +358,14 @@ def message_summary(content):
     return summary
 
 
+def message_text(content):
+    """回显用的正文：只取文字块，图片由网页缩略图单独展示。"""
+    if isinstance(content, str):
+        return content
+    return " ".join(b.get("text", "") for b in content
+                    if isinstance(b, dict) and b.get("type") == "text").strip()
+
+
 def _arg_present(args, name):
     return any(arg == name or arg.startswith(name + "=") for arg in args)
 

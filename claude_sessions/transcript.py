@@ -27,6 +27,8 @@ COMMAND_NAME_RE = re.compile(r"<command-name>\s*([^<]+?)\s*</command-name>")
 # 后台异步 Agent 完成时注入的 task-notification，按 tool-use-id 与发起调用配对
 TASK_TOOL_USE_ID_RE = re.compile(r"<tool-use-id>\s*([^<]+?)\s*</tool-use-id>")
 COMMAND_ARGS_RE = re.compile(r"<command-args>(.*?)</command-args>", re.S)
+# 回合执行中追发的消息、后台任务通知与代理间消息都记成 queued_command 附件，只有前者是用户消息
+AGENT_NOTE_MARKERS = ("<agent-message", "<cross-session-message")
 LOCAL_STDOUT_RE = re.compile(r"^<local-command-stdout>\s*(.*?)\s*</local-command-stdout>$", re.S)
 # 异步 Agent 的启动回执里带 agentId，用于把工具卡片链到子代理转录
 AGENT_ID_RE = re.compile(r"\bagentId\s*[:=]\s*([A-Za-z0-9_-]+)")
@@ -400,6 +402,9 @@ def parse_msg_line(ln, clip_len=None, include_sidechain=False, *, full_tool_resu
     parts 类型：text / thinking / tool / tool_result / tool_note / command /
     command_output / compact / compact_summary。
 
+    回合执行中追发的消息没有 user 行，只记成 ``queued_command`` 附件；按它被
+    模型接收的位置解析成用户消息，对话里才看得到这条消息。
+
     主转录里 ``isSidechain`` 行属于子代理对话，跳过；但子代理自己的转录
     整份都是 sidechain，查看子代理时分必须传入 ``include_sidechain=True``，
     否则会解析出空对话。
@@ -418,10 +423,31 @@ def parse_msg_line(ln, clip_len=None, include_sidechain=False, *, full_tool_resu
         return None
 
 
+def _absorbed_prompt(o):
+    """回合执行中追发的消息：命令行只写一行 queued_command 附件，没有 user 行。"""
+    att = o.get("attachment")
+    if not isinstance(att, dict) or att.get("type") != "queued_command" \
+            or att.get("commandMode") != "prompt":
+        return None
+    prompt = att.get("prompt")
+    if not isinstance(prompt, str) or not prompt.strip() \
+            or prompt.lstrip().startswith(SYSTEM_MARKERS + AGENT_NOTE_MARKERS):
+        return None
+    # 新版命令行给附件记来源：不是真人发来的，标签再不认识也不算用户消息
+    origin = att.get("origin")
+    kind = origin.get("kind") if isinstance(origin, dict) else None
+    if kind is not None and kind != "human":
+        return None
+    return {"role": "user", "ts": _parse_iso(o.get("timestamp")),
+            "parts": [{"type": "text", "text": mask_text(prompt)}]}
+
+
 def _message_from_record(o, clip_len, include_sidechain, full_tool_results):
     if o.get("isSidechain") and not include_sidechain:
         return None
     typ = o.get("type")
+    if typ == "attachment":
+        return _absorbed_prompt(o)
     if typ == "system":
         # 压缩边界是上下文重置的唯一持久化标记；保留给对话视图，
         # 让长会话在什么时候压缩、压缩前多大一目了然。
