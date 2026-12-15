@@ -1581,11 +1581,12 @@ function onSessionSse(event){
   if(msg.seq && msg.seq <= sessionSeq) return;
   if(msg.seq) sessionSeq = msg.seq;
   if(view.secretCheck || msg.type === "project_secret_detected") return;
-  // 只从有序的会话流直推上下文，避免全局流迟到的副本回退数值。压缩后允许变小。
+  // 只从有序的会话流直推上下文，避免全局流迟到的副本回退数值。压缩后允许变小；
+  // 压缩成功后没有新回复，context_compacted 是下一条回复之前唯一的来源。
   if(queueMatch(msg.session)){
     const snapshot = msg.type === "snapshot";
     const ctx = snapshot ? msg.data.session?.context_tokens
-      : ["assistant_message", "turn_finished"].includes(msg.type) ? msg.data?.context_tokens : null;
+      : ["assistant_message", "turn_finished", "context_compacted"].includes(msg.type) ? msg.data?.context_tokens : null;
     if(Number.isFinite(ctx) && ctx >= 0){
       // 本次详情可能在回复前就已取到，仍在等待消息页或网络返回。
       if(convLoading?.id === msg.session) convLoading.contextTokens = ctx;

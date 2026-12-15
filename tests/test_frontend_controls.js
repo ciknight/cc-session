@@ -4878,6 +4878,23 @@ test('上下文：回复事件立即更新，迟到的详情和另一条事件�
   assert.match(b.node('overviewwrap').innerHTML, /4\.3k/);
 });
 
+test('上下文：压缩成功后没有新回复也立即降到压缩后的大小', async () => {
+  const b = convBoot(url => url === '/sessions/a' && response({...detailData('a'), context_tokens:420528}));
+  b.run('scheduleListRefresh=()=>{}; scheduleConvRefresh=()=>{}');
+  await b.run('renderConversation("a",true)');
+  assert.match(b.node('tokchip').textContent, /420\.5k/);
+  const emit = (type, seq, ctx, stream='onSessionSse') => b.run(
+    `${stream}({data:${JSON.stringify(JSON.stringify({type, seq, session:'a', data:{at:1, context_tokens:ctx}}))}})`);
+  emit('context_compacted', 5, 15510);
+  assert.match(b.node('tokchip').textContent, /15\.5k/, '会话流直推');
+  assert.equal(b.run('convState.detail.context_tokens'), 15510);
+  assert.match(b.node('overviewwrap').innerHTML, /15\.5k/);
+  emit('context_compacted', 6, 15510, 'onGlobalSse');
+  assert.match(b.node('tokchip').textContent, /15\.5k/);
+  emit('assistant_message', 7, 42430);
+  assert.match(b.node('tokchip').textContent, /42\.4k/, '下一条回复的实际用量照常覆盖');
+});
+
 test('修复：切换会话撤销旧定时器，旧面板点击和异步入口不能打断 B 加载', async () => {
   const timers = new Map(), posts = [];
   let finish;

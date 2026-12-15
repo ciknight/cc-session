@@ -627,7 +627,11 @@ Agent 等给出摘要、类别色、状态与 diff 统计），运行中的卡�
 （`detailsOpen` 用 `:running` 后缀隔离两阶段记忆，历史卡仍折叠），连续同名工具折叠成一组；
 成功的 Read/Grep/Glob 结果默认不展开。消息头提供复制按钮，图片点击打开全屏灯箱；SSE 断开时 header 的
 `#connbadge` 显示重连提示。模型行内的 `#tokchip` 显示上下文 token（悬停提示与详情概览另列子代理用量），
-点击展开概览；会话卡、概览摘要与侧栏项目合计的「输出 X tok」都是主对话加子代理。
+点击展开概览；数值取最新一条 assistant usage 的四通道合计，会话 SSE 的 `assistant_message` /
+`turn_finished` / `context_compacted` 到达即直推（迟到的详情不能覆盖，压缩后允许变小）。压缩成功后到
+下一条回复之前没有 assistant 行：`system/compact_boundary` 带的 `compactMetadata.postTokens`（CLI 的
+统计，不含系统提示与工具定义，比下一条回复的实际用量小）先让数值降下来，下一条回复的 usage 照常覆盖；
+字段缺失或非法（非正整数）时保持原值。会话卡、概览摘要与侧栏项目合计的「输出 X tok」都是主对话加子代理。
 移动端用 `visualViewport` 计算 `--keyboard-height` 收缩 body，输入框按内容自适应高度，
 避免 iOS 键盘遮住发送区。
 消息草稿按会话/新建项目隔离，仅存页面内存；发送响应只消费提交时版本，异步回调不能清空

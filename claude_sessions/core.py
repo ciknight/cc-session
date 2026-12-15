@@ -1410,7 +1410,17 @@ class Monitor:
                 self._end_turn(sess, ts_epoch, clear_api_error=True)
             elif subtype == "compact_boundary":
                 sess.compacted_at = ts_epoch or util.now_ts()
-                self.emit(sess, "context_compacted", {"at": sess.compacted_at})
+                # 压缩成功后到下一条回复之前没有 assistant 行，usage 无从得知：
+                # 手动 /compact 之后会一直停在压缩前的大小，直到用户再发消息。
+                # 边界行自带压缩后的 postTokens（CLI 的统计，不含系统提示与工具
+                # 定义），先按它降下来；下一条回复的 usage 是实际值，照常覆盖。
+                # 旧版 CLI 没有这个字段或数值损坏时保持原值，不能变成 0。
+                meta = obj.get("compactMetadata")
+                post = meta.get("postTokens") if isinstance(meta, dict) else None
+                if isinstance(post, int) and not isinstance(post, bool) and post > 0:
+                    sess.context_tokens = post
+                self.emit(sess, "context_compacted",
+                          {"at": sess.compacted_at, "context_tokens": sess.context_tokens})
             elif subtype in ("api_error", "api_retry"):
                 # 上游 503/限流时 CLI 只写这些 system 行，没有 assistant 内容；
                 # 记录下来让网页能说明“为什么没反应”（重试会持续到 maxRetries）。

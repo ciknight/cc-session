@@ -436,6 +436,36 @@ class SessionStateTests(unittest.TestCase):
         self.assertEqual(self.sess.context_tokens, 6)
         self.assertEqual(self.sess.tokens["input"], 15)
 
+    def test_compact_boundary_resets_context_to_post_tokens(self):
+        # /compact 成功后到下一条回复之前没有 assistant 行，上下文只能取压缩边界自带的
+        # postTokens；否则一直停在压缩前的大小（手动压缩后会一直停到用户再发消息）
+        self.mon.first_scan_done = True
+        self.line("user", "你好")
+        self.line("assistant", [{"type": "text", "text": "完成"}], stop_reason="end_turn",
+                  usage={"input_tokens": 175, "cache_read_input_tokens": 419840,
+                         "cache_creation_input_tokens": 0, "output_tokens": 513})
+        self.assertEqual(self.sess.context_tokens, 420528)
+        self.line("system", [], subtype="compact_boundary",
+                  compactMetadata={"trigger": "manual", "preTokens": 420528, "postTokens": 15510})
+        self.assertEqual(self.sess.context_tokens, 15510)
+        self.assertEqual(self.sess.compacted_at, self.now)
+        self.assertEqual([(ev["type"], ev["data"]) for ev in self.sess.recent
+                          if ev["type"] == "context_compacted"],
+                         [("context_compacted", {"at": self.now, "context_tokens": 15510})])
+        # 下一条回复的 usage 是实际值（含系统提示与工具定义），照常覆盖
+        self.line("assistant", [{"type": "text", "text": "继续"}], stop_reason="end_turn",
+                  usage={"input_tokens": 400, "cache_read_input_tokens": 42000, "output_tokens": 30})
+        self.assertEqual(self.sess.context_tokens, 42430)
+
+    def test_compact_boundary_without_usable_post_tokens_keeps_context(self):
+        # 旧版 CLI 没有 compactMetadata，或数值损坏：保持原值，不能变成 0 让 chip 消失
+        self.line("assistant", [{"type": "text", "text": "完成"}],
+                  usage={"input_tokens": 100, "cache_read_input_tokens": 900, "output_tokens": 5})
+        for meta in (None, {}, {"postTokens": None}, {"postTokens": 0}, {"postTokens": True},
+                     {"postTokens": -3}, {"postTokens": "15510"}, "x"):
+            self.line("system", [], subtype="compact_boundary", compactMetadata=meta)
+            self.assertEqual(self.sess.context_tokens, 1005, meta)
+
     def test_malformed_usage_numbers_are_zero_and_do_not_break_the_line(self):
         # 数值类型异常：当 0 计入（有限浮点取整），同一行的其余处理照常完成，
         # 不让这行每轮从同一位置报错重放
