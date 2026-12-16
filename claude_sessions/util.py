@@ -413,6 +413,14 @@ def project_root(cwd):
     return cwd
 
 
+_PROJECT_SLUG_RE = re.compile(r"[^A-Za-z0-9]")
+
+
+def claude_project_slug(path):
+    """Claude Code 项目存储目录名：路径里的非字母数字字符都换成 -。"""
+    return _PROJECT_SLUG_RE.sub("-", str(path).replace("\\", "/").rstrip("/"))
+
+
 def path_is_within(path, root):
     try:
         return os.path.commonpath([os.path.normcase(str(path)), os.path.normcase(str(root))]) == os.path.normcase(str(root))

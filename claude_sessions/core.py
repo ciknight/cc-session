@@ -311,6 +311,68 @@ class Monitor:
                 best[s.id] = s
         return [s for s in best.values() if include_subagents or not s.is_subagent]
 
+    @staticmethod
+    def _project_storage_dir(path):
+        """转录所属的 projects/<目录>；子代理转录向上找到父会话目录。"""
+        if path.parent.name == "subagents":
+            return path.parent.parent.parent
+        return path.parent
+
+    def _apply_cwd_migrations(self):
+        """把已迁移目录的历史会话 cwd 对齐到项目存储目录对应的新路径。
+
+        旧转录里的每一行仍写着搬迁前的 cwd。同一 Claude 项目存储目录下若已
+        有会话的 cwd 与该目录名对应且路径存在，说明项目目录已迁移；旧 cwd
+        不再存在时把会话归到新路径。旧路径仍存在、候选不唯一或目录不匹配时
+        保持原样。
+        """
+        with self.lock:
+            sessions = list(self.sessions.items())
+        targets = {}    # 项目存储目录名 -> {规范化 cwd: 原始 cwd}
+        for _, sess in sessions:
+            cwd = sess.cwd
+            if not cwd:
+                continue
+            folder = self._project_storage_dir(sess.path).name
+            if util.claude_project_slug(cwd) != folder:
+                continue
+            try:
+                if not os.path.isdir(cwd):
+                    continue
+            except OSError:
+                continue
+            targets.setdefault(folder, {})[os.path.normcase(os.path.normpath(cwd))] = cwd
+        plans = []
+        for key, sess in sessions:
+            cwd = sess.cwd
+            if not cwd:
+                continue
+            folder = self._project_storage_dir(sess.path).name
+            choices = targets.get(folder)
+            if not choices or len(choices) != 1:
+                continue
+            if util.claude_project_slug(cwd) == folder:
+                continue
+            try:
+                if os.path.isdir(cwd):
+                    continue
+            except OSError:
+                pass
+            plans.append((key, sess, cwd, next(iter(choices.values()))))
+        if not plans:
+            return
+        migrated = 0
+        with self.lock:
+            for key, sess, old_cwd, new_cwd in plans:
+                if self.sessions.get(key) is not sess or sess.cwd != old_cwd:
+                    continue
+                sess.cwd = new_cwd
+                migrated += 1
+                if not sess.is_subagent:
+                    self._assign_waiting_secret_paths_locked(key, new_cwd)
+            if migrated:
+                self.cache_dirty = True
+
     def project_map(self, extra=()):
         """会话 cwd -> 归并后的项目根目录。
 
@@ -2224,6 +2286,7 @@ class Monitor:
         with self.scan_locks_guard:
             scan_lock = self.scan_locks.setdefault(key, threading.Lock())
         reregister = False
+        applied_fresh = False
         with scan_lock:
             with self.lock:
                 current = self.sessions.get(key) is sess
@@ -2233,6 +2296,7 @@ class Monitor:
                         fresh.agent_pending = sess.agent_pending
                         fresh.agent_checked_at = sess.agent_checked_at
                     self.sessions[key] = fresh
+                    applied_fresh = True
                 elif isinstance(result, BaseException):
                     if current:
                         sess.remote_pending = False      # 退回逐轮解析
@@ -2241,15 +2305,18 @@ class Monitor:
                     reregister = True
                 if current:
                     self.cache_dirty = True
-                self._note_remote_finished_locked(applied=fresh is not None and current,
+                self._note_remote_finished_locked(applied=applied_fresh,
                                                   quiet=interrupted)
-            if fresh is not None and current:
+            if applied_fresh:
                 # 回填结束后看一次子代理目录，它们的用量首读也交给进程池；
                 # 与轮询线程一样在父转录的扫描锁内做
                 self._follow_agent_usage(fresh, path, force=True)
+        if applied_fresh:
+            self._apply_cwd_migrations()
         if reregister:
             # 立即重新登记：回填与检测水位按新文件计算，不留“会话不在”的空档
             self._scan_path(path, sid, parent_id, is_subagent, register_only=True)
+            self._apply_cwd_migrations()
         elif isinstance(result, BaseException) and not interrupted:
             util.safe_log(f"[backfill] 并行解析失败，改由轮询线程解析 "
                           f"({self._secret_label(sid)}): {type(result).__name__}", flush=True)
@@ -2328,6 +2395,7 @@ class Monitor:
             if self._scan_path(path, sid, parent_id, is_subagent, register_only=True):
                 added += 1
         present = {str(path) for path in paths}
+        self._apply_cwd_migrations()
         with self.lock:
             # 有路径没能登记（stat/读取暂时失败）：保守跳过归档与删除，
             # 否则可能把“暂时读不到的新路径”当成已删除，之后在线统计再双计。
@@ -2460,6 +2528,7 @@ class Monitor:
                     break
             sid, parent_id, is_subagent = self._path_ids(path)
             self._scan_path(path, sid, parent_id, is_subagent)
+        self._apply_cwd_migrations()
         self._archive_cleaned_transcripts()
         self._retire_missing({str(path) for path in paths}, include_subagents)
         self._prune_turn_ledger()
@@ -2584,6 +2653,7 @@ class Monitor:
         for path in candidates:
             if path.is_file():
                 self._scan_path(path, sid, parent_id, True)
+        self._apply_cwd_migrations()
         self.maybe_save_cache()
         with self.lock:
             return self.by_sid(sid) is not None

@@ -242,6 +242,9 @@ uv run monitor.py --webhook http://localhost:3000/hook
   `usage_recount_inline` 同步模式下从不派发。一批交回后打印 `[backfill] 并行回填 N 份转录，用时 X 秒`。
 - **worktree 归并**（`project_root`）：`<proj>/.claude/worktrees/<name>` 视为属于 `<proj>`，
   看板按项目分组依赖此逻辑。
+- **已迁移项目目录**：转录里的历史行仍带搬迁前的 cwd；同一 Claude 项目存储目录下若已有
+  会话的 cwd 与该目录名（`util.claude_project_slug`）对应且路径存在，而旧 cwd 已不存在，
+  扫描时把旧会话 cwd 对齐到新路径（候选不唯一、旧路径仍存在或存储目录不匹配时保持原样）。
 - **状态机**：`working`（有活动且助手未完成回复）/ `idle`（`system/turn_duration`；
   当前为托管/SDK、子代理自身或从未见过该标记时也认 `stop_reason=end_turn`；主链上助手以 `end_turn` 正常收尾且
   没有待回传工具时记 `last_end_turn_ts`——随缓存落盘，托管/SDK 模式的 CLI 不写 `turn_duration`，

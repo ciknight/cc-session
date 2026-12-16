@@ -2,6 +2,7 @@ import builtins
 import hashlib
 import io
 import json
+import re
 import shutil
 import tempfile
 import threading
@@ -112,6 +113,28 @@ class ScanCacheTests(unittest.TestCase):
         self.assertEqual(sess.tokens["input"], 10)
         self.assertEqual(sess.last_user, "hello")
         self.assertEqual(sess.last_assistant, "hi")
+
+    def test_migrated_cwd_follows_storage_directory(self):
+        new_cwd = self.root / "moved" / "app"
+        new_cwd.mkdir(parents=True)
+        old_cwd = self.root / "old" / "app"          # 旧目录已迁走，不存在
+        folder = (self.root / "config" / "projects"
+                  / re.sub(r"[^A-Za-z0-9]", "-", str(new_cwd)))
+        folder.mkdir(parents=True)
+        old_path = folder / "old.jsonl"
+        new_path = folder / "new.jsonl"
+        old_path.write_text(json.dumps({**self.user_line("old"), "cwd": str(old_cwd)}) + "\n",
+                            encoding="utf-8")
+        new_path.write_text(json.dumps({**self.user_line("new"), "cwd": str(new_cwd)}) + "\n",
+                            encoding="utf-8")
+
+        mon = monitor.Monitor(600)
+        mon.scan_once()
+
+        old = mon.by_sid("old")
+        self.assertEqual(old.cwd, str(new_cwd))
+        self.assertEqual(old.summary(600)["project"], str(new_cwd))
+        self.assertEqual(mon.by_sid("new").cwd, str(new_cwd))
 
     def test_scan_budget_splits_large_backlog(self):
         lines = [self.user_line("hello")]
