@@ -39,7 +39,7 @@ Claude Code is great at running tasks. Once several sessions are active, keeping
 | **Flexible approvals** | Choose browser-based approval, Claude CLI permission handling, or automatic approval per hosted session. |
 | **Fast on large histories** | Incremental JSONL parsing, persistent scan caching, multi-process backfill on cold start, lazy subagent loading, and paginated message windows. |
 | **Self-contained frontend** | Local frontend assets with no external CDN required; the backend uses Python, Jinja2, and psutil. |
-| **Browser notifications** | Alerts for new replies, pending approvals, and failures while the tab is hidden, with short-turn filtering and an unread count in the tab title. |
+| **Alerts and chime** | Alerts for new replies, pending approvals, and failures: in-page toasts while the tab is visible, browser notifications while it is hidden (with short-turn filtering), plus a chime; the tab title shows unread and pending-approval counts. |
 | **System panel** | Host CPU and memory, optional sleep/timed sleep/restart, keep-awake while sessions work (Windows), and orphaned-process cleanup. |
 | **cc-switch integration** | Optional project-local profile switching when `cc-switch` is installed, with confirmation and backups. |
 

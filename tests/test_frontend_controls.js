@@ -3906,6 +3906,201 @@ test('提醒开关：开启不再因权限被拒而中止，页面隐藏仍需�
   assert.equal(b.run('alertOn()'), false);
 });
 
+// 假 Web Audio：记录调用。state.running 控制新建的上下文是否直接可用，
+// state.resumeRun 控制 resume() 之后是否转为运行（asyncResume 时在微任务里才翻转，
+// 与真实浏览器一致）；resumeReject 模拟没有用户手势时启动被拒
+function fakeAudio(){
+  const calls = [];
+  const state = {running: false, resumeRun: false, asyncResume: false, resumeReject: false};
+  class Ctx{
+    constructor(){ this.state = state.running ? 'running' : 'suspended'; this.currentTime = 0; this.destination = {}; calls.push(['new']); }
+    resume(){
+      calls.push(['resume']);
+      if(state.resumeReject) return Promise.reject(new Error('NotAllowedError'));
+      const flip = () => { if(state.resumeRun) this.state = 'running'; };
+      return state.asyncResume ? Promise.resolve().then(flip) : (flip(), Promise.resolve());
+    }
+    advance(sec){ this.currentTime += sec; }
+    createGain(){ calls.push(['gainNode']); return {gain:{setValueAtTime(v, t){calls.push(['gain', v, t]);},
+      exponentialRampToValueAtTime(v, t){calls.push(['ramp', v, t]);}}, connect(n){calls.push(['gain.connect', n]);}}; }
+    createOscillator(){ return {type: '', frequency:{setValueAtTime(v, t){calls.push(['freq', v, t]);}},
+      connect(n){calls.push(['osc.connect', n]);}, start(t){calls.push(['start', t, this.type]);}, stop(t){calls.push(['stop', t]);}}; }
+  }
+  return {Ctx, calls, state};
+}
+// 提示音测试的公共夹具：内存 localStorage，setTimeout 换成可手动触发的数组
+function soundBoot(store, audio, Notification){
+  const b = boot(undefined, audio ? {AudioContext: audio.Ctx, Notification} : {Notification});
+  b.context.localStorage = {getItem:k => store[k] ?? null, setItem:(k,v) => {store[k] = String(v);}};
+  const timers = [];
+  b.context.setTimeout = fn => {timers.push(fn); return timers.length;};
+  return {b, timers};
+}
+const soundFreqs = (audio, from = 0) => audio.calls.slice(from).filter(c => c[0] === 'freq').map(c => c[1]);
+
+test('提示音：三类事件音色不同，按音量输出，串行播放且待播有上限', () => {
+  const store = {};
+  const audio = fakeAudio();
+  audio.state.running = true;
+  const {b, timers} = soundBoot(store, audio);
+  assert.equal(b.run('playChime("reply")'), true);
+  assert.ok(soundFreqs(audio).includes(1046.5) && soundFreqs(audio).includes(1568), '新回复：C6 → G6');
+  // 连发：当前音没播完的排在后面，排队期间不创建节点，待播最多 2 个
+  const before = audio.calls.length;
+  assert.equal(b.run('playChime("approval")'), true);
+  assert.equal(b.run('chimeQueue.length'), 1, '上一个音还没播完，排在后面');
+  assert.equal(audio.calls.length, before, '排队期间不创建任何节点');
+  assert.equal(b.run('playChime("failed")'), true);
+  assert.equal(b.run('chimeQueue.length'), 2);
+  assert.equal(b.run('playChime("failed")'), false, '待播超过 2 个的丢弃');
+  b.run('audioCtx.advance(5)');
+  for(const fn of timers.splice(0)) fn();
+  assert.ok(soundFreqs(audio).includes(1318.5), '当前音结束后播队首');
+  b.run('audioCtx.advance(5)');
+  for(const fn of timers.splice(0)) fn();
+  assert.equal(b.run('chimeQueue.length'), 0);
+  // 失败：A4 → D4，三角波
+  let from = audio.calls.length;
+  b.run('audioCtx.advance(5); playChime("failed")');
+  assert.ok(soundFreqs(audio, from).includes(440) && soundFreqs(audio, from).includes(293.7), '失败：A4 → D4');
+  const started = audio.calls.slice(from).filter(c => c[0] === 'start');
+  assert.ok(started.length >= 6 && started.every(c => c[2] === 'triangle'), '失败的提示音用三角波');
+  // 音量：低档的增益小于高档，高档的峰值不超过满幅的九成
+  const peak = f => Math.max(...audio.calls.slice(f).filter(c => c[0] === 'gain' || c[0] === 'ramp').map(c => c[1]));
+  store.notify_volume = 'low';
+  from = audio.calls.length;
+  b.run('audioCtx.advance(5); playChime("reply")');
+  const low = peak(from);
+  delete store.notify_volume;
+  from = audio.calls.length;
+  b.run('audioCtx.advance(5); playChime("reply")');
+  const high = peak(from);
+  assert.ok(low < high && low > 0, `低档 ${low} 应小于高档 ${high}`);
+  assert.ok(high <= 0.9, `峰值 ${high} 不超过 0.9`);
+});
+
+test('提示音：开关关闭、未知类别、不支持或音频未启动时不播', async () => {
+  const store = {notify_sound: '0'};
+  const audio = fakeAudio();
+  audio.state.running = true;
+  const {b} = soundBoot(store, audio);
+  assert.equal(b.run('playChime("reply")'), false, '开关关闭时不播');
+  assert.equal(audio.calls.length, 0);
+  assert.equal(b.run('playChime("reply", true)'), true, '试听不受开关限制');
+  assert.equal(b.run('playChime("other")'), false, '未知类别不播');
+
+  const bare = soundBoot({notify_sound: '1'}, null);
+  assert.equal(bare.b.run('playChime("reply")'), false, '浏览器不支持时不播');
+  assert.equal(bare.b.run('soundStateHint()'), '当前浏览器不支持提示音');
+
+  const off = soundBoot({notify_sound: '1'}, fakeAudio());
+  assert.equal(off.b.run('playChime("reply")'), false, '音频未启动时不播，也不谎报已播出');
+  assert.equal(off.b.run('soundStateHint()'), '点一下页面或按试听以启用提示音');
+
+  const late = fakeAudio();
+  late.state.resumeRun = true;
+  const {b: b2} = soundBoot({notify_sound: '1'}, late);
+  assert.equal(b2.run('playChime("reply")'), false, '启动完成之前先按没播返回');
+  await flush();
+  assert.ok(soundFreqs(late).includes(1046.5), '启动成功后再播');
+});
+
+test('提示音：页面上的首次点击或按键只建一个音频上下文', () => {
+  const audio = fakeAudio();
+  const {b} = soundBoot({}, audio);
+  b.documentListeners.pointerup[0]();
+  b.documentListeners.keydown[0]();
+  b.documentListeners.pointerup[0]();
+  b.documentListeners.click[0]();      // iOS Safari 未必把 pointerup 算作手势，click / touchend 兜底
+  b.documentListeners.touchend[0]();
+  assert.equal(audio.calls.filter(c => c[0] === 'new').length, 1, '上下文是单例');
+  assert.ok(audio.calls.filter(c => c[0] === 'resume').length >= 1, '未启动时尝试启动');
+
+  const ready = fakeAudio();
+  ready.state.running = true;
+  const {b: b2} = soundBoot({}, ready);
+  b2.documentListeners.pointerup[0]();
+  assert.equal(b2.run('soundStateHint()'), '', '已启动后不再提示');
+});
+
+test('提示音：音频未启动时的事件排队等启动，恢复后按序播且不叠音；启动被拒则清空', async () => {
+  const audio = fakeAudio();
+  Object.assign(audio.state, {resumeRun: true, asyncResume: true});
+  const {b, timers} = soundBoot({notify: '1'}, audio);
+  const r = ['reply', 'approval', 'failed', 'reply'].map(k => b.run(`playChime("${k}")`));
+  assert.deepEqual(r, [false, false, false, false], '启动完成前一律按没播返回');
+  assert.equal(audio.calls.filter(c => c[0] === 'resume').length, 1, '只发起一次启动');
+  await flush();
+  assert.ok(soundFreqs(audio).includes(1046.5), '恢复后先播第一个');
+  assert.ok(!soundFreqs(audio).includes(1318.5), '第二个不与第一个叠在一起');
+  assert.equal(b.run('chimeQueue.length'), 1);
+  b.run('audioCtx.advance(5)');
+  for(const fn of timers.splice(0)) fn();
+  assert.ok(soundFreqs(audio).includes(1318.5), '前一个结束后播下一个');
+  assert.ok(!soundFreqs(audio).includes(440), '待播超过 2 个的丢弃');
+
+  const denied = fakeAudio();
+  denied.state.resumeReject = true;
+  const {b: b2} = soundBoot({notify: '1'}, denied);
+  b2.run('playChime("reply"); playChime("approval")');
+  await flush();
+  assert.equal(b2.run('chimeQueue.length'), 0, '启动被拒时清空待播，不留死项');
+  assert.equal(b2.run('chimeResuming'), false);
+  Object.assign(denied.state, {resumeReject: false, resumeRun: true});
+  b2.run('playChime("failed")');
+  await flush();
+  assert.ok(soundFreqs(denied).includes(440), '之后仍能重新发起启动');
+});
+
+test('提示音：音频未启用或不支持时，提醒按钮的悬停提示说明原因', async () => {
+  const store = {notify: '1'};
+  const bare = soundBoot(store, null);
+  bare.b.context.Notification = {permission: 'granted'};
+  bare.b.run('updateNotifyBtn()');
+  assert.ok(bare.b.node('notifybtn').title.includes('当前浏览器不支持提示音'));
+  const audio = fakeAudio();
+  const {b} = soundBoot(store, audio);
+  b.context.Notification = {permission: 'granted'};
+  b.run('updateNotifyBtn()');
+  assert.ok(b.node('notifybtn').title.includes('点一下页面或按试听以启用提示音'), '还没点过页面时说明怎么启用');
+  assert.equal(audio.calls.length, 0, '算提示时不提前创建音频上下文');
+  audio.state.resumeRun = true;
+  b.documentListeners.click[0]();
+  await flush();
+  assert.ok(!b.node('notifybtn').title.includes('点一下页面'), '启动后提示消失');
+
+  // 页面上已经有过操作时，上下文一创建就是运行态：不经 resume 也要撤掉提示
+  const ready = fakeAudio();
+  ready.state.running = true;
+  const {b: b3} = soundBoot(store, ready);
+  b3.context.Notification = {permission: 'granted'};
+  b3.run('updateNotifyBtn()');
+  assert.ok(b3.node('notifybtn').title.includes('点一下页面'), '创建上下文之前仍提示');
+  b3.documentListeners.pointerup[0]();
+  assert.ok(!b3.node('notifybtn').title.includes('点一下页面'), '一点页面提示就撤掉');
+});
+
+test('提示音：待审批与失败经提醒播各自的音色，开启提醒的点击会启动音频', async () => {
+  const audio = fakeAudio();
+  audio.state.resumeRun = true;   // 点击是一次有效的用户手势
+  const Notification = {permission: 'granted', requestPermission: async () => 'granted'};
+  const {b} = soundBoot({notify: '0'}, audio, Notification);
+  b.context.alert = () => { throw Error('不应弹提示'); };
+  b.context.Notification = Notification;
+  b.node('notifybtn').dispatchEvent({type: 'click'});
+  await flush();
+  assert.equal(audio.calls.filter(c => c[0] === 'new').length, 1, '开启提醒时创建音频上下文');
+  assert.equal(b.run('audioCtx.state'), 'running');
+  b.run('toasts.length=0; notifyCooldown.clear(); view={project:"/p",session:null,new:false}');
+  b.context.document.hidden = false;
+  b.run(`maybeNotify(${JSON.stringify({type:'interaction_pending', session:'a', data:{id:'p1'}})})`);
+  b.run('audioCtx.advance(5)');
+  b.run(`maybeNotify(${JSON.stringify({type:'hosted_turn_done', session:'b', data:{status:'failed', job:'j1'}})})`);
+  const f = soundFreqs(audio);
+  assert.ok(f.includes(1318.5), '待审批播三连音');
+  assert.ok(f.includes(440) && f.includes(293.7), '失败播下行双音');
+});
+
 test('站内提示：页面可见时走提示条，当前会话不提示；页面隐藏仍走浏览器通知', () => {
   const store = {};
   const created = [];
@@ -3937,6 +4132,101 @@ test('站内提示：页面可见时走提示条，当前会话不提示；页�
   b.context.document.hidden = false;
   b.run(`maybeNotify(${reply('b', 4)})`);
   assert.equal(b.run('toasts.length'), 1, '开关关闭时不提示');
+});
+
+test('提示音：待播期间音频被挂起时丢弃队列，不留死项', () => {
+  const store = {};
+  const audio = fakeAudio();
+  audio.state.running = true;
+  const {b, timers} = soundBoot(store, audio);
+  b.run('playChime("reply"); playChime("approval"); playChime("failed")');
+  assert.equal(b.run('chimeQueue.length'), 2);
+  audio.state.resumeRun = false;
+  b.run('audioCtx.state = "suspended"; audioCtx.advance(5)');
+  for(const fn of timers.splice(0)) fn();
+  assert.equal(b.run('chimeQueue.length'), 0, '挂起后队列清空');
+  assert.equal(timers.length, 0, '不再排定时器');
+  assert.equal(b.run('playChime("reply")'), false, '挂起期间不谎报已播');
+});
+
+test('提示音：页面可见与隐藏都播，隐藏时的通知在播出后才静音', () => {
+  const store = {notify: '1'};
+  const audio = fakeAudio();
+  audio.state.running = true;
+  const created = [];
+  function Notification(title, opts){ created.push([title, opts.tag, opts.silent]); this.close = () => {}; }
+  Notification.permission = 'granted';
+  const {b} = soundBoot(store, audio, Notification);
+  b.context.Notification = Notification;
+  b.run('sessions=[{id:"a",title:"甲",project:"/p"},{id:"b",title:"乙",project:"/p"}]; toasts.length=0; notifyCooldown.clear(); ' +
+    'view={project:"/p",session:"a",new:false}');
+  const reply = (sid, n, duration = 120) =>
+    JSON.stringify({type:'turn_finished', session:sid, data:{id:'t'+n, last:'好了', duration}});
+  const nodes = () => audio.calls.filter(c => c[0] === 'gainNode').length;
+  b.context.document.hidden = false;
+  b.run(`maybeNotify(${reply('b', 1)})`);
+  assert.ok(soundFreqs(audio).includes(1046.5), '页面可见时也播提示音');
+  assert.equal(created.length, 0, '可见时仍不发浏览器通知');
+  const played = nodes();
+  b.run(`maybeNotify(${reply('a', 2)})`);
+  b.run(`maybeNotify(${reply('b', 3, 5)})`);
+  b.run(`maybeNotify(${reply('b', 1)})`);
+  assert.equal(nodes(), played, '正开着的会话、短回合、冷却内的重复都不播');
+  store.notify = '0';
+  b.run(`maybeNotify(${reply('a', 4)})`);
+  assert.equal(nodes(), played, '提醒关闭时不播');
+  store.notify = '1';
+  b.context.document.hidden = true;
+  b.run(`maybeNotify(${reply('a', 5)})`);
+  assert.equal(created.length, 1, '页面隐藏时发浏览器通知');
+  assert.equal(created[0][2], true, '提示音播出后通知静音，不与提示音叠在一起');
+
+  // 刷新后还没点过页面：音频上下文挂起，事件到达时不出声
+  const off = fakeAudio();
+  const later = [];
+  function N2(title, opts){ later.push([title, opts.tag, opts.silent]); this.close = () => {}; }
+  N2.permission = 'granted';
+  const {b: b2} = soundBoot({notify: '1'}, off, N2);
+  b2.context.Notification = N2;
+  b2.context.document.hidden = true;
+  b2.run(`maybeNotify(${reply('a', 1)})`);
+  assert.equal(later.length, 1);
+  assert.ok(!later[0][2], '没播出来时通知保留系统声音');
+});
+
+test('系统浮层：提示音开关、音量与试听', () => {
+  const store = {};
+  const audio = fakeAudio();
+  audio.state.running = true;
+  const {b} = soundBoot(store, audio);
+  assert.ok(b.run('soundSettingsHtml()').includes('点一下页面'), '还没有音频上下文时提示怎么启用');
+  b.run('unlockAudio()');   // 真实流程里，打开浮层的那次点击已经创建了音频上下文
+  const html = b.run('soundSettingsHtml()');
+  assert.ok(html.includes('id="notifysound"') && html.includes('checked'), '提示音默认开启');
+  assert.ok(/value="high"[^>]*selected/.test(html), '音量默认是高');
+  for(const k of ['reply', 'approval', 'failed']) assert.ok(html.includes(`data-chime="${k}"`), `有 ${k} 的试听`);
+  assert.ok(!html.includes('点一下页面'), '音频已启动时不显示启用提示');
+  assert.ok(b.run('sysPopHtml({cpu_percent: 0})').includes('id="notifysound"'), '系统浮层里出现提示音设置');
+  store.notify_sound = '0';
+  assert.ok(!b.run('soundSettingsHtml()').includes('checked'), '关闭后不再勾选');
+
+  const pop = b.node('syspop');
+  store.notify_sound = '1';
+  pop.dispatchEvent({type: 'change', target: {id: 'notifysound', checked: false}});
+  assert.equal(store.notify_sound, '0');
+  pop.dispatchEvent({type: 'change', target: {id: 'notifysound', checked: true}});
+  assert.equal(store.notify_sound, '1');
+  pop.dispatchEvent({type: 'change', target: {id: 'notifyvol', value: 'low'}});
+  assert.equal(store.notify_volume, 'low');
+
+  // 试听不受提醒开关与提示音开关限制
+  store.notify = '0';
+  store.notify_sound = '0';
+  pop.dispatchEvent({type: 'click', target: {closest: sel => sel === '[data-chime]' ? {dataset: {chime: 'approval'}} : null}});
+  assert.ok(soundFreqs(audio).includes(1318.5), '试听播出对应的音色');
+
+  const {b: b2} = soundBoot({}, fakeAudio());
+  assert.ok(b2.run('soundSettingsHtml()').includes('点一下页面或按试听以启用提示音'), '音频未启动时提示怎么启用');
 });
 
 test('提示条：渲染到 body 顶层、最多 3 条、到期消失、点击跳转', async () => {

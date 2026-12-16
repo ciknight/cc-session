@@ -337,7 +337,9 @@ main.convview .composer{flex:none;margin:10px 18px 12px}
 @keyframes toast-in{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
 /* 系统面板浮层：同 #queuepop 挂 body 顶层固定定位，锚定 header 的系统按钮 */
 #syspop{position:fixed;z-index:200;width:min(90vw,340px);background:var(--bg);border:1px solid var(--bd);
-  border-radius:8px;padding:10px 14px;box-shadow:0 8px 24px rgba(0,0,0,.16);text-align:left}
+  border-radius:8px;padding:10px 14px;box-shadow:0 8px 24px rgba(0,0,0,.16);text-align:left;
+  /* 矮视口（手机横屏、320×568）下浮层比屏幕高，底部的电源按钮会落到视口外：限高后内部滚动 */
+  max-height:calc(100vh - 16px);max-height:calc(100dvh - 16px);overflow-y:auto}
 #syspop[hidden]{display:none}
 /* 用量面板：三段条与计量条的颜色（两组都在 #ffffff / #1b1b1a 上过了色盲与对比度校验） */
 .usage{--viz1:#257de0;--viz2:#f47230;--viz3:#00b894;--viz-track:#cce3fd;max-width:1100px}
@@ -413,6 +415,10 @@ main.convview .composer{flex:none;margin:10px 18px 12px}
 .core .sysbar{height:4px;margin-top:2px}
 .sysacts{display:flex;gap:8px;margin-top:12px;padding-top:10px;border-top:1px solid var(--bd)}
 .systimer{display:flex;align-items:center;gap:8px;margin-top:10px;font-size:12px;color:var(--mut)}
+/* 提示音行：浮层只有 340px 宽，标签与试听按钮不折字，放不下的按钮整体换到下一行 */
+.sysound{flex-wrap:wrap;row-gap:8px}
+.sysound label,.sysound button{white-space:nowrap}
+.sysound .ibtn{padding:3px 10px}
 .systimer select{font:inherit;font-size:12px;padding:2px 4px;background:var(--bg);color:var(--fg);
   border:1px solid var(--bd);border-radius:6px}
 /* 沉浸模式：仅移动端会话视图生效（body.zen 由 applyZen 按视图同步），按钮也只在窄屏显示 */
@@ -1880,6 +1886,137 @@ function openSessionFromAlert(sid){
   const s = sessions.find(x => x.id === sid);
   navigate({project: s ? s.project : null, session: sid || null, new: false});
 }
+// 提示音：Web Audio 现场合成，不引入音频文件。三类事件音色不同；连发时排在前一个后面播，
+// 待播最多 2 个。浏览器要求页面上有过点击或按键才允许出声：音频上下文没启动时一律按
+// "没播"返回，由调用方决定兜底（隐藏时的浏览器通知保留系统声音）。
+const CHIME = {
+  // 新回复：C6 → G6 上行双音；待审批：E6 三连音；失败：A4 → D4 下行双音（三角波偏低沉）
+  reply: [{f: 1046.5, at: 0, dur: 0.55}, {f: 1568, at: 0.2, dur: 0.8}],
+  approval: [{f: 1318.5, at: 0, dur: 0.2}, {f: 1318.5, at: 0.18, dur: 0.2}, {f: 1318.5, at: 0.36, dur: 0.6}],
+  failed: [{f: 440, at: 0, dur: 0.45, wave: "triangle"}, {f: 293.7, at: 0.25, dur: 0.9, wave: "triangle"}]
+};
+const CHIME_VOLUME = {low: 0.4, mid: 0.7, high: 1};
+let audioCtx = null;             // 单例，懒创建
+let chimeBusyUntil = 0;          // 当前提示音结束的时刻（音频上下文时间）
+let chimeQueue = [];             // 待播的音符表，最多 2 个
+let chimeTimer = 0;
+let chimeResuming = false;       // 已有一次启动在等结果，后来的事件只排队
+function soundOn(){ return localStorage.getItem("notify_sound") !== "0"; }
+function soundVolume(){ return CHIME_VOLUME[localStorage.getItem("notify_volume")] ?? 1; }
+function ensureAudio(){
+  try{
+    if(!audioCtx){
+      const Ctor = window.AudioContext || window.webkitAudioContext;
+      if(!Ctor) return null;
+      audioCtx = new Ctor();
+    }
+  }catch(e){ return null; }
+  return audioCtx;
+}
+// 启动音频上下文；有了结果（成功或被拒）后按需刷新 🔔 的悬停提示。
+// 返回的仍是最初的 promise，调用方自己处理被拒
+function resumeAudio(ctx){
+  try{
+    const p = ctx.resume();
+    p.then(refreshSoundHint, refreshSoundHint);
+    return p;
+  }catch(e){ return Promise.reject(e); }
+}
+// 在用户手势里调用：开启提醒的点击、页面上的点击/按键、试听按钮。
+// 音频是否可用变了才重画 🔔（每次点击都重设 title 没有必要）
+let soundHintShown = null;
+function refreshSoundHint(){
+  const hint = soundStateHint();
+  if(hint === soundHintShown) return;
+  updateNotifyBtn();   // 里面会记下当前的提示
+}
+function unlockAudio(){
+  const ctx = ensureAudio();
+  if(ctx && ctx.state !== "running"){
+    try{ resumeAudio(ctx).then(refreshSoundHint, refreshSoundHint).catch(() => {}); }
+    catch(e){ /* 保持未启动 */ }
+  }
+  refreshSoundHint();
+}
+// 悬停提示与系统浮层共用：为什么不响、怎么让它响。不为了算提示而提前创建音频上下文
+function soundStateHint(){
+  if(!(window.AudioContext || window.webkitAudioContext)) return "当前浏览器不支持提示音";
+  return audioCtx && audioCtx.state === "running" ? "" : "点一下页面或按试听以启用提示音";
+}
+// 一个音符：基音加两个泛音（2 倍、3 倍频，增益为基音的 0.35 与 0.12），8 毫秒起音后指数衰减。
+// 基音峰值 0.6 × 音量，三路叠加的峰值约 0.88（满幅的九成以内），把可用响度用足
+function chimeTone(ctx, note, at, volume){
+  const wave = note.wave || "sine";
+  [[1, 1], [2, 0.35], [3, 0.12]].forEach(([mult, scale]) => {
+    const osc = ctx.createOscillator(), gain = ctx.createGain();
+    osc.type = wave;
+    osc.frequency.setValueAtTime(note.f * mult, at);
+    gain.gain.setValueAtTime(0.0001, at);
+    gain.gain.exponentialRampToValueAtTime(0.6 * volume * scale, at + 0.008);
+    gain.gain.exponentialRampToValueAtTime(0.0001, at + note.dur);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(at);
+    osc.stop(at + note.dur + 0.02);
+  });
+}
+function chimeLength(notes){
+  return Math.max(...notes.map(n => n.at + n.dur)) + 0.05;
+}
+function chimePlay(ctx, notes){
+  const at = ctx.currentTime + 0.02;
+  notes.forEach(n => chimeTone(ctx, n, at + n.at, soundVolume()));
+  chimeBusyUntil = at + chimeLength(notes);
+}
+function chimeWaitMs(ctx){
+  return Math.ceil((chimeBusyUntil - ctx.currentTime) * 1000) + 20;
+}
+function chimeDrain(){
+  chimeTimer = 0;
+  const ctx = audioCtx;
+  if(!ctx || !chimeQueue.length) return;
+  if(ctx.state !== "running"){ chimeQueue.length = 0; return; }   // 挂起后不会再按时播，丢弃待播
+  if(ctx.currentTime + 0.02 < chimeBusyUntil){
+    chimeTimer = setTimeout(chimeDrain, chimeWaitMs(ctx));
+    return;
+  }
+  chimePlay(ctx, chimeQueue.shift());
+  if(chimeQueue.length) chimeTimer = setTimeout(chimeDrain, chimeWaitMs(ctx));
+}
+// 返回 true 表示已排入播放；false 表示没播（开关关闭、类别未知、浏览器不支持或音频未启动）
+function playChime(kind, preview = false){
+  const notes = CHIME[kind];
+  if(!notes || (!preview && !soundOn())) return false;
+  try{
+    const ctx = ensureAudio();
+    if(!ctx) return false;
+    if(ctx.state !== "running"){
+      // 上下文还没启动：这一次按没播返回（调用方据此保留系统声音），音符进队列。
+      // 只发起一次启动，成功后按序播队列——多个事件各自等恢复会叠成一团
+      if(chimeQueue.length >= 2) return false;
+      chimeQueue.push(notes);
+      if(!chimeResuming){
+        chimeResuming = true;
+        resumeAudio(ctx).then(
+          () => { chimeResuming = false; chimeDrain(); },
+          // 没有用户手势时启动被拒：排队的不可能再播，清空以免占着队列
+          () => { chimeResuming = false; chimeQueue.length = 0; });
+      }
+      return false;
+    }
+    if(ctx.currentTime + 0.02 < chimeBusyUntil){
+      if(chimeQueue.length >= 2) return false;   // 冷却已挡掉绝大多数连发，超出直接丢弃
+      chimeQueue.push(notes);
+      if(!chimeTimer) chimeTimer = setTimeout(chimeDrain, chimeWaitMs(ctx));
+      return true;
+    }
+    chimePlay(ctx, notes);
+    return true;
+  }catch(e){ return false; }
+}
+// pointerup / keydown 在桌面浏览器里是用户手势；iOS Safari 未必把 pointerup 算作手势，
+// 再挂 click 与 touchend 兜底（unlockAudio 幂等，多次触发无害）
+for(const type of ["pointerup", "keydown", "click", "touchend"]) document.addEventListener(type, unlockAudio);
 function maybeNotify(msg){
   if(!msg || !msg.type) return;
   const visible = !document.hidden;
@@ -1908,9 +2045,11 @@ function maybeNotify(msg){
   // 不把回话标题、模型输出、工具名或错误原文带到站外通知/提示条。
   const title = {reply: "新回复", approval: "待审批", failed: "任务失败"}[kind];
   const body = "点击查看会话";
-  if(visible){ pushToast(kind, sid, title, body, key); return; }
+  if(visible){ pushToast(kind, sid, title, body, key); playChime(kind); return; }
+  // 提示音确实播出了才让浏览器通知静音，免得系统默认音和提示音叠在一起；没播出时保留系统声音
+  const sounded = playChime(kind);
   try{
-    const n = new Notification(title, {body: String(body).slice(0, 140), tag: key});
+    const n = new Notification(title, {body: String(body).slice(0, 140), tag: key, silent: sounded});
     n.onclick = () => { openSessionFromAlert(sid); n.close(); };
   }catch(e){ /* 某些平台页面级 Notification 构造可能失败，忽略不影响看板 */ }
 }
@@ -1918,10 +2057,14 @@ function updateNotifyBtn(){
   const btn = document.getElementById("notifybtn");
   if(!btn) return;
   const on = alertOn();
+  // 音频为什么没响（没点过页面 / 浏览器不支持）：悬停不需要点击，刷新后一眼能看到原因
+  const hint = on && soundOn() ? soundStateHint() : "";
+  soundHintShown = soundStateHint();
   btn.textContent = on ? "🔔" : "🔕";
-  btn.title = !on ? "开启提醒（页面可见时显示站内提示，隐藏时发浏览器通知）"
-    : notifyOn() ? "提醒已开启（页面可见时显示站内提示，隐藏时发浏览器通知），点击关闭"
-                 : "提醒已开启（页面可见时显示站内提示；浏览器通知不可用或未授权），点击关闭";
+  btn.title = (!on ? "开启提醒（页面可见时显示站内提示与提示音，隐藏时发浏览器通知）"
+    : notifyOn() ? "提醒已开启（页面可见时显示站内提示与提示音，隐藏时发浏览器通知），点击关闭"
+                 : "提醒已开启（页面可见时显示站内提示与提示音；浏览器通知不可用或未授权），点击关闭")
+    + (hint ? "。" + hint : "");
 }
 function updateDocTitle(){
   const pending = sessions.reduce((sum, s) => sum + (s.pending_interactions || 0), 0);
@@ -5636,6 +5779,20 @@ function notifyFilterHtml(){
       .map(([n, t]) => `<option value="${n}" ${String(n) === v ? "selected" : ""}>${t}</option>`).join("")}
     </select></label></div>`;
 }
+// 提示音设置：开关与音量存 localStorage，浮层每 3 秒重写时按存储值重设；试听不受提醒开关限制
+const CHIME_LABEL = {reply: "新回复", approval: "待审批", failed: "失败"};
+// 音量档位的显示名单独成表：模板里不能出现连续两个左花括号（会被 Jinja 当成表达式）
+const CHIME_VOLUME_LABEL = {low: "低", mid: "中", high: "高"};
+function soundSettingsHtml(){
+  const v = String(soundVolume()), hint = soundStateHint();
+  return `<div class="systimer sysound"><label title="新回复、待审批与任务失败时播放提示音；需开启 header 的提醒">
+    <input type="checkbox" id="notifysound" ${soundOn() ? "checked" : ""}> 提示音</label>
+    <select id="notifyvol" title="提示音音量">${Object.entries(CHIME_VOLUME).map(([k, g]) =>
+      `<option value="${k}" ${String(g) === v ? "selected" : ""}>${CHIME_VOLUME_LABEL[k]}</option>`).join("")}
+    </select>
+    ${Object.keys(CHIME).map(k => `<button class="ibtn secondary" data-chime="${k}" title="试听${CHIME_LABEL[k]}的提示音">试听${CHIME_LABEL[k]}</button>`).join("")}</div>
+    ${hint ? `<div class="mut">${esc(hint)}</div>` : ""}`;
+}
 function sysPopHtml(data){
   if(!data) return '<div class="mut">加载中…</div>';
   // 错误分支也保留操作提示与定时行：已设定的定时仍在跑，错误态下必须还能看到剩余时间并取消
@@ -5659,6 +5816,7 @@ function sysPopHtml(data){
     ${keepAwakeHtml(data)}
     ${systimerHtml(data)}
     ${notifyFilterHtml()}
+    ${soundSettingsHtml()}
     <div class="sysacts"><button class="ibtn danger" data-power="restart">重启</button>
       <button class="ibtn danger" data-power="shutdown">关机</button>
       <button class="ibtn danger" data-power="sleep">睡眠</button></div>`;
@@ -5758,6 +5916,7 @@ async function setSleepTimer(minutes){
 // 不 stopPropagation：syspop 自己的 document 级关闭 handler 已豁免 #sysbtn，
 // 放行冒泡可让队列浮层等其他 document 级浮层借这次点击正常收起
 document.getElementById("notifybtn").addEventListener("click", async () => {
+  unlockAudio();   // 在这次点击里启动音频：刷新页面后提示音要等页面上有过操作才出声
   if(alertOn()){
     localStorage.setItem("notify", "0");
     toasts.length = 0; renderToasts();   // 关掉提醒：已经显示的提示条立即消失
@@ -5792,6 +5951,8 @@ document.getElementById("syspop").addEventListener("change", e => {
   if(!e.target) return;
   if(e.target.id === "keepawake") setKeepAwake(e.target.checked);
   if(e.target.id === "notifymindur") localStorage.setItem("notify_min_duration", e.target.value);
+  if(e.target.id === "notifysound") localStorage.setItem("notify_sound", e.target.checked ? "1" : "0");
+  if(e.target.id === "notifyvol") localStorage.setItem("notify_volume", e.target.value);
 });
 async function endOrphans(body){
   try{
@@ -5826,6 +5987,8 @@ async function setKeepAwake(enabled){
 document.getElementById("syspop").addEventListener("click", e => {
   const btn = e.target.closest && e.target.closest("[data-power]");
   if(btn){ e.preventDefault(); sendPower(btn.dataset.power); return; }
+  const chime = e.target.closest && e.target.closest("[data-chime]");
+  if(chime){ unlockAudio(); playChime(chime.dataset.chime, true); return; }
   const orphanEnd = e.target.closest && e.target.closest("[data-orphan-end]");
   if(orphanEnd){
     if(window.confirm(`结束进程 #${orphanEnd.dataset.orphanEnd}？`))
