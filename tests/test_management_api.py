@@ -133,9 +133,23 @@ class ManagementAPITests(unittest.TestCase):
             self.assertEqual(response.headers['Cache-Control'], 'no-store')
             body = response.read().decode()
         self.assertNotIn(value, body)
-        self.assertEqual(json.loads(body), {'findings': [{'sid': ident, 'line': 1,
-                         'rule': 'github-token', 'count': 1, 'linkable': True}],
-                         'scanned': 1, 'skipped': 0, 'incomplete': False})
+        report = json.loads(body)
+        self.assertEqual(report['scanned'], 1)
+        self.assertEqual(report['skipped'], 0)
+        self.assertFalse(report['incomplete'])
+        finding, = report['findings']
+        self.assertEqual({k: finding[k] for k in
+                          ('sid', 'line', 'rule', 'count', 'editable_count', 'linkable')},
+                         {'sid': ident, 'line': 1, 'rule': 'github-token', 'count': 1,
+                          'editable_count': 1, 'linkable': True})
+        self.assertIsInstance(finding['version'], str)
+        self.assertEqual(len(finding['version']), 64)
+        self.assertEqual(len(finding['details']), 1)
+        detail = finding['details'][0]
+        self.assertEqual(set(detail), {'location', 'length', 'editable', 'snippet'})
+        self.assertEqual(detail['length'], len(value))
+        self.assertTrue(detail['editable'])
+        self.assertIn('<redacted-token>', detail['snippet'])
         self.assertEqual((path.read_bytes(), foreign.read_bytes()), before)
         for payload, headers, status in (
                 ({'project': str(self.project), 'apply': True}, {'Content-Type': 'application/json'}, 400),

@@ -39,6 +39,11 @@ class SecretReportTests(unittest.TestCase):
             record['cwd'] = str(cwd)
         return record
 
+    @staticmethod
+    def brief(row):
+        return {key: row[key] for key in
+                ('sid', 'line', 'rule', 'count', 'editable_count', 'linkable')}
+
     def scan(self, *paths, **options):
         from claude_sessions import secret_report
 
@@ -67,9 +72,22 @@ class SecretReportTests(unittest.TestCase):
         original = path.read_bytes()
         (self.claude / 'settings.json').write_text('无效设置，不应读取', encoding='utf-8')
         result = self.scan(path)
-        self.assertEqual(result, {'findings': [{
-            'sid': path.stem, 'line': 2, 'rule': 'github-token', 'count': 3, 'linkable': True,
-        }], 'scanned': 1, 'skipped': 0, 'incomplete': False})
+        finding, = result['findings']
+        self.assertEqual(self.brief(finding), {
+            'sid': path.stem, 'line': 2, 'rule': 'github-token',
+            'count': 3, 'editable_count': 2, 'linkable': True,
+        })
+        self.assertRegex(finding['version'], r'^[0-9a-f]{64}$')
+        self.assertEqual([(detail['location'], detail['editable'])
+                          for detail in finding['details']],
+                         [('消息正文', True), ('消息正文', True), ('思考', False)])
+        for detail in finding['details']:
+            self.assertEqual(detail['length'], len(TOKEN))
+            self.assertIn('<redacted-token>', detail['snippet'])
+            self.assertNotIn(TOKEN, detail['snippet'])
+        self.assertEqual((result['scanned'], result['skipped'], result['incomplete']),
+                         (1, 0, False))
+        self.assertNotIn(TOKEN, json.dumps(result))
         self.assertEqual(path.read_bytes(), original)
         self.assertEqual(list(path.parent.iterdir()), [path])
 
@@ -131,9 +149,11 @@ class SecretReportTests(unittest.TestCase):
         for paths, linkable in [((), True), ((child,), True), ((old,), False), ((child, old), False)]:
             with self.subTest(paths=paths):
                 result = self.scan(parent, registered_agents={sid: paths})
-                self.assertEqual(result['findings'], [
-                    {'sid': parent.stem, 'line': 1, 'rule': 'github-token', 'count': 1, 'linkable': True},
-                    {'sid': sid, 'line': 1, 'rule': 'github-token', 'count': 1, 'linkable': linkable},
+                self.assertEqual([self.brief(row) for row in result['findings']], [
+                    {'sid': parent.stem, 'line': 1, 'rule': 'github-token',
+                     'count': 1, 'editable_count': 1, 'linkable': True},
+                    {'sid': sid, 'line': 1, 'rule': 'github-token',
+                     'count': 1, 'editable_count': 1, 'linkable': linkable},
                 ])
                 self.assertEqual(result['scanned'], 2)
                 self.assertFalse(result['incomplete'])
@@ -286,9 +306,13 @@ class SecretReportTests(unittest.TestCase):
 
         with patch.object(secret_rules.SecretRules, 'inspect', verify_sparse):
             result = self.scan(path, dense)
-        self.assertEqual(result, {'findings': [{
-            'sid': path.stem, 'line': 1, 'rule': 'github-token', 'count': 1, 'linkable': True,
-        }], 'scanned': 1, 'skipped': 1, 'incomplete': True})
+        finding, = result['findings']
+        self.assertEqual(self.brief(finding), {
+            'sid': path.stem, 'line': 1, 'rule': 'github-token',
+            'count': 1, 'editable_count': 1, 'linkable': True,
+        })
+        self.assertEqual((result['scanned'], result['skipped'], result['incomplete']),
+                         (1, 1, True))
 
     def test_报告上限和调用方给定的部分状态(self):
         from claude_sessions.secret_report import ScanBudget
@@ -339,6 +363,114 @@ class SecretReportTests(unittest.TestCase):
         with (patch.object(secret_report.time, 'monotonic', lambda: now),
               patch.object(secret_rules.SecretRules, 'inspect', advance)):
             self.assertEqual(self.scan(path), {'findings': [], 'scanned': 0, 'skipped': 1, 'incomplete': True})
+
+    def test_详情位置长度与片段不含原值(self):
+        path = self.transcript(
+            'target', UUID(int=1),
+            self.record(self.repo, f'前缀 {TOKEN} 后缀'),
+            {'type': 'assistant', 'message': {'role': 'assistant', 'content': [
+                {'type': 'thinking', 'thinking': f'思考 {TOKEN}', 'signature': 'sig'},
+                {'type': 'tool_use', 'id': 'tu', 'name': 'Bash',
+                 'input': {'command': f'echo {TOKEN}'}},
+                {'type': 'text', 'text': f'回答 {TOKEN}'},
+            ]}},
+            {'type': 'user', 'message': {'role': 'user', 'content': [
+                {'type': 'tool_result', 'tool_use_id': 'tu', 'content': f'结果 {TOKEN}'},
+            ]}},
+            {'type': 'user', 'message': {'role': 'user', 'content': '普通'},
+             'toolUseResult': {
+                 'stdout': f'输出 {TOKEN}',
+                 'stderr': f'错误 {TOKEN}',
+                 'file': {'content': f'文件 {TOKEN}'},
+                 'structuredPatch': [{'lines': [f'+const key = "{TOKEN}";']}],
+             }},
+            {'type': 'assistant', 'message': {'role': 'assistant', 'content': [
+                {'type': 'thinking', 'thinking': TOKEN, 'signature': 'sig-only'},
+            ]}},
+        )
+        result = self.scan(path)
+        by_line = {row['line']: row for row in result['findings']}
+        self.assertEqual([(d['location'], d['length'], d['editable'])
+                          for d in by_line[1]['details']],
+                         [('消息正文', len(TOKEN), True)])
+        self.assertEqual(by_line[1]['details'][0]['snippet'], '前缀 <redacted-token> 后缀')
+        self.assertEqual([(d['location'], d['length'], d['editable'], d['snippet'])
+                          for d in by_line[2]['details']], [
+            ('思考', len(TOKEN), False, '思考 <redacted-token>'),
+            ('工具参数', len(TOKEN), True, 'echo <redacted-token>'),
+            ('消息正文', len(TOKEN), True, '回答 <redacted-token>'),
+        ])
+        self.assertEqual(by_line[2]['count'], 3)
+        self.assertEqual(by_line[2]['editable_count'], 2)
+        self.assertEqual([(d['location'], d['snippet']) for d in by_line[3]['details']],
+                         [('工具结果', '结果 <redacted-token>')])
+        self.assertEqual([(d['location'], d['snippet']) for d in by_line[4]['details']], [
+            ('工具输出', '输出 <redacted-token>'),
+            ('错误输出', '错误 <redacted-token>'),
+            ('文件内容', '文件 <redacted-token>'),
+            ('diff 行', '+const key = "<redacted-token>";'),
+        ])
+        self.assertEqual((by_line[5]['count'], by_line[5]['editable_count'],
+                          by_line[5]['details'][0]['editable']), (1, 0, False))
+        self.assertNotIn(TOKEN, json.dumps(result))
+
+    def test_私钥详情使用私钥占位符(self):
+        pem = ('-----BEGIN RSA PRIVATE KEY-----\n' + 'M' * 64
+               + '\n-----END RSA PRIVATE KEY-----')
+        path = self.transcript('target', UUID(int=1), self.record(self.repo, f'前文 {pem} 后文'))
+        result = self.scan(path)
+        finding, = result['findings']
+        self.assertEqual((finding['rule'], finding['count'], finding['editable_count']),
+                         ('private-key', 1, 1))
+        detail, = finding['details']
+        self.assertEqual(detail['location'], '消息正文')
+        self.assertEqual(detail['length'], len(pem))
+        self.assertEqual(detail['snippet'], '前文 <redacted-private-key> 后文')
+        self.assertNotIn('M' * 64, json.dumps(result))
+
+    def test_详情上限与相邻命中都打码(self):
+        path = self.transcript('target', UUID(int=1),
+                               self.record(self.repo, ' '.join([TOKEN] * 6)))
+        result = self.scan(path)
+        finding, = result['findings']
+        self.assertEqual((finding['count'], finding['editable_count']), (6, 6))
+        self.assertEqual(len(finding['details']), 4)
+        for detail in finding['details']:
+            self.assertNotIn(TOKEN, detail['snippet'])
+            self.assertNotIn('ghp_', detail['snippet'])
+            self.assertIn('<redacted-token>', detail['snippet'])
+        self.assertNotIn(TOKEN, json.dumps(result))
+
+    def test_片段兜底打码未完整命中的令牌前缀(self):
+        path = self.transcript('target', UUID(int=1), self.record(
+            self.repo, f'{TOKEN} 后面 ghp_short 尾巴'))
+        result = self.scan(path)
+        detail = result['findings'][0]['details'][0]
+        self.assertIn('<redacted-token>', detail['snippet'])
+        self.assertNotIn('ghp_short', detail['snippet'])
+        self.assertIn('尾巴', detail['snippet'])
+
+    def test_版本令牌绑定文件与密钥(self):
+        from claude_sessions import secret_report
+
+        path = self.transcript('target', UUID(int=1), self.record(self.repo))
+        info = path.lstat()
+        stamp = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+        finding, = self.scan(path, version_key=b'key-a')['findings']
+        expected = secret_report.finding_version(
+            b'key-a', path.stem, path, stamp, 1, 'github-token')
+        self.assertEqual(finding['version'], expected)
+        self.assertEqual(len(expected), 64)
+        for other in (
+                secret_report.finding_version(b'key-b', path.stem, path, stamp, 1, 'github-token'),
+                secret_report.finding_version(b'key-a', path.stem, path, stamp, 2, 'github-token'),
+                secret_report.finding_version(b'key-a', path.stem, path, stamp, 1, 'gitlab-token'),
+                secret_report.finding_version(
+                    b'key-a', path.stem, path,
+                    (stamp[0], stamp[1], stamp[2] + 1, stamp[3]), 1, 'github-token')):
+            self.assertNotEqual(expected, other)
+        self.assertEqual(expected, secret_report.finding_version(
+            b'key-a', path.stem, Path(str(path)), stamp, 1, 'github-token'))
 
     def test_项目组件及报告可安全回显的会话ID(self):
         from claude_sessions.secret_report import project_contains, valid_sid

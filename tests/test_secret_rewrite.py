@@ -22,6 +22,30 @@ class FauxRules:
         return dict(record, text='<redacted-token>')
 
 
+class MultiRules:
+    """同一字段含两种规则，用于验证按行+规则选择。"""
+
+    def inspect(self, record):
+        text = record.get('text')
+        if not isinstance(text, str):
+            return ()
+        hits = []
+        for rule, needle in (('token-a', 'TOKEN_A'), ('token-b', 'TOKEN_B')):
+            pos = text.find(needle)
+            while pos >= 0:
+                hits.append(SimpleNamespace(field=('text',), start=pos,
+                                            end=pos + len(needle), rule=rule,
+                                            editable=record.get('editable', True)))
+                pos = text.find(needle, pos + len(needle))
+        return tuple(hits)
+
+    def redact(self, record, hits):
+        text = record.get('text', '')
+        for hit in sorted(hits, key=lambda hit: hit.start, reverse=True):
+            text = text[:hit.start] + '<redacted-token>' + text[hit.end:]
+        return dict(record, text=text)
+
+
 class FileGuard:
     """用真文件测试事务，代替不可在其他平台移植的共享限制。"""
 
@@ -66,10 +90,11 @@ class SecretRewriteTests(unittest.TestCase):
         self.path = Path(tmp.name) / 'sample.jsonl'
         self.guard = FileGuard(self.path)
 
-    def run_rewrite(self, selection=None, allow_write=lambda source: True, rules=None):
+    def run_rewrite(self, selection=None, allow_write=lambda source: True, rules=None,
+                    line_rules=None):
         return rewrite.rewrite_file(self.path, rules or FauxRules(), selection=selection,
                                     mark_key=self.key, allow_write=allow_write,
-                                    guard_factory=self.guard.open)
+                                    guard_factory=self.guard.open, line_rules=line_rules)
 
     def assert_original(self, original):
         self.assertEqual(self.path.read_bytes(), original)
@@ -172,4 +197,54 @@ class SecretRewriteTests(unittest.TestCase):
             result = rewrite.rewrite_file(self.path, FauxRules(), selection=None,
                                           mark_key=None, allow_write=lambda _: True)
         self.assertEqual(result.status, 'unsupported')
+        self.assert_original(self.hit)
+
+    def test_line_rules_only_redacts_target_line_and_rule_and_preserves_bytes(self):
+        first = b'{"text":"TOKEN_A TOKEN_B"}\n'
+        second = b'{"text":"TOKEN_A TOKEN_B"}\n'
+        third = b'{"text":"TOKEN_A"}\r\n'
+        self.path.write_bytes(first + second + third)
+        result = self.run_rewrite(rules=MultiRules(), line_rules={2: {'token-a'}})
+        self.assertEqual(result.status, 'changed')
+        self.assertEqual(result.counts, {'token-a': 1})
+        expected_second = b'{"text":"<redacted-token> TOKEN_B"}\n'
+        self.assertEqual(self.path.read_bytes(), first + expected_second + third)
+        self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+
+    def test_line_rules_requires_every_target_rule_and_never_partially_commits(self):
+        original = b'{"text":"TOKEN_A"}\n' + b'{"text":"TOKEN_B"}\n'
+        for targets in ({1: {'token-b'}}, {3: {'token-a'}},
+                        {1: {'token-a'}, 2: {'token-a'}},
+                        {1: {'token-a', 'token-b'}}):
+            with self.subTest(targets=targets):
+                self.path.write_bytes(original)
+                self.assertEqual(self.run_rewrite(rules=MultiRules(), line_rules=targets).status,
+                                 'stale')
+                self.assert_original(original)
+        protected = b'{"text":"TOKEN_A","editable":false}\n'
+        self.path.write_bytes(protected)
+        self.assertEqual(self.run_rewrite(rules=MultiRules(), line_rules={1: {'token-a'}}).status,
+                         'stale')
+        self.assert_original(protected)
+
+    def test_line_rules_and_selection_are_mutually_exclusive(self):
+        self.path.write_bytes(self.hit)
+        mark = rewrite.mark_line(0, self.hit, self.key)
+        result = self.run_rewrite(selection={0: mark}, line_rules={1: {'test-token'}})
+        self.assertEqual(result.status, 'invalid')
+        self.assert_original(self.hit)
+
+    def test_invalid_line_rules_rejected_without_writing(self):
+        self.path.write_bytes(self.hit)
+        for targets in (
+                [1], {0: {'test-token'}}, {-1: {'test-token'}}, {True: {'test-token'}},
+                {1.0: {'test-token'}}, {1: 'test-token'}, {1: set()}, {1: {''}},
+                {1: {123}}, {1: {'ok', ''}}):
+            with self.subTest(targets=targets):
+                self.assertEqual(self.run_rewrite(line_rules=targets).status, 'invalid')
+                self.assert_original(self.hit)
+
+    def test_empty_line_rules_is_unchanged(self):
+        self.path.write_bytes(self.hit)
+        self.assertEqual(self.run_rewrite(line_rules={}).status, 'unchanged')
         self.assert_original(self.hit)

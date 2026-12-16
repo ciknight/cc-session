@@ -4,6 +4,7 @@ from __future__ import annotations
 import hmac
 import json
 import os
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, Callable, Mapping, Optional
@@ -84,12 +85,40 @@ def _copy_prefix(source, stage, offset, resume_at):
     source.seek(resume_at)
 
 
+def _normalize_line_rules(line_rules):
+    """校验 1 基行号 -> 允许规则集合；非法时返回 None。"""
+    try:
+        items = line_rules.items()
+    except AttributeError:
+        return None
+    result = {}
+    for line_no, allowed in items:
+        if type(line_no) is not int or line_no <= 0:
+            return None
+        if (not isinstance(allowed, Collection) or isinstance(allowed, (str, bytes))
+                or not allowed):
+            return None
+        values = set()
+        for rule in allowed:
+            if not isinstance(rule, str) or not rule:
+                return None
+            values.add(rule)
+        result[line_no] = values
+    return result
+
+
 def rewrite_file(path: Path, rules: SecretRules, *, selection: Optional[Mapping[int, LineMark]],
                  mark_key: Optional[bytes], allow_write: Callable[[BinaryIO], bool],
-                 guard_factory: Callable = open_rewrite_guard) -> RewriteResult:
+                 guard_factory: Callable = open_rewrite_guard,
+                 line_rules: Optional[Mapping[int, Collection[str]]] = None) -> RewriteResult:
     """只提交完整且通过两次复核的输出；结果不携带行内容或异常原文。"""
+    if selection is not None and line_rules is not None:
+        return RewriteResult('invalid')
     marks = None if selection is None else dict(selection)
     if marks and mark_key is None:
+        return RewriteResult('invalid')
+    remaining = None if line_rules is None else _normalize_line_rules(line_rules)
+    if line_rules is not None and remaining is None:
         return RewriteResult('invalid')
     try:
         with guard_factory(path) as guard:
@@ -102,7 +131,7 @@ def rewrite_file(path: Path, rules: SecretRules, *, selection: Optional[Mapping[
             counts = {}
             stage = None
             offset = 0
-            for raw in source:
+            for line_no, raw in enumerate(source, 1):
                 end = offset + len(raw)
                 record = _record(raw)
                 output = raw
@@ -110,26 +139,36 @@ def rewrite_file(path: Path, rules: SecretRules, *, selection: Optional[Mapping[
                 if mark is not None and (mark.offset != offset or not hmac.compare_digest(
                         mark.tag, mark_line(offset, raw, mark_key).tag)):
                     return RewriteResult('stale')
-                if marks is None or mark is not None:
+                hits = ()
+                if remaining is not None:
+                    allowed = remaining.get(line_no)
+                    if allowed:
+                        hits = tuple(hit for hit in rules.inspect(record)
+                                     if hit.editable and hit.rule in allowed)
+                        for hit in hits:
+                            allowed.discard(hit.rule)
+                elif marks is None or mark is not None:
                     hits = tuple(hit for hit in rules.inspect(record) if hit.editable)
-                    if hits:
-                        redacted = rules.redact(record, hits)
-                        if redacted != record:
-                            try:
-                                output = json.dumps(redacted, ensure_ascii=False, allow_nan=False,
-                                                    separators=(',', ':')).encode('utf-8')
-                            except (ValueError, RecursionError, TypeError):
-                                raise _InvalidLine from None
-                            output += b'\r\n' if raw.endswith(b'\r\n') else b'\n'
-                            if stage is None:
-                                stage = guard.open_stage()
-                                _copy_prefix(source, stage, offset, end)
-                            for hit in hits:
-                                counts[hit.rule] = counts.get(hit.rule, 0) + 1
+                if hits:
+                    redacted = rules.redact(record, hits)
+                    if redacted != record:
+                        try:
+                            output = json.dumps(redacted, ensure_ascii=False, allow_nan=False,
+                                                separators=(',', ':')).encode('utf-8')
+                        except (ValueError, RecursionError, TypeError):
+                            raise _InvalidLine from None
+                        output += b'\r\n' if raw.endswith(b'\r\n') else b'\n'
+                        if stage is None:
+                            stage = guard.open_stage()
+                            _copy_prefix(source, stage, offset, end)
+                        for hit in hits:
+                            counts[hit.rule] = counts.get(hit.rule, 0) + 1
                 if stage is not None:
                     stage.write(output)
                 offset = end
             if marks:
+                return RewriteResult('stale')
+            if remaining is not None and any(remaining.values()):
                 return RewriteResult('stale')
             if stage is None:
                 return RewriteResult('unchanged')

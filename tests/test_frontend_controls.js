@@ -60,7 +60,11 @@ function boot(fetch = async () => { throw Error('unexpected fetch'); }, windowEx
 }
 const response = data => ({ok:true, status:200, json:async()=>data});
 
-const secretItem = {sid:'sid-a', line:12, rule:'github-token', count:2, linkable:true};
+const SECRET_VERSION = 'a'.repeat(64);
+const secretDetail = (over = {}) => ({location:'消息正文', length:40, editable:true,
+  snippet:'前文<redacted-token>后文', ...over});
+const secretItem = {sid:'sid-a', line:12, rule:'github-token', count:2, editable_count:2,
+  linkable:true, version:SECRET_VERSION, details:[secretDetail()]};
 const secretReport = (findings = [], incomplete = false) =>
   ({findings, scanned:1, skipped:incomplete ? 1 : 0, incomplete});
 const secretProjects = '[{id:"sid-a",project:"/p &?"},{id:"sid-b",project:"/q"}]';
@@ -74,14 +78,15 @@ test('密钥报告仅由项目工具栏发起，折叠重开和列表刷新保�
   const b=boot(async (url, opts) => {
     if(url==='/projects/secret-scan'){
       calls.push([opts.method, opts.headers['Content-Type'], JSON.parse(opts.body)]);
-      return response(secretReport([secretItem, {sid:'<only-id>', line:23, rule:'<unknown-rule>', count:1, linkable:false}], true));
+      return response(secretReport([secretItem, {sid:'<only-id>', line:23, rule:'<unknown-rule>', count:1,
+        editable_count:0, linkable:false, version:SECRET_VERSION, details:[]}], true));
     }
     if(url==='/sessions') return response([{id:'sid-a',project:'/p &?',title:'updated'}]);
     throw Error('unexpected fetch');
   });
   showSecretProject(b);
   assert.match(b.node('main').innerHTML, /密钥检查/);
-  assert.match(b.node('main').innerHTML, /只读检查，不会修改记录/);
+  assert.match(b.node('main').innerHTML, /检查不改记录；替换仅在你确认后修改所选命中/);
   assert.equal(b.node('secrettoggle').dataset.attr_aria_expanded,'false');
   const search=b.node('sessionquery'), input=search.oninput, writes=b.node('main').htmlWrites;
   assert.deepEqual(calls, []);
@@ -173,6 +178,164 @@ test('密钥报告在途关闭和重开不另发检查，关闭期间完成也�
   assert.equal(pending.length,1);
   assert.match(b.node('secretstatus').textContent,/检查完成/);
   assert.match(b.node('secretfindings').innerHTML,/sid-a/);
+});
+
+test('密钥报告展示可折叠打码详情与可替换条件', async () => {
+  const report = secretReport([
+    {...secretItem, count:3, editable_count:2,
+      details:[secretDetail({location:'工具参数', length:51,
+        snippet:'前文 <b>x</b> & <redacted-token>\n后文'})]},
+    {sid:'sid-b', line:2, rule:'private-key', count:1, editable_count:0, linkable:true,
+      version:SECRET_VERSION, details:[secretDetail({location:'工具结果', length:12, editable:false,
+        snippet:'<redacted-private-key>'})]},
+    {sid:'sid-c', line:4, rule:'<script>alert(1)</script>', count:1, editable_count:1, linkable:false,
+      version:SECRET_VERSION, details:[]},
+  ]);
+  const b = boot(async url => url === '/projects/secret-scan' ? response(report)
+    : Promise.reject(Error('unexpected fetch')));
+  showSecretProject(b);
+  await b.node('secrettoggle').onclick();
+  const html = b.node('secretfindings').innerHTML;
+  assert.match(html, /<details class="fold secret-details"><summary>详情（1）<\/summary>/);
+  assert.match(html, /工具参数 · 51 字符/);
+  assert.match(html, /前文 &lt;b&gt;x&lt;\/b&gt; &amp; &lt;redacted-token&gt;\n后文/);
+  assert.doesNotMatch(html, /<b>x<\/b>/);
+  assert.match(html, /另有 2 处未展开/);
+  assert.match(html, /工具结果 · 12 字符 · 不可改写/);
+  assert.equal((html.match(/data-secret-replace-index/g) || []).length, 1);
+  assert.match(html, /命中不可安全改写，无法替换/);
+  assert.match(html, /会话身份不唯一，无法在此替换/);
+  assert.doesNotMatch(html, /script|unknown-rule/);
+});
+
+test('密钥替换需确认，请求带版本且成功后重新检查', async () => {
+  const confirms = [], replaceCalls = [], scanCalls = [];
+  let allowConfirm = false, finishReplace = null;
+  const b = boot(async (url, opts) => {
+    if(url === '/projects/secret-scan'){
+      scanCalls.push(JSON.parse(opts.body));
+      return response(scanCalls.length === 1 ? secretReport([secretItem]) : secretReport([]));
+    }
+    if(url === '/projects/secret-replace'){
+      replaceCalls.push({method: opts.method, headers: opts.headers, body: JSON.parse(opts.body)});
+      return new Promise(resolve => { finishReplace = resolve; });
+    }
+    throw Error('unexpected fetch ' + url);
+  }, {confirm: msg => { confirms.push(msg); return allowConfirm; }});
+  showSecretProject(b);
+  await b.node('secrettoggle').onclick();
+  assert.equal(scanCalls.length, 1);
+  const clickReplace = () => b.node('secretfindings').onclick({
+    target: {closest: sel => sel === '[data-secret-replace-index]'
+      ? {dataset:{secretReplaceIndex:'0'}} : null},
+    preventDefault(){}});
+  await clickReplace();
+  assert.equal(confirms.length, 1);
+  assert.match(confirms[0], /sid-a/);
+  assert.match(confirms[0], /第 12 行/);
+  assert.match(confirms[0], /GitHub 令牌/);
+  assert.match(confirms[0], /2 处可改写命中/);
+  assert.match(confirms[0], /不可撤回/);
+  assert.match(confirms[0], /吊销或轮换/);
+  assert.equal(replaceCalls.length, 0);
+  assert.equal(scanCalls.length, 1);
+  allowConfirm = true;
+  const pending = clickReplace();
+  await flush();
+  assert.equal(replaceCalls.length, 1);
+  assert.equal(replaceCalls[0].method, 'POST');
+  assert.equal(replaceCalls[0].headers['Content-Type'], 'application/json');
+  assert.deepEqual(replaceCalls[0].body, {project:'/p &?', sid:'sid-a', line:12,
+    rule:'github-token', version:SECRET_VERSION});
+  assert.match(b.node('secretfindings').innerHTML, /data-secret-replace-index="0"[^>]*disabled/);
+  assert.equal(b.node('secretretry').dataset.attr_aria_disabled, 'true');
+  await clickReplace();
+  assert.equal(replaceCalls.length, 1);
+  assert.equal(confirms.length, 2);   // 第二次点击在请求中直接返回，不再弹确认
+  await b.node('secretretry').onclick();
+  assert.equal(scanCalls.length, 1);  // 替换进行中不能启动并发重扫
+  finishReplace(response({status:'changed', counts:{'github-token':2}}));
+  await pending;
+  assert.equal(scanCalls.length, 2);
+  assert.match(b.node('secretstatus').textContent, /未发现疑似密钥/);
+  assert.match(b.node('secretstatus').textContent, /已替换 2 处命中/);
+  assert.doesNotMatch(b.node('secretfindings').innerHTML, /sid-a/);
+});
+
+test('密钥替换失败在行内提示且不自动重扫', async () => {
+  let mode = 'stale', scanCalls = 0, replaceCalls = 0;
+  const replies = {
+    stale: [409, {status:'stale'}],
+    invalid: [409, {status:'invalid'}],
+    notFound: [404, {status:'not_found'}],
+    busy: [423, {status:'busy'}],
+    unsupported: [501, {status:'unsupported'}],
+    failed: [500, {status:'failed'}],
+    tooMany: [429, {error:'RAW'}],
+  };
+  const b = boot(async url => {
+    if(url === '/projects/secret-scan'){
+      scanCalls++;
+      return response(secretReport([secretItem]));
+    }
+    if(url === '/projects/secret-replace'){
+      replaceCalls++;
+      const [status, body] = replies[mode];
+      return {ok: false, status, json: async () => body};
+    }
+    throw Error('unexpected fetch ' + url);
+  });
+  showSecretProject(b);
+  await b.node('secrettoggle').onclick();
+  const clickReplace = async () => {
+    await b.node('secretfindings').onclick({
+      target: {closest: sel => sel === '[data-secret-replace-index]'
+        ? {dataset:{secretReplaceIndex:'0'}} : null},
+      preventDefault(){}});
+  };
+  for(const [m, pattern] of [
+    ['stale', /已变化/], ['invalid', /无法安全改写/], ['notFound', /不存在/], ['busy', /活跃进程/],
+    ['unsupported', /不支持安全替换/], ['failed', /替换失败/], ['tooMany', /稍后重试/],
+  ]){
+    mode = m;
+    await clickReplace();
+    assert.match(b.node('secretfindings').innerHTML, pattern);
+    assert.doesNotMatch(b.node('secretfindings').innerHTML, /RAW/);
+  }
+  assert.equal(scanCalls, 1);
+  assert.equal(replaceCalls, 7);
+});
+
+test('切换项目后旧替换响应不污染当前报告', async () => {
+  const pending = [];
+  const b = boot(async (url, opts) => {
+    if(url === '/projects/secret-scan'){
+      const body = JSON.parse(opts.body);
+      const row = {...secretItem, sid: body.project === '/p &?' ? 'sid-a' : 'sid-b'};
+      return response(secretReport([row]));
+    }
+    if(url === '/projects/secret-replace')
+      return new Promise(resolve => pending.push(resolve));
+    throw Error('unexpected fetch ' + url);
+  });
+  showSecretProject(b);
+  await b.node('secrettoggle').onclick();
+  const oldReplace = b.node('secretfindings').onclick({
+    target: {closest: sel => sel === '[data-secret-replace-index]'
+      ? {dataset:{secretReplaceIndex:'0'}} : null},
+    preventDefault(){}});
+  await flush();
+  assert.equal(pending.length, 1);
+  showSecretProject(b, '/q');
+  await b.node('secrettoggle').onclick();
+  assert.match(b.node('secretfindings').innerHTML, /sid-b/);
+  const statusBefore = b.node('secretstatus').textContent;
+  pending[0](response({status:'changed', counts:{'github-token':1}}));
+  await oldReplace;
+  assert.equal(pending.length, 1);
+  assert.match(b.node('secretfindings').innerHTML, /sid-b/);
+  assert.doesNotMatch(b.node('secretfindings').innerHTML, /sid-a/);
+  assert.equal(b.node('secretstatus').textContent, statusBefore);
 });
 
 test('密钥徽标仅按列表和快照分组，增量提示遇到在途列表只补一次且不刷新会话', async () => {

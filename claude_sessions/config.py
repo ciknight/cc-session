@@ -43,8 +43,10 @@ BACKFILL_RETRY_SECONDS = 5.0
 BACKFILL_AGENT_WINDOW_SECONDS = 120.0
 
 # 发布安全门槛，不接受环境变量、命令行或网页覆盖。Windows 原子改名仅按目标名称，
-# 不能同时持续禁止第三方改名并按预期文件身份提交；后台与网页版均只读，测试用假转录覆盖写入实现。
+# 不能同时持续禁止第三方改名并按预期文件身份提交；后台自动清理继续保持关闭。
 SECRET_TRANSCRIPT_WRITES = False
+# 网页手动替换开关：仅对用户在报告里逐条确认的命中原位脱敏，与后台自动清理分离。
+SECRET_WEB_REPLACE = True
 # 网页报告：只读且受预算约束，不另外启动扫描队列。
 SECRET_SCAN_ENTRY_LIMIT = 10_000
 SECRET_SCAN_HTTP_BODY_LIMIT = 16 * 1024

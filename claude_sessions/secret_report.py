@@ -1,5 +1,6 @@
 """对看板已选项目的转录做限额只读检查；不读取任何凭据配置。"""
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -10,6 +11,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path, PureWindowsPath
 from typing import Collection, Iterable, Mapping, Optional
 
+from .secret_display import KEY_MASK, TOKEN_MASK, mask_text
 from .secret_rules import SecretRules
 
 
@@ -30,13 +32,38 @@ _MAX_DATA_SEARCH = 32 * 1024 * 1024
 SCOPED_TRANSCRIPT_MAX_BYTES = 32 * 1024 * 1024
 
 
+_MAX_DETAILS_PER_FINDING = 4
+_DETAIL_CONTEXT = 80
+
+
+@dataclass(frozen=True)
+class FindingDetail:
+    location: str
+    length: int
+    editable: bool
+    snippet: str
+
+
 @dataclass(frozen=True)
 class Finding:
     sid: str
     line: int
     rule: str
     count: int
+    editable_count: int
     linkable: bool
+    version: str
+    details: tuple[FindingDetail, ...] = ()
+
+
+def finding_version(version_key: Optional[bytes], sid: str, path: Path, stamp: tuple,
+                    line: int, rule: str) -> str:
+    """绑定会话、文件身份/大小/mtime、行号与规则的不可伪造令牌。"""
+    material = json.dumps(
+        [sid, str(Path(path).absolute()), list(stamp), line, rule],
+        ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hmac.new(version_key if version_key is not None else b"",
+                    material, hashlib.sha256).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -312,7 +339,121 @@ def _check_rule_work(record, usage):
             stack.append(iter(value.values()))
 
 
-def _report_file(item, project, rules, usage, slots, linkable):
+def _field_string(record, field):
+    """按 SecretHit.field 的白名单路径取回字符串；不解析任意键名。"""
+    target = record
+    for part in field:
+        if isinstance(target, list):
+            if type(part) is not int or not 0 <= part < len(target):
+                return None
+            target = target[part]
+        elif isinstance(target, dict):
+            if type(part) is int:
+                items = tuple(target.items())
+                if not 0 <= part < len(items):
+                    return None
+                target = items[part][1]
+            elif isinstance(part, str):
+                if part not in target:
+                    return None
+                target = target[part]
+            else:
+                return None
+        else:
+            return None
+    return target if isinstance(target, str) else None
+
+
+def _detail_location(record, field):
+    """把稳定字段路径映射为固定位置标签，不输出任意 JSON 键名或工具名。"""
+    if field == ("content",):
+        return "系统内容"
+    if field and field[0] == "toolUseResult":
+        if field == ("toolUseResult", "stdout"):
+            return "工具输出"
+        if field == ("toolUseResult", "stderr"):
+            return "错误输出"
+        if len(field) >= 3 and field[1] == "file" and field[2] == "content":
+            return "文件内容"
+        if len(field) >= 2 and field[1] == "structuredPatch":
+            return "diff 行"
+        return "工具结果"
+    if len(field) >= 2 and field[0] == "message" and field[1] == "content":
+        if len(field) == 2:
+            return "消息正文"
+        message = record.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        block = None
+        if (isinstance(content, list) and len(field) >= 3 and type(field[2]) is int
+                and 0 <= field[2] < len(content)):
+            candidate = content[field[2]]
+            if isinstance(candidate, dict):
+                block = candidate
+        kind = block.get("type") if block is not None else None
+        if kind == "thinking":
+            return "思考"
+        if kind == "tool_use":
+            return "工具参数"
+        if kind == "tool_result":
+            return "工具结果"
+        if kind == "text":
+            return "消息正文"
+        return "消息内容"
+    return "转录内容"
+
+
+def _detail_snippet(text, target, all_hits):
+    """生成目标命中附近的打码上下文；窗口内所有命中整体替换为占位符。"""
+    if not isinstance(text, str) or not text:
+        return ""
+    size = len(text)
+    start = max(0, min(target.start, size))
+    end = max(start, min(target.end, size))
+    start_w = max(0, start - _DETAIL_CONTEXT)
+    end_w = min(size, end + _DETAIL_CONTEXT)
+    spans = []
+    for hit in all_hits:
+        if hit.field != target.field:
+            continue
+        left, right = max(start_w, hit.start), min(end_w, hit.end)
+        if left < right:
+            spans.append((left, right, hit.rule))
+    left, right = max(start_w, start), min(end_w, end)
+    if left < right:
+        spans.append((left, right, target.rule))
+    merged = []
+    for left, right, rule in sorted(spans):
+        if merged and left <= merged[-1][1]:
+            prev_left, prev_right, prev_rule = merged[-1]
+            merged[-1] = (prev_left, max(prev_right, right),
+                          "private-key" if "private-key" in (prev_rule, rule) else prev_rule)
+        else:
+            merged.append((left, right, rule))
+    pieces = ["…"] if start_w > 0 else []
+    cursor = start_w
+    for left, right, rule in merged:
+        if left > cursor:
+            pieces.append(text[cursor:left])
+        pieces.append(KEY_MASK if rule == "private-key" else TOKEN_MASK)
+        cursor = max(cursor, right)
+    if cursor < end_w:
+        pieces.append(text[cursor:end_w])
+    if end_w < size:
+        pieces.append("…")
+    return mask_text("".join(pieces))
+
+
+def _build_details(record, rule_hits, all_hits):
+    details = []
+    for hit in rule_hits[:_MAX_DETAILS_PER_FINDING]:
+        text = _field_string(record, hit.field)
+        snippet = _detail_snippet(text, hit, all_hits) if text is not None else ""
+        details.append(FindingDetail(_detail_location(record, hit.field),
+                                     max(0, hit.end - hit.start), bool(hit.editable), snippet))
+    return tuple(details)
+
+
+def _report_file(item, project, rules, usage, slots, linkable, version_key=None):
     item.check()
     if 2 * item.stamp[2] > usage.limits.max_bytes - usage.bytes:
         # 本文件没法完成两遍，不为它消耗预算；较小的文件仍有机会完成。
@@ -342,12 +483,20 @@ def _report_file(item, project, rules, usage, slots, linkable):
                 continue  # 报告已满，但仍要完成稳定性复核才发布本文件的结果。
             record = _record(raw)
             _check_rule_work(record, usage)
-            counts = Counter(hit.rule for hit in rules.inspect(record) if hit.rule in _RULE_NAMES)
-            for rule, count in counts.items():
+            all_hits = tuple(rules.inspect(record))
+            grouped = {}
+            for hit in all_hits:
+                if hit.rule in _RULE_NAMES:
+                    grouped.setdefault(hit.rule, []).append(hit)
+            for rule, rule_hits in grouped.items():
                 if len(findings) >= slots:
                     overflow = True
                     break
-                findings.append(Finding(item.sid, line, rule, count, linkable))
+                version = finding_version(version_key, item.sid, item.path, item.stamp, line, rule)
+                findings.append(Finding(
+                    item.sid, line, rule, len(rule_hits),
+                    sum(1 for hit in rule_hits if hit.editable),
+                    linkable, version, _build_details(record, rule_hits, all_hits)))
         if offset != len(digests):
             raise _Uncertain
         item.check(source)
@@ -383,7 +532,8 @@ def _agent_paths(parent, usage):
 
 def scan_project(claude_dir: Path, project: str, main_paths: Iterable[Path],
                  linkable_sids: Collection[str], *, incomplete: bool = False,
-                 budget=None, registered_agents: Optional[Mapping[str, Collection[Path]]] = None) -> dict:
+                 budget=None, registered_agents: Optional[Mapping[str, Collection[Path]]] = None,
+                 version_key: Optional[bytes] = None) -> dict:
     """只查快照指定的主转录与其子代理；全局子代理登记仅用于排除导航歧义。"""
     limits = budget if budget is not None else ScanBudget()
     usage = _Usage(limits)
@@ -396,7 +546,8 @@ def scan_project(claude_dir: Path, project: str, main_paths: Iterable[Path],
     def scan_file(item, linkable):
         nonlocal scanned
         rows, overflow = _report_file(item, project_parts, rules, usage,
-                                      limits.max_findings - len(findings), linkable)
+                                      limits.max_findings - len(findings), linkable,
+                                      version_key)
         scanned += 1
         findings.extend(asdict(row) for row in rows)
         return overflow

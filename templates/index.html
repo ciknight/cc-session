@@ -53,6 +53,13 @@ main{overflow-y:auto;padding:12px 18px;min-width:0}
 #secretreport{margin-bottom:12px}
 #secretreport ul{margin:8px 0;padding-inline-start:22px;overflow-wrap:anywhere}
 #secretretry[aria-disabled="true"]{opacity:.6;cursor:default}
+#secretfindings li{margin-bottom:6px}
+#secretfindings .secret-row-line{display:flex;align-items:flex-start;gap:6px;flex-wrap:wrap}
+#secretfindings .secret-replace{padding:1px 8px;font-size:12px}
+#secretfindings .secret-replace:disabled{opacity:.5;cursor:default}
+#secretfindings .secret-details{margin:4px 0 0}
+#secretfindings .secret-hits{padding-inline-start:18px}
+#secretfindings .secret-snippet{white-space:pre-wrap;overflow-wrap:anywhere;margin:4px 0 6px;padding:6px 8px;background:var(--card2);border-radius:6px;font:12px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace}
 .scard{background:var(--card);border:1px solid var(--bd);border-radius:8px;padding:10px 12px;margin:8px 0;cursor:pointer}
 .scard:hover{border-color:var(--acc)}
 .stitle{font-weight:600;margin:2px 0}
@@ -2756,39 +2763,61 @@ const SECRET_RULE_NAMES = new Map([
 ]);
 function bindSecretReport(panel){
   const project = panel.key;
-  if(!secretReports.has(project)) secretReports.set(project, {open: false, result: null, error: "", request: null});
+  if(!secretReports.has(project)) secretReports.set(project, {
+    open: false, result: null, error: "", request: null, notice: "", replacing: null, rowErrors: new Map()});
   const state = secretReports.get(project);
   const toggle = document.getElementById("secrettoggle"), box = document.getElementById("secretreport");
   const current = () => curPanel === panel && !toggle.hidden && !view.session && !view.new && !view.pending
     && !view.hosted && !view.usage && view.project === project;
   const retry = document.getElementById("secretretry"), status = document.getElementById("secretstatus");
   const findings = document.getElementById("secretfindings");
-  let painted;
+  const ruleName = rule => SECRET_RULE_NAMES.get(rule) || "疑似密钥";
+  let painted, paintedDyn;
   const paint = () => {
     toggle.setAttribute("aria-expanded", String(state.open));
     box.hidden = toggle.hidden || !state.open;
-    retry.setAttribute("aria-disabled", String(!!state.request));  // 保持键盘焦点；实际禁重入由请求实例守卫
+    retry.setAttribute("aria-disabled", String(!!(state.request || state.replacing)));  // 保持键盘焦点；实际禁重入由请求实例守卫
     const data = state.result;
     const summary = data ? `已检查 ${data.scanned} 份记录，跳过 ${data.skipped} 份。` : "";
-    const text = state.request ? "正在检查此项目…" : state.error || (!data ? "尚未检查。"
+    const base = state.error || ((!data ? "尚未检查。"
       : (data.incomplete ? "部分完成：还有记录未能完整检查。"
-         : data.findings.length ? "检查完成。" : "未发现疑似密钥。") + summary);
+         : data.findings.length ? "检查完成。" : "未发现疑似密钥。") + summary)
+      + (state.notice ? " " + state.notice : ""));
+    const text = state.request ? "正在检查此项目…" : base;
     if(status.textContent !== text) status.textContent = text;
-    if(painted === data) return;
+    const dyn = JSON.stringify([state.replacing ? state.replacing.index : null,
+      [...state.rowErrors.entries()]]);
+    if(painted === data && paintedDyn === dyn) return;
     painted = data;
-    findings.innerHTML = (data?.findings || []).map(row => {
-      const sid = esc(row.sid), name = SECRET_RULE_NAMES.get(row.rule) || "疑似密钥";
+    paintedDyn = dyn;
+    findings.innerHTML = (data?.findings || []).map((row, i) => {
+      const sid = esc(row.sid), name = ruleName(row.rule);
       const link = row.linkable ? `<a data-secret-sid="${sid}" href="${esc(routePath({project, session: row.sid, secretCheck: true}))}">${sid}</a>` : sid;
-      return `<li>${link} · 第 ${row.line} 行 · ${name} · ${row.count} 次</li>`;
+      let action;
+      if(!row.linkable) action = '<span class="mut secret-replace-note">会话身份不唯一，无法在此替换</span>';
+      else if(!(row.editable_count > 0)) action = '<span class="mut secret-replace-note">命中不可安全改写，无法替换</span>';
+      else action = `<button class="back secret-replace" type="button" data-secret-replace-index="${i}"` +
+        `${state.replacing ? ' disabled aria-disabled="true"' : ""}>替换</button>`;
+      const details = row.details.length ? `<details class="fold secret-details"><summary>详情（${row.details.length}）</summary>` +
+        `<ul class="secret-hits">${row.details.map(d =>
+          `<li><div class="mut">${esc(d.location)} · ${d.length} 字符${d.editable ? "" : " · 不可改写"}</div>` +
+          `<pre class="secret-snippet">${esc(d.snippet)}</pre></li>`).join("")}</ul>` +
+        (row.count > row.details.length
+          ? `<div class="mut">另有 ${row.count - row.details.length} 处未展开</div>` : "") +
+        `</details>` : "";
+      const rowError = state.rowErrors.get(i);
+      return `<li><div class="secret-row-line">${link} · 第 ${row.line} 行 · ${name} · ${row.count} 次 ${action}</div>` +
+        details + (rowError ? `<div class="terror">${esc(rowError)}</div>` : "") + `</li>`;
     }).join("");
   };
   const scan = async () => {
-    if(!current() || !state.open || state.request) return;
+    if(!current() || !state.open || state.request || state.replacing) return;
     const request = state.request = {};
     // 请求归项目而不是旧 DOM；切走再回来继续等原请求，不会撞上服务仍在运行的同一次检查。
     const ownsRequest = () => state.request === request;
     state.error = "";
     state.result = null;
+    state.rowErrors.clear();
     paint();
     try{
       const r = await fetchT("/projects/secret-scan", {method: "POST",
@@ -2798,9 +2827,16 @@ function bindSecretReport(panel){
       if(!r.ok) throw Error();
       const data = await r.json();
       const count = n => Number.isSafeInteger(n) && n >= 0;
+      const validDetail = d => !!d && typeof d === "object" && typeof d.location === "string"
+        && !!d.location && Number.isSafeInteger(d.length) && d.length > 0
+        && typeof d.editable === "boolean" && typeof d.snippet === "string";
+      const validFinding = row => !!row && typeof row === "object" && typeof row.sid === "string" && !!row.sid
+        && Number.isSafeInteger(row.line) && row.line >= 1 && typeof row.rule === "string" && !!row.rule
+        && count(row.count) && count(row.editable_count) && row.editable_count <= row.count
+        && typeof row.linkable === "boolean" && typeof row.version === "string" && !!row.version
+        && Array.isArray(row.details) && row.details.length <= row.count && row.details.every(validDetail);
       if(!Array.isArray(data?.findings) || !count(data.scanned) || !count(data.skipped)
-        || typeof data.incomplete !== "boolean" || !data.findings.every(row => typeof row?.sid === "string"
-          && row.sid && count(row.line) && count(row.count) && typeof row.linkable === "boolean")) throw Error();
+        || typeof data.incomplete !== "boolean" || !data.findings.every(validFinding)) throw Error();
       if(ownsRequest()) state.result = data;
     }catch(e){
       if(ownsRequest()) state.error = "密钥检查失败，请重试。";
@@ -2812,14 +2848,83 @@ function bindSecretReport(panel){
       }
     }
   };
+  const replaceFinding = async index => {
+    if(!current() || !state.open || state.replacing) return;
+    const data = state.result;
+    const row = data?.findings?.[index];
+    if(!row || !row.linkable || !(row.editable_count > 0)) return;
+    const name = ruleName(row.rule);
+    if(!window.confirm(`确认替换会话 ${row.sid} 第 ${row.line} 行的 ${name}（${row.editable_count} 处可改写命中）？\n` +
+      "只会修改这一行中该规则的命中，其他内容不变。此操作不可撤回；已暴露的凭据仍需吊销或轮换。")) return;
+    const request = state.replacing = {index};
+    const ownsReplace = () => state.replacing === request;
+    state.rowErrors.delete(index);
+    paint();
+    let reload = false, finishedOwn = false;
+    try{
+      const r = await fetchT("/projects/secret-replace", {method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({project, sid: row.sid, line: row.line, rule: row.rule, version: row.version})});
+      if(!ownsReplace()) return;
+      let payload = null;
+      try{ payload = await r.json(); }catch(e){ payload = null; }
+      const statusText = payload && typeof payload === "object" ? payload.status : "";
+      const sameResult = state.result === data;
+      if(r.ok && statusText === "changed"){
+        const counts = payload?.counts && typeof payload.counts === "object" ? Object.values(payload.counts) : [];
+        const total = counts.reduce((sum, n) => sum + (Number.isSafeInteger(n) && n > 0 ? n : 0), 0);
+        state.notice = total ? `已替换 ${total} 处命中。` : "已替换命中。";
+        reload = true;
+      }else if(r.ok && statusText === "unchanged"){
+        state.notice = "没有需要替换的内容。";
+        reload = true;
+      }else if(r.status === 429){
+        if(sameResult) state.rowErrors.set(index, "已有密钥替换在运行，请稍后重试。");
+      }else if(statusText === "stale"){
+        if(sameResult) state.rowErrors.set(index, "文件或检查结果已变化，请重新检查后再试。");
+      }else if(statusText === "busy" || r.status === 423){
+        if(sameResult) state.rowErrors.set(index, "会话仍有活跃进程或文件被占用，请先退出该会话后重试。");
+      }else if(statusText === "unsupported" || r.status === 501){
+        if(sameResult) state.rowErrors.set(index, "当前文件系统不支持安全替换。");
+      }else if(statusText === "invalid"){
+        if(sameResult) state.rowErrors.set(index, "转录内容无法安全改写，请重新检查。");
+      }else if(statusText === "not_found" || r.status === 404){
+        if(sameResult) state.rowErrors.set(index, "会话或项目已不存在，请重新检查。");
+      }else{
+        if(sameResult) state.rowErrors.set(index, "替换失败，请重试。");
+      }
+    }catch(e){
+      if(ownsReplace() && state.result === data)
+        state.rowErrors.set(index, "替换失败，请重试。");
+    }finally{
+      if(ownsReplace()){
+        finishedOwn = true;
+        state.replacing = null;
+        if(curPanel?.type === "list" && curPanel.key === project && view.project === project)
+          curPanel.paintSecretReport?.();
+      }
+    }
+    if(finishedOwn && reload){
+      if(current() && state.open) await scan();
+      else { state.result = null; state.error = ""; }
+    }
+  };
   toggle.onclick = () => {
     if(!current()) return;
     state.open = !state.open;
     paint();
-    if(state.open && !state.result && !state.error) return scan();
+    if(state.open && !state.result && !state.error){ state.notice = ""; return scan(); }
   };
-  retry.onclick = scan;
+  retry.onclick = () => { state.notice = ""; return scan(); };
   findings.onclick = event => {
+    const replaceBtn = event.target.closest?.("[data-secret-replace-index]");
+    if(replaceBtn?.dataset?.secretReplaceIndex != null && replaceBtn.dataset.secretReplaceIndex !== ""){
+      if(!current() || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+      event.preventDefault?.();
+      const index = Number(replaceBtn.dataset.secretReplaceIndex);
+      if(!Number.isSafeInteger(index) || index < 0) return;
+      return replaceFinding(index);
+    }
     const a = event.target.closest?.("[data-secret-sid]");
     if(!a || !current() || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
     event.preventDefault();
@@ -2852,7 +2957,7 @@ function renderSessionList(p){
         <span class="mut" id="listcount" role="status"></span>
       </div>
       <section class="info-panel" id="secretreport" aria-label="密钥检查报告" hidden>
-        <p class="mut">只读检查，不会修改记录。看板展示默认对内置规则识别的文字密钥打码；
+        <p class="mut">检查不改记录；替换仅在你确认后修改所选命中。看板展示默认对内置规则识别的文字密钥打码；
 图片、附件和任意项目文件不做识别，仍可能包含未遮盖的内容。</p>
         <p id="secretstatus" role="status"></p>
         <button class="back" id="secretretry" type="button">重新检查</button>

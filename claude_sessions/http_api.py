@@ -320,6 +320,7 @@ def _scoped_session(mon, sid, project, *, keep_content):
 
 def make_handler(mon, refresh_interval):
     secret_scan_slot = threading.Lock()
+    secret_replace_slot = threading.Lock()
     scoped_read_slots = threading.BoundedSemaphore(2)  # 同页详情和消息可并发，限制快照内存
 
     class H(BaseHTTPRequestHandler):
@@ -334,8 +335,8 @@ def make_handler(mon, refresh_interval):
                 path = getattr(self, "path", None) or getattr(self, "requestline", "?")
                 route, _, query = path.partition("?")
                 decoded = decode_url_path(route)
-                if decoded == "/projects/secret-scan":
-                    path = "/projects/secret-scan"
+                if decoded in ("/projects/secret-scan", "/projects/secret-replace"):
+                    path = decoded
                 elif decoded.startswith("/sessions/") and "project" in parse_qs(query, keep_blank_values=True):
                     path = "/sessions/（项目限定）"
                 print(f"[http] {self.command} {path} -> {code}", flush=True)
@@ -820,10 +821,8 @@ def make_handler(mon, refresh_interval):
                 "hookEventName": "PreToolUse", "permissionDecision": "deny",
                 "permissionDecisionReason": inter.message or "User skipped the question"}})
 
-        def _project_secret_scan(self):
-            from .secret_report import scan_project
-
-            headers = (("Cache-Control", "no-store"),)
+        def _read_secret_payload(self, invalid, invalid_size, timeout):
+            headers = _NO_STORE
             try:
                 lengths = self.headers.get_all("Content-Length", [])
                 if len(lengths) != 1 or self.headers.get("Transfer-Encoding"):
@@ -834,10 +833,10 @@ def make_handler(mon, refresh_interval):
                 length = int(raw)
             except ValueError:
                 self.close_connection = True
-                return self._json({"error": "无效的检查请求"}, 400, headers=headers)
+                return None, (400, invalid)
             if not 0 < length <= config.SECRET_SCAN_HTTP_BODY_LIMIT:
                 self.close_connection = True
-                return self._json({"error": "检查请求大小无效"}, 413, headers=headers)
+                return None, (413, invalid_size)
             deadline = time.monotonic() + 5
             previous = self.connection.gettimeout()
             try:
@@ -851,21 +850,31 @@ def make_handler(mon, refresh_interval):
                     if not piece:
                         raise ValueError
                     body.extend(piece)
+
                 def unique(pairs):
                     obj = dict(pairs)
                     if len(obj) != len(pairs):
                         raise ValueError
                     return obj
 
-                payload = json.loads(body, object_pairs_hook=unique)
+                return json.loads(body, object_pairs_hook=unique), None
             except TimeoutError:
                 self.close_connection = True
-                return self._json({"error": "读取检查请求超时"}, 408, headers=headers)
+                return None, (408, timeout)
             except (OSError, ValueError, RecursionError):
                 self.close_connection = True
-                return self._json({"error": "无效的检查请求"}, 400, headers=headers)
+                return None, (400, invalid)
             finally:
                 self.connection.settimeout(previous)
+
+        def _project_secret_scan(self):
+            from .secret_report import scan_project
+
+            headers = _NO_STORE
+            payload, error = self._read_secret_payload(
+                "无效的检查请求", "检查请求大小无效", "读取检查请求超时")
+            if error:
+                return self._json({"error": error[1]}, error[0], headers=headers)
             if (not isinstance(payload, dict) or payload.keys() != {"project"}
                     or not _project_key_valid(payload["project"])):
                 return self._json({"error": "必须指定一个看板项目"}, 400, headers=headers)
@@ -879,7 +888,8 @@ def make_handler(mon, refresh_interval):
                 else:
                     paths, linkable, registered_agents, incomplete = scope
                     data = scan_project(config.CLAUDE_DIR, project, paths, linkable,
-                                        registered_agents=registered_agents, incomplete=incomplete)
+                                        registered_agents=registered_agents, incomplete=incomplete,
+                                        version_key=mon.secret_pending.mark_key)
                     code = 200
             except (OSError, ValueError, RecursionError):
                 code, data = 503, {"error": "无法完成项目密钥检查"}
@@ -890,22 +900,85 @@ def make_handler(mon, refresh_interval):
             except OSError:
                 self.close_connection = True
 
+        def _project_secret_replace(self):
+            from .secret_report import _RULE_NAMES, valid_sid
+
+            headers = _NO_STORE
+            payload, error = self._read_secret_payload(
+                "无效的替换请求", "替换请求大小无效", "读取替换请求超时")
+            if error:
+                return self._json({"error": error[1]}, error[0], headers=headers)
+            if not isinstance(payload, dict) or payload.keys() != {
+                    "project", "sid", "line", "rule", "version"}:
+                return self._json({"error": "无效的替换请求"}, 400, headers=headers)
+            project = payload["project"]
+            sid = payload["sid"]
+            line = payload["line"]
+            rule = payload["rule"]
+            version = payload["version"]
+            if (not _project_key_valid(project)
+                    or not isinstance(sid, str) or not valid_sid(sid)
+                    or type(line) is not int or line < 1
+                    or not isinstance(rule, str) or rule not in _RULE_NAMES
+                    or not isinstance(version, str) or len(version) != 64
+                    or any(ch not in "0123456789abcdef" for ch in version)):
+                return self._json({"error": "无效的替换请求"}, 400, headers=headers)
+            if not config.SECRET_WEB_REPLACE:
+                return self._json({"status": "unsupported"}, 501, headers=headers)
+            if not secret_replace_slot.acquire(blocking=False):
+                return self._json({"error": "已有密钥替换在运行，请稍后重试"}, 429, headers=headers)
+            try:
+                try:
+                    scope = _project_secret_scope(mon, project)
+                    if scope is None:
+                        return self._json({"error": "该项目未登记在看板中"}, 404, headers=headers)
+                    _paths, linkable, registered_agents, _incomplete = scope
+                    parent_id, sep, _agent = sid.partition("::")
+                    code, sess, _snapshot = _scoped_session(mon, sid, project, keep_content=False)
+                    if sess is None:
+                        if code == 400:
+                            return self._json({"error": "无效的替换请求"}, 400, headers=headers)
+                        if code == 503:
+                            return self._json({"error": "当前无法确认会话归属"}, 503, headers=headers)
+                        if code == 404:
+                            return self._json({"status": "not_found"}, 404, headers=headers)
+                        return self._json({"status": "stale"}, 409, headers=headers)
+                    if parent_id not in linkable:
+                        return self._json({"status": "stale"}, 409, headers=headers)
+                    if sep:
+                        registered = registered_agents.get(sid, ())
+                        if registered and (len(registered) != 1
+                                           or str(Path(registered[0]).absolute())
+                                           != str(sess.path.absolute())):
+                            return self._json({"status": "stale"}, 409, headers=headers)
+                except (OSError, ValueError, RecursionError):
+                    return self._json({"status": "failed"}, 500, headers=headers)
+                try:
+                    status, data = mon.replace_secret_finding(sess, project, line, rule, version)
+                except (OSError, ValueError, RecursionError):
+                    status, data = 500, {"status": "failed"}
+                return self._json(data, status, headers=headers)
+            finally:
+                secret_replace_slot.release()
+
         def do_POST(self):
             u = urlparse(self.path)
             u = u._replace(path=decode_url_path(u.path))
-            if u.path == "/projects/secret-scan":
-                if not self._safe_write_origin(headers=(("Cache-Control", "no-store"),)):
+            if u.path in ("/projects/secret-scan", "/projects/secret-replace"):
+                label = "替换" if u.path.endswith("-replace") else "检查"
+                if not self._safe_write_origin(headers=_NO_STORE):
                     self.close_connection = True
                     return
                 if self.headers.get("Content-Type", "").partition(";")[0].strip().lower() != "application/json":
                     self.close_connection = True
                     return self._json({"error": "Content-Type 必须为 application/json"}, 415,
-                                      headers=(("Cache-Control", "no-store"),))
+                                      headers=_NO_STORE)
                 if u.query:
                     self.close_connection = True
-                    return self._json({"error": "检查请求不支持查询参数"}, 400,
-                                      headers=(("Cache-Control", "no-store"),))
-                return self._project_secret_scan()
+                    return self._json({"error": f"{label}请求不支持查询参数"}, 400,
+                                      headers=_NO_STORE)
+                return (self._project_secret_replace() if label == "替换"
+                        else self._project_secret_scan())
             print(f"[http] {self.command} {self.path} 收到", flush=True)   # 请求到达即记录，响应见 log_request
             if u.path.startswith("/hook/"):
                 return self._handle_hook(u.path[len("/hook/"):])

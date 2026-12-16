@@ -5,12 +5,14 @@
 """
 import base64
 import hashlib
+import hmac
 import json
 import math
 import os
 import queue
 import secrets
 import shlex
+import stat
 import subprocess
 import sys
 import threading
@@ -1925,6 +1927,138 @@ class Monitor:
                 return result.status
         finally:
             self._release_secret_rewrite(sid)
+
+    def _secret_replace_busy(self, sess, parent, check_sid):
+        """网页手动替换的活跃写入者检查；不能确认安全时按忙处理。"""
+        with self.lock:
+            if self.shutdown_event.is_set():
+                return True
+            sids = {sess.id, check_sid}
+            if any(sid in self.busy or sid in self.starting_sids or sid in self.remote_queues
+                   for sid in sids):
+                return True
+            for sid in sids:
+                hosted = self.hosted_by_sid.get(sid)
+                if hosted is not None:
+                    proc = getattr(hosted, "proc", None)
+                    if (getattr(hosted, "status", None) != "exited"
+                            or (proc is not None and proc.poll() is None)):
+                        return True
+            for target in (sess, parent):
+                if target is None:
+                    continue
+                if target.backfilling or target.remote_pending or target.buf:
+                    return True
+                try:
+                    if target.summary(self.stale_after)["state"] == "working":
+                        return True
+                except Exception:
+                    return True
+        try:
+            probe = secret_processes.probe_registered_writers(config.CLAUDE_DIR, check_sid)
+        except Exception:
+            return True
+        try:
+            if not probe.reliable or probe.processes:
+                return True
+        finally:
+            probe.close()
+        return False
+
+    def replace_secret_finding(self, sess, project, line, rule, version):
+        """按网页报告确认的单个命中在写入保护内原地脱敏；返回 (HTTP 状态码, JSON 体)。"""
+        if not config.SECRET_WEB_REPLACE:
+            return 501, {"status": "unsupported"}
+        if (sess is None or not isinstance(line, int) or isinstance(line, bool) or line < 1
+                or not isinstance(rule, str) or not rule
+                or not isinstance(version, str) or not version):
+            return 400, {"status": "invalid"}
+        try:
+            from .secret_report import finding_version, project_contains
+        except ImportError:
+            return 501, {"status": "unsupported"}
+        key = str(sess.path)
+        if sess.is_subagent:
+            parent_dir = sess.path.parent.parent
+            parent_key = str(parent_dir.parent / (parent_dir.name + ".jsonl"))
+            check_sid = sess.parent_id or parent_dir.name
+        else:
+            parent_key = key
+            check_sid = sess.id
+        reserve_ids = {sess.id, check_sid}
+        with self.lock:
+            if self.sessions.get(key) is not sess:
+                return 409, {"status": "stale"}
+            parent = self.sessions.get(parent_key) if sess.is_subagent else sess
+            owner = parent if sess.is_subagent else sess
+            if not owner or not owner.cwd or not project_contains(project, owner.cwd):
+                return 409, {"status": "stale"}
+            if any(sid in self.secret_rewriting for sid in reserve_ids):
+                return 423, {"status": "busy"}
+            self.secret_rewriting.update(reserve_ids)
+        try:
+            with self.scan_locks_guard:
+                scan_lock = self.scan_locks.setdefault(key, threading.Lock())
+            with scan_lock:
+                with self.lock:
+                    if self.sessions.get(key) is not sess:
+                        return 409, {"status": "stale"}
+                    current_parent = self.sessions.get(parent_key) if sess.is_subagent else sess
+                    if sess.is_subagent and current_parent is not parent:
+                        return 409, {"status": "stale"}
+                    parent = current_parent
+                if self._secret_replace_busy(sess, parent, check_sid):
+                    return 423, {"status": "busy"}
+                try:
+                    info = os.lstat(sess.path)
+                except OSError:
+                    return 409, {"status": "stale"}
+                if not stat.S_ISREG(info.st_mode):
+                    return 409, {"status": "stale"}
+                stamp = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+                if not sess.file_stamp or tuple(sess.file_stamp[:2]) != stamp[:2]:
+                    return 409, {"status": "stale"}
+                expected = finding_version(self.secret_pending.mark_key, sess.id,
+                                           sess.path, stamp, line, rule)
+                if not hmac.compare_digest(expected, version):
+                    return 409, {"status": "stale"}
+
+                def still_safe(source):
+                    if self.shutdown_event.is_set():
+                        return False
+                    current = os.fstat(source.fileno())
+                    if ((current.st_dev, current.st_ino, current.st_size,
+                         current.st_mtime_ns) != stamp):
+                        return False
+                    return not self._secret_replace_busy(sess, parent, check_sid)
+
+                try:
+                    result = rewrite_file(sess.path, self.secret_rules, selection=None,
+                                          mark_key=None, allow_write=still_safe,
+                                          line_rules={line: {rule}})
+                except Exception:
+                    return 500, {"status": "failed"}
+                if result.status == "changed":
+                    counts = dict(result.counts)
+                    util.safe_log(
+                        f"[secrets] {self._secret_label(sess.id)} 已按网页请求替换 "
+                        f"{sum(counts.values())} 处命中", flush=True)
+                    self._scan_path_locked(sess.path, sess.id, sess.parent_id, sess.is_subagent)
+                    self.maintenance_wakeup.set()
+                    return 200, {"status": "changed", "counts": counts}
+                if result.status == "unchanged":
+                    return 200, {"status": "unchanged"}
+                if result.status in ("stale", "invalid"):
+                    return 409, {"status": result.status}
+                if result.status == "busy":
+                    return 423, {"status": "busy"}
+                if result.status == "unsupported":
+                    return 501, {"status": "unsupported"}
+                return 500, {"status": "failed"}
+        finally:
+            with self.lock:
+                for sid in reserve_ids:
+                    self.secret_rewriting.discard(sid)
 
     def _schedule_secret_work(self):
         now = time.monotonic()
