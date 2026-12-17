@@ -1135,6 +1135,43 @@ function md(text){
 
 /* ---------- 模型选择 / 项目 local 配置（不展示配置正文） ---------- */
 const modelDrafts = Object.create(null), modelProfileOptions = Object.create(null), modelOptionRequests = Object.create(null), ccStates = Object.create(null);
+const DEFAULT_MODEL_LABEL = "默认（清除 Web 覆盖）";
+const composerDefaults = Object.create(null);
+function composerDefaultState(key){
+  return composerDefaults[key] ||= {model: null, effort: null, effortKnown: false};
+}
+function defaultModelOptionLabel(model){
+  return model ? `默认（${model}）` : DEFAULT_MODEL_LABEL;
+}
+function setComposerOptionLabel(sel, value, label){
+  if(!sel || !sel.options) return;
+  for(const option of sel.options){
+    if(option && option.value === value) option.textContent = label;
+  }
+}
+function syncDefaultOptionLabels(key){
+  if(!key) return;
+  const state = composerDefaultState(key);
+  setComposerOptionLabel(document.getElementById("modelsel"), defaultModelChoice,
+    defaultModelOptionLabel(state.model));
+  const effortLabel = state.effortKnown
+    ? (state.effort ? `默认（${state.effort}）` : "默认（模型默认）")
+    : "默认";
+  setComposerOptionLabel(document.getElementById("effortsel"), "default", effortLabel);
+}
+function applyComposerDefaults(key, d){
+  if(!key || !d) return;
+  const state = composerDefaultState(key);
+  if("default_model" in d)
+    state.model = typeof d.default_model === "string" && d.default_model ? d.default_model : null;
+  if("default_effort" in d){
+    const effort = typeof d.default_effort === "string" && d.default_effort ? d.default_effort : null;
+    state.effort = effort;
+    state.effortKnown = !!effort;
+  }
+  if("default_effort_known" in d) state.effortKnown = !!d.default_effort_known;
+  if(panelMatch(key)) syncDefaultOptionLabels(key);
+}
 function modelDraft(key, selected = null){
   return modelDrafts[key] ||= {value: selected, custom: selected || "", status: "", version: 0};
 }
@@ -1146,7 +1183,7 @@ function modelChoiceFor(key, model){
 }
 function modelControlsHtml(){
   return `<div class="model-controls"><label class="ctl"><span class="ctl-label">模型选择</span>
-    <select id="modelsel" aria-label="模型选择"><option value="default" data-kind="default">默认（清除 Web 覆盖）</option>
+    <select id="modelsel" aria-label="模型选择"><option value="default" data-kind="default">${DEFAULT_MODEL_LABEL}</option>
       <option value="custom" data-kind="custom">自定义 ID</option></select></label>
     <input id="modelcustom" aria-label="自定义模型 ID" placeholder="完整或自定义模型 ID" maxlength="256" hidden>
     <span class="mut" id="modelst" role="status"></span>
@@ -1375,7 +1412,7 @@ function updateModelOptions(key, options){
     sel.appendChild(option);
   };
   sel.replaceChildren();
-  add("默认（清除 Web 覆盖）", defaultModelChoice, "default");
+  add(defaultModelOptionLabel(composerDefaultState(key).model), defaultModelChoice, "default");
   for(let i = 0; i < unique.length; i++){
     const item = unique[i]; add(item.name, profileModelChoice(i), "profile", item.model);
   }
@@ -1384,6 +1421,7 @@ function updateModelOptions(key, options){
   sel.value = selected;
   input.value = customValue;
   input.hidden = selected !== customModelChoice;
+  syncDefaultOptionLabels(key);
 }
 async function loadModelOptions(key, cwd){
   const generation = modelOptionRequests[key] = (modelOptionRequests[key] || 0) + 1;
@@ -1393,7 +1431,7 @@ async function loadModelOptions(key, cwd){
     if(!r.ok) throw Error("HTTP " + r.status);
     const data = await r.json();
     if(!Array.isArray(data.model_options)) throw Error("响应缺少模型选项");
-    if(isCurrent()) updateModelOptions(key, data.model_options);
+    if(isCurrent()){ applyComposerDefaults(key, data); updateModelOptions(key, data.model_options); }
   }catch(e){
     if(!isCurrent()) return;
     modelDraft(key).status = "local 配置模型选项未加载，可使用默认或自定义模型 ID";
@@ -1449,6 +1487,7 @@ function bindModel(key, selected){
   input.oninput = () => { s.touched = true; edit(false); }; // 异步选项加载不覆盖尚未失焦的自定义编辑
   input.onchange = () => { s.touched = true; edit(true); };
   updateModelSt(key);
+  syncDefaultOptionLabels(key);
 }
 function modelSnapshot(key){
   const value = modelDraft(key).value;
@@ -3697,6 +3736,8 @@ function updateHostedControls(d, approvalVersion){
     fastCb.checked = d.hosted ? !!d.fast : false;
   }
   sessionCommands = d && Array.isArray(d.commands) ? d.commands : [];
+  const defaultKey = d && (d.id || view.session);
+  if(defaultKey) applyComposerDefaults(defaultKey, d);
   const intBtn = document.getElementById("intbtn");
   if(intBtn && d){
     intBtn.disabled = !(d.hosted && d.hosted_busy);

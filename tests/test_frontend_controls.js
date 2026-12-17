@@ -649,6 +649,24 @@ test('会话模型控件保留默认和自定义，但不硬编码常规模型',
   assert.doesNotMatch(controls, /<option value="(?:opus|sonnet|haiku)">/);
 });
 
+test('模型和思考默认选项显示实际默认值', () => {
+  const b = boot();
+  b.run('curPanel={type:"conv",key:"sid"}');
+  const modelSel = b.node('modelsel');
+  modelSel.options = [{value:'default', textContent:'默认（清除 Web 覆盖）'},
+                      {value:'custom', textContent:'自定义 ID'}];
+  const effortSel = b.node('effortsel');
+  effortSel.options = [{value:'default', textContent:'默认'}, {value:'high', textContent:'high'}];
+  b.run('applyComposerDefaults("sid", {default_model:"m-1", default_effort:"high", default_effort_known:true})');
+  assert.equal(modelSel.options[0].textContent, '默认（m-1）');
+  assert.equal(effortSel.options[0].textContent, '默认（high）');
+  b.run('applyComposerDefaults("sid", {default_model:null, default_effort:null, default_effort_known:true})');
+  assert.equal(modelSel.options[0].textContent, '默认（清除 Web 覆盖）');
+  assert.equal(effortSel.options[0].textContent, '默认（模型默认）');
+  b.run('applyComposerDefaults("sid", {default_effort_known:false})');
+  assert.equal(effortSel.options[0].textContent, '默认');
+});
+
 test('profile 名称安全显示，选择后只将模型 ID POST 到偏好接口', async () => {
   const requests=[];
   const b=boot(async(url, opts)=>{requests.push([url, JSON.parse(opts.body)]); return response({selected_model:'vendor-sonnet'});});
