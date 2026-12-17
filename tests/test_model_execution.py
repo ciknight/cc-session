@@ -689,6 +689,51 @@ class ExecutionTests(unittest.TestCase):
         self.assertTrue(resp["warning"])
         self.assertEqual(self.mon.efforts.get("existing"), "low")
 
+    def test_hosted_captures_applied_settings_and_init_model(self):
+        host, job_id, _ = self.start_host_capturing(resume_id="existing")
+        self.wait_done(job_id)
+        deadline = time.time() + 3
+        while (host.applied_model != "fake-default-model"
+               or not host.applied_effort_known
+               or host.applied_effort != "medium"
+               or host.init_model != "fake-default-model") and time.time() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(host.applied_model, "fake-default-model")
+        self.assertTrue(host.applied_effort_known)
+        self.assertEqual(host.applied_effort, "medium")
+        self.assertEqual(host.init_model, "fake-default-model")
+        code, _ = self.mon.set_effort("existing", "high")
+        self.assertEqual(code, 200)
+        deadline = time.time() + 3
+        while host.applied_effort != "high" and time.time() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(host.applied_effort, "high")
+
+    def test_refresh_applied_settings_keeps_only_applied_and_rejects_stale(self):
+        host = hosted.Hosted(self.mon, str(self.root))
+        with patch.object(host, "_control", return_value={
+                "applied": {"model": "m1", "effort": "high"},
+                "sources": [{"settings": {"token": "secret-value"}}]}):
+            host.refresh_applied_settings()
+        self.assertEqual(host.applied_model, "m1")
+        self.assertEqual(host.applied_effort, "high")
+        self.assertTrue(host.applied_effort_known)
+        self.assertNotIn("secret-value", repr(vars(host)))
+        host._settings_seq = 2
+        with patch.object(host, "_control", return_value={
+                "applied": {"model": "stale", "effort": "low"}}):
+            host.refresh_applied_settings(_seq=1)
+        self.assertEqual(host.applied_model, "m1")
+        self.assertEqual(host.applied_effort, "high")
+
+    def test_settings_refresh_failure_is_swallowed(self):
+        host = hosted.Hosted(self.mon, str(self.root))
+        with patch.object(host, "_control", side_effect=TimeoutError("timeout")):
+            host._schedule_settings_refresh()
+            time.sleep(0.05)
+        self.assertIsNone(host.applied_model)
+        self.assertFalse(host.applied_effort_known)
+
     def test_hosted_commands_from_init(self):
         host, job_id = self.start_host()
         self.wait_done(job_id)

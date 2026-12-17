@@ -12,6 +12,7 @@ from pathlib import Path
 sys.stdin.reconfigure(encoding="utf-8", errors="replace")
 
 model = None
+effort = "medium"          # get_settings 的 applied.effort；--effort 或 apply_flag_settings 可改
 cli_mode = "default"       # --permission-mode <x>：命令行当前实际生效的权限模式
 args = sys.argv[1:]
 for i, arg in enumerate(args):
@@ -19,6 +20,11 @@ for i, arg in enumerate(args):
         model = args[i + 1]
     elif arg.startswith("--model="):
         model = arg.split("=", 1)[1]
+    elif arg == "--effort" and i + 1 < len(args):
+        effort = args[i + 1] if args[i + 1] in ("low", "medium", "high", "xhigh", "max") else "medium"
+    elif arg.startswith("--effort="):
+        value = arg.split("=", 1)[1]
+        effort = value if value in ("low", "medium", "high", "xhigh", "max") else "medium"
     elif arg == "--permission-mode" and i + 1 < len(args):
         cli_mode = args[i + 1]
     elif arg.startswith("--permission-mode="):
@@ -115,6 +121,7 @@ def handle_user(obj):
     """一条用户消息就是一个回合：init、queued、started，再按消息内容行事。"""
     global cli_mode, fast_on, fast_opt_in, pending_interrupt_uuid
     init = {"type": "system", "subtype": "init", "session_id": "fake-session",
+            "model": model or "fake-default-model",
             "permissionMode": cli_mode,
             "slash_commands": ["/compact", "model", "/review", "/model", "/fast"]}
     if fast_on:
@@ -301,6 +308,12 @@ for line in sys.stdin:
             settings = request.get("settings") or {}
             if settings.get("fastMode") is True:
                 fast_opt_in = True
+            if "effortLevel" in settings:
+                value = settings.get("effortLevel")
+                effort = value if value in ("low", "medium", "high", "xhigh", "max") else "medium"
+        elif subtype == "get_settings":
+            reply = {"effective": {},
+                     "applied": {"model": model or "fake-default-model", "effort": effort}}
         elif subtype == "set_permission_mode":
             # 真实 CLI 的响应是 {"mode": <生效的模式>}；之后还会发一帧 system/status
             cli_mode = request.get("mode")

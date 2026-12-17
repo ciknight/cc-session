@@ -130,6 +130,11 @@ class Hosted:
         self.effort = effort if effort in EFFORT_LEVELS else None
         self.process_effort = None    # 常驻进程当前档位（spawn 或在线切换后）
         self.commands = []            # system/init 广播的指令目录（去 / 前缀、排序）
+        self.init_model = None        # system/init 报告的当前模型（兜底展示）
+        self.applied_model = None     # CLI get_settings applied.model
+        self.applied_effort = None    # CLI get_settings applied.effort
+        self.applied_effort_known = False   # 是否已从 CLI 得知 effort（区分未知与已知为 null）
+        self._settings_seq = 0
         self.approval = approval or (mon.approvals.get(resume_id) if resume_id else "full")
         self._approval_arg = approval      # 调用方显式给的档位（init 后记成会话偏好）
         self.owned_cli_mode = None       # 服务自己设过的命令行权限模式（启动参数或在线切换）
@@ -337,6 +342,36 @@ class Hosted:
             raise RuntimeError(f"控制请求失败: {waiter['error']}")
         return waiter.get("response", {})
 
+    def refresh_applied_settings(self, timeout=5, _seq=None):
+        """查询 CLI 生效中的模型/思考档位；只保留 applied 的摘要，不保存 settings 原文。"""
+        data = self._control("get_settings", timeout=timeout)
+        with self.ready:
+            if _seq is not None and _seq != self._settings_seq:
+                return
+            applied = data.get("applied") if isinstance(data, dict) else None
+            if not isinstance(applied, dict):
+                return
+            model = applied.get("model")
+            if isinstance(model, str) and model.strip():
+                self.applied_model = model
+            if "effort" in applied:
+                effort = applied.get("effort")
+                self.applied_effort = effort if effort in EFFORT_LEVELS else None
+                self.applied_effort_known = True
+
+    def _schedule_settings_refresh(self):
+        with self.lock:
+            self._settings_seq += 1
+            seq = self._settings_seq
+
+        def run():
+            try:
+                self.refresh_applied_settings(_seq=seq)
+            except (RuntimeError, TimeoutError, OSError, ValueError):
+                pass
+
+        threading.Thread(target=run, daemon=True).start()
+
     def _write_user(self, job, text):
         # 中断与写入共用这一道门：先进入的用户帧一定排在 interrupt 之前；
         # 若中断先进入，复核会看到已取消或待中断标志，不会漏写一条到下一轮。
@@ -366,6 +401,7 @@ class Hosted:
                 # 旧版 CLI 明确拒绝未知字段时退回基础 initialize
                 self._control("initialize", hooks=None)
             self.initialized = True
+            self._schedule_settings_refresh()
             while True:
                 with self.ready:
                     item = self._next_unsent_locked()
@@ -405,6 +441,7 @@ class Hosted:
                     if target != self.process_model:
                         self._control("set_model", model=target)
                         self.process_model = target
+                        self._schedule_settings_refresh()
                     if not self._write_user(job, text):
                         self._finish_job(job, "cancelled")
                 except (RuntimeError, TimeoutError, BrokenPipeError, OSError) as e:
@@ -773,6 +810,13 @@ class Hosted:
                 names.append(name)
         with self.ready:
             self.commands = sorted(names)
+            init_model = (init_obj or {}).get("model")
+            if isinstance(init_model, str) and init_model.strip():
+                self.init_model = init_model
+            if isinstance(init_obj, dict) and "effort" in init_obj:
+                effort = init_obj.get("effort")
+                self.applied_effort = effort if effort in EFFORT_LEVELS else None
+                self.applied_effort_known = True
             old = self.session_id
             self.session_id = sid
             if old and old != sid and not self.resume_id:
@@ -815,6 +859,7 @@ class Hosted:
                 self.mon.approvals.bind(sid, self.approval)
             except ValueError:
                 pass
+        self._schedule_settings_refresh()
 
     def _emit_session_event(self, kind, data, transient=False):
         sess = self._sess()
@@ -1631,6 +1676,7 @@ class Hosted:
         if self.alive():
             self._control("apply_flag_settings", settings={"effortLevel": level})
             self.process_effort = level
+            self._schedule_settings_refresh()
         self.effort = level
 
     def set_fast(self, on):
