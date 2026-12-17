@@ -410,7 +410,18 @@ uv run monitor.py --webhook http://localhost:3000/hook
   skill（含 `SKILL.md`，散装 `.md` 是知识库不算）、`installed_plugins.json` 里插件的
   `commands/*.md` 与目录型 skill（`plugin:name`，local scope 按 `projectPath` 匹配
   cwd）；内置命令不在文件系统上，仍要等进程 init 广播。结果按 `(claude_dir, cwd)` 缓存
-  30 秒，前端另按 cwd 缓存。
+  30 秒，前端另按 cwd 缓存。提示列表按 `localStorage` 的 `slash_cmd_freq` 次数降序排序
+  （同频保持原顺序），计数只在发送返回 202 后记录首个 `/name`；localStorage 读写失败按空表处理。
+- **默认模型与思考档位标注**：托管进程在 initialize 成功后、以及每次 `system/init`、
+  `set_model` / `set_effort` 成功后异步发 `get_settings` 控制请求，只保存
+  `applied.model` / `applied.effort`（`applied_effort_known` 区分未知与明确 null；不保留
+  `sources` 等配置原文，按请求序号丢弃乱序旧响应）；`system/init` 的 `model` 记作
+  `init_model` 兜底。detail 的 `default_model` / `default_effort` / `default_effort_known`：
+  未保存 Web 覆盖且托管存活时优先 `applied_model` → `init_model` / `applied_effort`，否则
+  `--claude-args` 的 `--model` / `--effort`，模型再退到会话最近回复的 `model`；
+  `GET /cc-switch` 响应附带 `default_model` / `default_effort`（只来自 `--claude-args`）。
+  前端「默认」选项据此显示 `默认（<模型>）`、`默认（<档位>）` / `默认（模型默认）`，
+  未知时保留原文案。
 - **fast mode（`/fast`）**：仅托管会话，会话级、不持久化（CLI 自身语义即 "this session only"，
   与计费相关，重托管回到关闭）。CLI 在 SDK（stream-json）模式下默认 `sdk_opt_in_required`，
   opt-in 靠 flagSettings（`--settings` 或 `apply_flag_settings` control）里的 `fastMode: true`，
