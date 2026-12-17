@@ -2985,6 +2985,68 @@ test('指令 token 提取与前缀过滤', () => {
   assert.equal(b.run('JSON.stringify(filterCommands(["model"], null))'), '[]');
 });
 
+test('指令提示按使用频率排序，次数相同保持原顺序', () => {
+  const b = boot();
+  const store = {};
+  b.context.localStorage = {
+    getItem(k){ return Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null; },
+    setItem(k, v){ store[k] = String(v); },
+  };
+  b.run('recordCommandUse("/review")');
+  b.run('recordCommandUse("/review with args")');
+  b.run('recordCommandUse("/model sonnet")');
+  b.run('recordCommandUse("not a command")');
+  assert.equal(b.run('loadCommandFreq().review'), 2);
+  assert.equal(b.run('JSON.stringify(filterCommands(["model","compact","review"], "/"))'),
+               '["review","model","compact"]');
+  b.context.localStorage = {getItem(){ throw Error("blocked"); }, setItem(){ throw Error("blocked"); }};
+  assert.equal(b.run('JSON.stringify(filterCommands(["model","compact"], "/m"))'), '["model"]');
+});
+
+test('发送成功后才记录斜杠指令使用次数', async () => {
+  let accept = true;
+  const b = boot(async url => {
+    if(url === '/sessions/sid/message')
+      return accept ? {ok:true, status:202, json:async()=>({job_id:'j-1'})}
+                    : {ok:false, status:409, json:async()=>({error:'busy'})};
+    if(url === '/jobs/j-1') return response({status:'done'});
+    if(url === '/sessions') return response([]);
+    throw Error('unexpected fetch ' + url);
+  });
+  const store = {};
+  b.context.localStorage = {
+    getItem(k){ return Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null; },
+    setItem(k, v){ store[k] = String(v); },
+  };
+  b.context.setTimeout = fn => { fn(); return 1; };
+  b.run('view={session:"sid"}; curPanel={type:"conv",key:"sid"}; modelDraft("sid", null); bindSendBox("sid", {})');
+  b.node('msgbox').value = '/compact';
+  await b.node('sendbtn').onclick();
+  assert.equal(b.run('loadCommandFreq().compact'), 1);
+  accept = false;
+  b.node('msgbox').value = '/compact again';
+  await b.node('sendbtn').onclick();
+  assert.equal(b.run('loadCommandFreq().compact'), 1, '失败请求不计数');
+});
+
+test('新建会话发送成功也记录斜杠指令使用次数', async () => {
+  const b = boot(async url => {
+    if(url === '/new') return {ok:true, status:202, json:async()=>({job_id:'j-1'})};
+    if(url === '/jobs/j-1') return response({status:'done'});
+    throw Error('unexpected fetch ' + url);
+  });
+  const store = {};
+  b.context.localStorage = {
+    getItem(k){ return Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null; },
+    setItem(k, v){ store[k] = String(v); },
+  };
+  b.context.setTimeout = fn => { fn(); return 1; };
+  b.run('view={project:"/p",session:null,new:true}; renderMain=()=>{}; curPanel={type:"new",key:"/p"}; bindNewBox({cwd:"/p"})');
+  b.node('msgbox').value = '/init';
+  await b.node('sendbtn').onclick();
+  assert.equal(b.run('loadCommandFreq().init'), 1);
+});
+
 test('指令提示面板键盘补全，目录为空不弹', () => {
   const b=boot();
   b.run('wireCommandHints(document.getElementById("msgbox"), () => ["model","mcp"])');

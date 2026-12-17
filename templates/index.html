@@ -1197,9 +1197,39 @@ function commandToken(value){
   const m = (value || "").match(/^\/[^\s]*$/);
   return m ? m[0] : null;
 }
+const COMMAND_FREQ_KEY = "slash_cmd_freq";
+function loadCommandFreq(){
+  try{
+    const raw = localStorage.getItem(COMMAND_FREQ_KEY);
+    if(!raw) return {};
+    const parsed = JSON.parse(raw);
+    if(!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out = {};
+    for(const [name, count] of Object.entries(parsed)){
+      if(typeof name === "string" && name && Number.isFinite(count) && count > 0)
+        out[name] = Math.floor(count);
+    }
+    return out;
+  }catch(e){ return {}; }
+}
+function recordCommandUse(text){
+  const m = String(text || "").match(/^\/([^\s]+)/);
+  if(!m) return;
+  const name = m[1];
+  const freq = loadCommandFreq();
+  freq[name] = (freq[name] || 0) + 1;
+  try{ localStorage.setItem(COMMAND_FREQ_KEY, JSON.stringify(freq)); }catch(e){}
+}
+function sortCommandsByFrequency(commands){
+  const freq = loadCommandFreq();
+  return (Array.isArray(commands) ? commands : [])
+    .map((name, index) => ({name, index}))
+    .sort((a, b) => (freq[b.name] || 0) - (freq[a.name] || 0) || a.index - b.index)
+    .map(item => item.name);
+}
 function filterCommands(commands, token){
   if(token == null) return [];
-  return (commands || []).filter(name => ("/" + name).startsWith(token));
+  return sortCommandsByFrequency((commands || []).filter(name => ("/" + name).startsWith(token)));
 }
 // 新建会话页的命令目录：托管进程尚未启动，先取服务端扫描的自定义命令做提示
 const projectCommandsCache = Object.create(null);   // cwd -> Promise<string[]>
@@ -4937,6 +4967,7 @@ function bindNewBox(p){
         updateSendSt(key); return;
       }
       accepted = true;
+      recordCommandUse(text);
       sendJobs[key] = {token, command: text.trim().startsWith("/"), jobId: j.job_id,
                           status: j.status || "queued"};
       echo.jobId = j.job_id;
@@ -5176,6 +5207,7 @@ function bindSendBox(id, d){
         updateSendSt(id); return;
       }
       accepted = true;
+      recordCommandUse(text);
       clearSubmittedDraft(submitted);
       clearSubmittedImages(submittedImages);
       sendJobs[id] = {token, jobId: j.job_id, status: j.status || "queued",
