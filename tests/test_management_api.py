@@ -18,7 +18,7 @@ from unittest.mock import patch
 
 import monitor
 from session_preferences import PreferenceStoreError
-from claude_sessions import config, core, hook, http_api, system
+from claude_sessions import config, core, hook, hosted, http_api, system
 
 
 class ManagementAPITests(unittest.TestCase):
@@ -607,10 +607,39 @@ class ManagementAPITests(unittest.TestCase):
         status.assert_not_called()
 
     def test_cc_switch_status_only_called_for_known_cwd(self):
+        self.mon.claude_args = ["--model", "arg-model", "--effort", "high"]
         with patch.object(self.mon.cc_switch, "status", return_value={"profiles": ["safe"]}) as status:
             result = json.load(self.request("/cc-switch?cwd=" + str(self.project)))
         self.assertEqual(result["profiles"], ["safe"])
+        self.assertEqual(result["default_model"], "arg-model")
+        self.assertEqual(result["default_effort"], "high")
         status.assert_called_once_with(str(self.project))
+
+    def test_session_detail_exposes_effective_defaults(self):
+        self.mon.claude_args = ["--model", "arg-model", "--effort=high"]
+        detail = json.load(self.request("/sessions/sid-1"))
+        self.assertEqual(detail["default_model"], "arg-model")
+        self.assertEqual(detail["default_effort"], "high")
+        self.assertTrue(detail["default_effort_known"])
+        host = hosted.Hosted(self.mon, str(self.project))
+        host.alive = lambda: True
+        host.process_model = None
+        host.applied_model = "hosted-model"
+        host.applied_effort = "low"
+        host.applied_effort_known = True
+        self.mon.hosted_by_sid["sid-1"] = host
+        detail = json.load(self.request("/sessions/sid-1"))
+        self.assertEqual(detail["default_model"], "hosted-model")
+        self.assertEqual(detail["default_effort"], "low")
+        self.assertTrue(detail["default_effort_known"])
+        self.mon.preferences.set("sid-1", "selected")
+        self.mon.claude_args = []
+        detail = json.load(self.request("/sessions/sid-1"))
+        self.assertIsNone(detail["default_model"])
+        self.mon.hosted_by_sid.clear()
+        detail = json.load(self.request("/sessions/sid-1"))
+        self.assertIsNone(detail["default_effort"])
+        self.assertFalse(detail["default_effort_known"])
 
     def test_grouped_project_root_is_valid_for_profile_operation(self):
         child = self.project / "web"

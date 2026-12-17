@@ -17,7 +17,9 @@ from urllib.parse import urlparse, parse_qs, quote, unquote
 
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
-from session_preferences import PreferenceStoreError, UNSET, validate_metadata_patch
+from session_preferences import (EFFORT_LEVELS, PreferenceStoreError, UNSET,
+                                 default_effort as default_cli_effort,
+                                 default_model as default_cli_model, validate_metadata_patch)
 from cc_switch import SwitchError
 
 from . import config, fileview, system, tool_tasks, util
@@ -57,6 +59,35 @@ def active_model(mon, sid, fallback=None):
     if h and h.alive() and getattr(h, "process_model", None):
         return h.process_model
     return mon.preferences.get(sid) or fallback
+
+
+def default_model_value(mon, sid, detail):
+    """「默认」模型选择实际对应的模型，供界面在默认项括号中展示。"""
+    selected = mon.preferences.get(sid)
+    h = mon.hosted_by_sid.get(sid)
+    if selected is None and h and h.alive():
+        value = getattr(h, "applied_model", None) or getattr(h, "init_model", None)
+        if isinstance(value, str) and value:
+            return value
+    configured = default_cli_model(mon.claude_args)
+    if configured:
+        return configured
+    if selected is None:
+        return (detail or {}).get("model") or None
+    return None
+
+
+def default_effort_value(mon, sid):
+    """返回 (默认思考档位, 是否已知)；已从 CLI 得知 effort 为 null 时也算已知。"""
+    selected = mon.efforts.get(sid)
+    h = mon.hosted_by_sid.get(sid)
+    if selected is None and h and h.alive() and getattr(h, "applied_effort_known", False):
+        effort = getattr(h, "applied_effort", None)
+        return (effort if effort in EFFORT_LEVELS else None), True
+    configured = default_cli_effort(mon.claude_args)
+    if configured:
+        return configured, True
+    return None, False
 
 
 def merge_hosted_retry(mon, sid, detail):
@@ -674,8 +705,10 @@ def make_handler(mon, refresh_interval):
                 mon.with_metadata(d)
                 d["selected_model"] = mon.preferences.get(sid)
                 d["active_model"] = active_model(mon, sid, d.get("model"))
+                d["default_model"] = default_model_value(mon, sid, d)
                 merge_hosted_retry(mon, sid, d)
                 d["effort"] = mon.efforts.get(sid)
+                d["default_effort"], d["default_effort_known"] = default_effort_value(mon, sid)
                 d["interactions"] = mon.pending_interactions(sid)
                 d["interrupted"] = mon.interrupted_info(s)
                 d["subagent_session_ids"] = mon.subagent_ids(s)
@@ -715,7 +748,12 @@ def make_handler(mon, refresh_interval):
                 if not mon.known_project_cwd(cwd):
                     return self._json({"error": "目标目录不属于已监控项目"}, 400)
                 try:
-                    return self._json(mon.cc_switch.status(cwd))
+                    status = mon.cc_switch.status(cwd)
+                    return self._json({
+                        **status,
+                        "default_model": default_cli_model(mon.claude_args),
+                        "default_effort": default_cli_effort(mon.claude_args),
+                    })
                 except SwitchError as e:
                     return self._json({"error": e.message}, e.code)
             if u.path == "/hosted/list":
@@ -1477,6 +1515,9 @@ def make_handler(mon, refresh_interval):
                 stream_job, stream_text, stream_revision = _stream_snapshot(h)
                 if detail:
                     detail["active_model"] = active_model(mon, only, detail.get("model"))
+                    detail["default_model"] = default_model_value(mon, only, detail)
+                    detail["default_effort"], detail["default_effort_known"] = \
+                        default_effort_value(mon, only)
                     merge_hosted_retry(mon, only, detail)
                     detail["interrupted"] = interrupted
                 data = {

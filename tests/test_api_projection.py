@@ -33,6 +33,39 @@ class ApiProjectionTests(unittest.TestCase):
         mon.preferences = Preferences(None)
         self.assertEqual(http_api.active_model(mon, "s", "recent"), "recent")
 
+    def test_default_model_prefers_host_only_without_web_override(self):
+        host = SimpleNamespace(alive=lambda: True, applied_model="applied",
+                               init_model="init-model")
+        mon = SimpleNamespace(hosted_by_sid={"s": host},
+                              preferences=Preferences(None),
+                              claude_args=["--model", "arg-model"])
+        self.assertEqual(http_api.default_model_value(mon, "s", {"model": "recent"}), "applied")
+        host.applied_model = None
+        self.assertEqual(http_api.default_model_value(mon, "s", {"model": "recent"}), "init-model")
+        mon.preferences = Preferences("selected")
+        host.applied_model = "applied"
+        self.assertEqual(http_api.default_model_value(mon, "s", {"model": "recent"}), "arg-model")
+        mon.claude_args = []
+        self.assertIsNone(http_api.default_model_value(mon, "s", {"model": "recent"}))
+        mon.preferences = Preferences(None)
+        mon.hosted_by_sid = {}
+        self.assertEqual(http_api.default_model_value(mon, "s", {"model": "recent"}), "recent")
+
+    def test_default_effort_reports_known_null_and_unknown(self):
+        host = SimpleNamespace(alive=lambda: True, applied_effort="high",
+                               applied_effort_known=True)
+        mon = SimpleNamespace(hosted_by_sid={"s": host},
+                              efforts=Preferences(None), claude_args=[])
+        self.assertEqual(http_api.default_effort_value(mon, "s"), ("high", True))
+        host.applied_effort, host.applied_effort_known = None, True
+        self.assertEqual(http_api.default_effort_value(mon, "s"), (None, True))
+        mon.hosted_by_sid = {}
+        self.assertEqual(http_api.default_effort_value(mon, "s"), (None, False))
+        mon.claude_args = ["--effort=low"]
+        self.assertEqual(http_api.default_effort_value(mon, "s"), ("low", True))
+        mon.efforts = Preferences("max")
+        self.assertEqual(http_api.default_effort_value(mon, "s"), ("low", True))
+
     def test_merge_hosted_retry_adds_normalized_error(self):
         retry = {"attempt": 2, "max_retries": 10, "error_status": 503,
                  "error": {"message": "upstream busy"}, "ts": 1000}
