@@ -1201,30 +1201,32 @@ const COMMAND_FREQ_KEY = "slash_cmd_freq";
 function loadCommandFreq(){
   try{
     const raw = localStorage.getItem(COMMAND_FREQ_KEY);
-    if(!raw) return {};
+    if(!raw) return Object.create(null);
     const parsed = JSON.parse(raw);
-    if(!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-    const out = {};
+    if(!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return Object.create(null);
+    const out = Object.create(null);
     for(const [name, count] of Object.entries(parsed)){
-      if(typeof name === "string" && name && Number.isFinite(count) && count > 0)
-        out[name] = Math.floor(count);
+      if(typeof name === "string" && name && Number.isInteger(count) && count > 0)
+        out[name] = count;
     }
     return out;
-  }catch(e){ return {}; }
+  }catch(e){ return Object.create(null); }
 }
 function recordCommandUse(text){
   const m = String(text || "").match(/^\/([^\s]+)/);
   if(!m) return;
   const name = m[1];
   const freq = loadCommandFreq();
-  freq[name] = (freq[name] || 0) + 1;
+  const current = Object.prototype.hasOwnProperty.call(freq, name) ? freq[name] : 0;
+  freq[name] = current + 1;
   try{ localStorage.setItem(COMMAND_FREQ_KEY, JSON.stringify(freq)); }catch(e){}
 }
 function sortCommandsByFrequency(commands){
   const freq = loadCommandFreq();
+  const count = name => Object.prototype.hasOwnProperty.call(freq, name) ? freq[name] : 0;
   return (Array.isArray(commands) ? commands : [])
     .map((name, index) => ({name, index}))
-    .sort((a, b) => (freq[b.name] || 0) - (freq[a.name] || 0) || a.index - b.index)
+    .sort((a, b) => count(b.name) - count(a.name) || a.index - b.index)
     .map(item => item.name);
 }
 function filterCommands(commands, token){

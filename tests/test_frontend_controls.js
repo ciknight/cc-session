@@ -3030,6 +3030,28 @@ test('指令提示按使用频率排序，次数相同保持原顺序', () => {
   assert.equal(b.run('JSON.stringify(filterCommands(["model","compact"], "/m"))'), '["model"]');
 });
 
+test('指令频率表只接受正整数并免疫原型键冲突', () => {
+  const b = boot();
+  const store = {};
+  b.context.localStorage = {
+    getItem(k){ return Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null; },
+    setItem(k, v){ store[k] = String(v); },
+  };
+  store.slash_cmd_freq = JSON.stringify({model: 2, bad: 0.5, zero: 0, neg: -1, text: "3", arr: []});
+  assert.equal(b.run('JSON.stringify(loadCommandFreq())'), '{"model":2}');
+  store.slash_cmd_freq = '{bad';
+  assert.equal(b.run('JSON.stringify(loadCommandFreq())'), '{}');
+  b.run('recordCommandUse("/constructor")');
+  b.run('recordCommandUse("/toString")');
+  b.run('recordCommandUse("/constructor")');
+  assert.deepEqual(JSON.parse(store.slash_cmd_freq), {constructor: 2, toString: 1});
+  assert.equal(b.run('JSON.stringify(filterCommands(["toString","constructor"], "/"))'),
+               '["constructor","toString"]');
+  b.context.localStorage = {getItem(){ return null; }, setItem(){ throw Error("quota"); }};
+  assert.doesNotThrow(() => b.run('recordCommandUse("/model")'));
+  assert.equal(b.run('JSON.stringify(filterCommands(["model"], "/m"))'), '["model"]');
+});
+
 test('发送成功后才记录斜杠指令使用次数', async () => {
   let accept = true;
   const b = boot(async url => {

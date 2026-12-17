@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import queue
@@ -725,6 +726,17 @@ class ExecutionTests(unittest.TestCase):
             host.refresh_applied_settings(_seq=1)
         self.assertEqual(host.applied_model, "m1")
         self.assertEqual(host.applied_effort, "high")
+        output = io.StringIO()
+        with patch("sys.stdout", output), patch.object(host, "_control", return_value={
+                "sources": [{"settings": {"token": "secret-value"}}]}):
+            host.refresh_applied_settings()
+        self.assertNotIn("secret-value", output.getvalue())
+        self.assertEqual(host.applied_model, "m1")
+        self.assertEqual(host.applied_effort, "high")
+        with patch.object(host, "_control", return_value=["not-a-dict"]):
+            host.refresh_applied_settings()
+        self.assertEqual(host.applied_model, "m1")
+        self.assertEqual(host.applied_effort, "high")
 
     def test_settings_refresh_failure_is_swallowed(self):
         host = hosted.Hosted(self.mon, str(self.root))
@@ -763,6 +775,32 @@ class ExecutionTests(unittest.TestCase):
                 host.stop(kill=True)
                 if host.proc:
                     host.proc.wait(timeout=5)
+
+    def test_settings_refresh_coalesces_inflight_requests(self):
+        host = hosted.Hosted(self.mon, str(self.root))
+        entered, release = threading.Event(), threading.Event()
+        calls = []
+        def control(subtype, timeout=None, **params):
+            calls.append(subtype)
+            if len(calls) == 1:
+                entered.set()
+                release.wait(2)
+                return {"applied": {"model": "m1", "effort": "low"}}
+            return {"applied": {"model": "m2", "effort": "high"}}
+        with patch.object(host, "_control", side_effect=control):
+            host._schedule_settings_refresh()
+            self.assertTrue(entered.wait(0.5))
+            host._schedule_settings_refresh()
+            host._schedule_settings_refresh()
+            time.sleep(0.05)
+            self.assertEqual(len(calls), 1)
+            release.set()
+            deadline = time.time() + 2
+            while host.applied_model != "m2" and time.time() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(host.applied_model, "m2")
+            self.assertEqual(host.applied_effort, "high")
 
     def test_hosted_commands_from_init(self):
         host, job_id = self.start_host()

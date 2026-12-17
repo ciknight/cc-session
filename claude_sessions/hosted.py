@@ -135,6 +135,8 @@ class Hosted:
         self.applied_effort = None    # CLI get_settings applied.effort
         self.applied_effort_known = False   # 是否已从 CLI 得知 effort（区分未知与已知为 null）
         self._settings_seq = 0
+        self._settings_inflight = False
+        self._settings_dirty = False
         self.approval = approval or (mon.approvals.get(resume_id) if resume_id else "full")
         self._approval_arg = approval      # 调用方显式给的档位（init 后记成会话偏好）
         self.owned_cli_mode = None       # 服务自己设过的命令行权限模式（启动参数或在线切换）
@@ -362,14 +364,34 @@ class Hosted:
     def _schedule_settings_refresh(self):
         with self.lock:
             self._settings_seq += 1
+            if self.status == "exited" or self.stopping:
+                return
+            if self._settings_inflight:
+                self._settings_dirty = True
+                return
+            self._settings_inflight = True
             seq = self._settings_seq
+        self._start_settings_refresh_thread(seq)
 
+    def _start_settings_refresh_thread(self, seq):
         def run():
             try:
-                self.refresh_applied_settings(_seq=seq)
-            except (RuntimeError, TimeoutError, OSError, ValueError):
-                pass
-
+                try:
+                    self.refresh_applied_settings(_seq=seq)
+                except (RuntimeError, TimeoutError, OSError, ValueError):
+                    pass
+            finally:
+                next_seq = None
+                with self.lock:
+                    self._settings_inflight = False
+                    if self._settings_dirty and self.status != "exited" and not self.stopping:
+                        self._settings_dirty = False
+                        self._settings_inflight = True
+                        next_seq = self._settings_seq
+                    else:
+                        self._settings_dirty = False
+                if next_seq is not None:
+                    self._start_settings_refresh_thread(next_seq)
         threading.Thread(target=run, daemon=True).start()
 
     def _write_user(self, job, text):

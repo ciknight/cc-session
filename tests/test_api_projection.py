@@ -65,6 +65,11 @@ class ApiProjectionTests(unittest.TestCase):
         self.assertEqual(http_api.default_effort_value(mon, "s"), ("low", True))
         mon.efforts = Preferences("max")
         self.assertEqual(http_api.default_effort_value(mon, "s"), ("low", True))
+        mon.hosted_by_sid = {"s": host}
+        host.applied_effort, host.applied_effort_known = "high", True
+        self.assertEqual(http_api.default_effort_value(mon, "s"), ("low", True))
+        mon.claude_args = []
+        self.assertEqual(http_api.default_effort_value(mon, "s"), (None, False))
 
     def test_merge_hosted_retry_adds_normalized_error(self):
         retry = {"attempt": 2, "max_retries": 10, "error_status": 503,
