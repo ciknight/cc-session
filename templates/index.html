@@ -1461,7 +1461,11 @@ async function loadModelOptions(key, cwd){
     if(!r.ok) throw Error("HTTP " + r.status);
     const data = await r.json();
     if(!Array.isArray(data.model_options)) throw Error("响应缺少模型选项");
-    if(isCurrent()){ applyComposerDefaults(key, data); updateModelOptions(key, data.model_options); }
+    if(isCurrent()){
+      // 会话页的默认值以详情（含托管进程观测）为准，/cc-switch 只有 --claude-args 回退值
+      if(key.startsWith("new:")) applyComposerDefaults(key, data);
+      updateModelOptions(key, data.model_options);
+    }
   }catch(e){
     if(!isCurrent()) return;
     modelDraft(key).status = "local 配置模型选项未加载，可使用默认或自定义模型 ID";

@@ -312,6 +312,14 @@ for line in sys.stdin:
                 value = settings.get("effortLevel")
                 effort = value if value in ("low", "medium", "high", "xhigh", "max") else "medium"
         elif subtype == "get_settings":
+            mode = os.environ.get("FAKE_GET_SETTINGS")
+            if mode == "ignore":
+                continue
+            if mode == "error":
+                emit({"type": "control_response", "response": {
+                    "subtype": "error", "request_id": obj["request_id"],
+                    "error": "unsupported get_settings"}})
+                continue
             reply = {"effective": {},
                      "applied": {"model": model or "fake-default-model", "effort": effort}}
         elif subtype == "set_permission_mode":

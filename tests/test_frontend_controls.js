@@ -667,6 +667,33 @@ test('模型和思考默认选项显示实际默认值', () => {
   assert.equal(effortSel.options[0].textContent, '默认');
 });
 
+test('会话页 /cc-switch 响应不覆盖详情里的默认值，新建页仍采用', async () => {
+  const b = boot(async url => {
+    if(url.startsWith('/cc-switch?'))
+      return response({model_options:[], default_model:null, default_effort:null});
+    throw Error('unexpected fetch ' + url);
+  });
+  b.run('view={session:"sid"}; curPanel={type:"conv",key:"sid"}');
+  const effortSel = b.node('effortsel');
+  effortSel.options = [{value:'default', textContent:'默认'}, {value:'high', textContent:'high'}];
+  b.run('applyComposerDefaults("sid", {default_model:"host-model", default_effort:"high", default_effort_known:true})');
+  await b.run('loadModelOptions("sid", "/project")');
+  assert.equal(b.node('modelsel').options[0].textContent, '默认（host-model）');
+  assert.equal(effortSel.options[0].textContent, '默认（high）');
+
+  const fresh = boot(async url => {
+    if(url.startsWith('/cc-switch?'))
+      return response({model_options:[], default_model:"arg-model", default_effort:"low"});
+    throw Error('unexpected fetch ' + url);
+  });
+  fresh.run('view={project:"/p",session:null,new:true}; curPanel={type:"new",key:"/p"}');
+  const freshEffort = fresh.node('effortsel');
+  freshEffort.options = [{value:'default', textContent:'默认'}, {value:'low', textContent:'low'}];
+  await fresh.run('loadModelOptions("new:/p", "/p")');
+  assert.equal(fresh.node('modelsel').options[0].textContent, '默认（arg-model）');
+  assert.equal(freshEffort.options[0].textContent, '默认（low）');
+});
+
 test('profile 名称安全显示，选择后只将模型 ID POST 到偏好接口', async () => {
   const requests=[];
   const b=boot(async(url, opts)=>{requests.push([url, JSON.parse(opts.body)]); return response({selected_model:'vendor-sonnet'});});

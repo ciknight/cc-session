@@ -734,6 +734,36 @@ class ExecutionTests(unittest.TestCase):
         self.assertIsNone(host.applied_model)
         self.assertFalse(host.applied_effort_known)
 
+    def test_settings_refresh_is_async_and_old_cli_does_not_delay_first_turn(self):
+        host = hosted.Hosted(self.mon, str(self.root))
+        entered, release = threading.Event(), threading.Event()
+        def slow_control(subtype, timeout=None, **params):
+            entered.set()
+            release.wait(2)
+            return {"applied": {"model": "m2", "effort": "low"}}
+        with patch.object(host, "_control", side_effect=slow_control):
+            started = time.time()
+            host._schedule_settings_refresh()
+            self.assertLess(time.time() - started, 0.5)
+            self.assertTrue(entered.wait(0.5))
+            release.set()
+            deadline = time.time() + 2
+            while host.applied_model != "m2" and time.time() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(host.applied_model, "m2")
+            self.assertEqual(host.applied_effort, "low")
+        for mode in ("ignore", "error"):
+            with self.subTest(mode=mode), patch.dict(os.environ, {"FAKE_GET_SETTINGS": mode}):
+                started = time.time()
+                host, job_id, _ = self.start_host_capturing(resume_id="existing")
+                job = self.wait_done(job_id)
+                self.assertEqual(job["status"], "done")
+                self.assertLess(time.time() - started, 3)
+                self.assertIsNone(host.applied_model)
+                host.stop(kill=True)
+                if host.proc:
+                    host.proc.wait(timeout=5)
+
     def test_hosted_commands_from_init(self):
         host, job_id = self.start_host()
         self.wait_done(job_id)
