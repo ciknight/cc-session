@@ -24,6 +24,14 @@ class PreferenceTests(unittest.TestCase):
         self.assertEqual(args[1], "sonnet")
         self.assertEqual(prefs.default_model(args), "haiku")
 
+    def test_default_effort_reads_last_valid_effort_argument(self):
+        self.assertIsNone(prefs.default_effort([]))
+        self.assertEqual(prefs.default_effort(["--effort", "ultra", "--effort=max"]), "max")
+        self.assertEqual(prefs.default_effort(["--verbose", "--effort", "high"]), "high")
+        self.assertEqual(prefs.default_effort(["--effort=low", "--effort=max"]), "max")
+        self.assertIsNone(prefs.default_effort(["--effort=ultra"]))
+        self.assertIsNone(prefs.default_effort(["--effort=max", "--effort", "ultra"]))
+
     def test_persist_and_clear_by_session(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "private" / "preferences.json"

@@ -35,6 +35,16 @@ def default_model(args):
     return model
 
 
+def default_effort(args):
+    effort = None
+    for i, arg in enumerate(args):
+        if arg == "--effort" and i + 1 < len(args):
+            effort = args[i + 1]
+        elif arg.startswith("--effort="):
+            effort = arg.split("=", 1)[1]
+    return effort if effort in EFFORT_LEVELS else None
+
+
 def _replace_arg(args, name, value):
     """剥掉 args 里已有的 --name / --name=value 后追加覆盖值；不修改原列表。"""
     result = []
