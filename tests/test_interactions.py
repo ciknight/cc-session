@@ -793,6 +793,24 @@ class InteractionTests(unittest.TestCase):
         self.assertEqual(self.mon.turn_ledger.get("fake-session")["cwd"], str(gone))
         self.assertEqual(len(self.mon.resume_attempts["fake-session"]), 1)
 
+    def test_resume_anchors_legacy_drifted_record_cwd(self):
+        proj = self.root / "proj"
+        sub = proj / "web"
+        sub.mkdir(parents=True)
+        folder = self.root / "config" / "projects" / util.claude_project_slug(proj)
+        folder.mkdir(parents=True, exist_ok=True)
+        sess = monitor.Session("drifted-session", folder / "drifted.jsonl")
+        sess.cwd = str(proj)
+        self.mon.sessions[str(sess.path)] = sess
+        self.mon.turn_ledger.begin("drifted-session", self._record(sub))
+
+        code, resp = self.resume("drifted-session")
+
+        self.assertEqual(code, 202)
+        host = self.mon.hosted[resp["hosted_id"]]
+        self.hosts.append(host)
+        self.assertEqual(host.cwd, str(proj))
+
     def test_resume_uses_saved_approval_otherwise_the_interrupted_turns(self):
         # 没保存过审批档：沿用被打断那一轮实际在用的（默认的"全部允许"等于悄悄放宽权限），
         # 并记成偏好，下拉显示的才是续跑真正在用的那一档

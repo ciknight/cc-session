@@ -8,6 +8,13 @@ from claude_sessions import util
 
 
 class ResolveClaudeBinTests(unittest.TestCase):
+    def test_path_is_within_normalizes_dotdot(self):
+        base = str(Path(tempfile.gettempdir()) / "proj")
+        self.assertTrue(util.path_is_within(
+            str(Path(base) / "videos" / ".cache"), base))
+        self.assertFalse(util.path_is_within(
+            str(Path(base) / ".." / "other"), base))
+
     def test_is_windows_batch_path(self):
         self.assertTrue(util.is_windows_batch_path(r"C:\npm\claude.cmd"))
         self.assertTrue(util.is_windows_batch_path("claude.CMD"))

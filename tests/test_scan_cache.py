@@ -2,6 +2,7 @@ import builtins
 import hashlib
 import io
 import json
+import os
 import re
 import shutil
 import tempfile
@@ -135,6 +136,146 @@ class ScanCacheTests(unittest.TestCase):
         self.assertEqual(old.cwd, str(new_cwd))
         self.assertEqual(old.summary(600)["project"], str(new_cwd))
         self.assertEqual(mon.by_sid("new").cwd, str(new_cwd))
+
+    def _project_dir_for(self, cwd):
+        folder = (self.root / "config" / "projects"
+                  / re.sub(r"[^A-Za-z0-9]", "-", str(cwd)))
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder
+
+    def test_subdir_cwd_drift_keeps_project_cwd(self):
+        root = self.root / "proj"
+        sub = root / "videos" / ".cache" / "hot-topics"
+        sub.mkdir(parents=True)
+        folder = self._project_dir_for(root)
+        path = folder / "drift.jsonl"
+        path.write_text(
+            json.dumps({**self.user_line("a"), "cwd": str(root)}) + "\n" +
+            json.dumps({**self.user_line("b"), "cwd": str(sub)}) + "\n",
+            encoding="utf-8")
+
+        mon = monitor.Monitor(600)
+        mon.scan_once()
+
+        sess = mon.by_sid("drift")
+        self.assertEqual(sess.cwd, str(root))
+        self.assertEqual(sess.summary(600)["cwd"], str(root))
+        self.assertEqual(sess.summary(600)["project"], str(root))
+
+    def test_drifted_cwd_is_anchored_to_project_root(self):
+        root = self.root / "proj"
+        sub = root / "videos" / ".cache" / "hot-topics"
+        sub.mkdir(parents=True)
+        folder = self._project_dir_for(root)
+        path = folder / "old-cache.jsonl"
+        # 模拟旧缓存恢复后 cwd 已经是子目录（没有新行触发 handle_line）
+        path.write_text(json.dumps({**self.user_line("a"), "cwd": str(sub)}) + "\n",
+                        encoding="utf-8")
+
+        mon = monitor.Monitor(600)
+        mon.scan_once()
+
+        self.assertEqual(mon.by_sid("old-cache").cwd, str(root))
+
+    def test_restored_drifted_cache_is_anchored(self):
+        root = self.root / "proj"
+        sub = root / "videos" / ".cache" / "hot-topics"
+        sub.mkdir(parents=True)
+        folder = self._project_dir_for(root)
+        path = folder / "restored.jsonl"
+        path.write_text(json.dumps({**self.user_line("a"), "cwd": str(sub)}) + "\n",
+                        encoding="utf-8")
+        first = monitor.Monitor(600)
+        with patch.object(first, "_repair_drifted_cwd"):
+            first.scan_once()
+        self.assertEqual(first.by_sid("restored").cwd, str(sub))
+
+        second = monitor.Monitor(600)
+        second.scan_once()
+
+        self.assertEqual(second.by_sid("restored").cwd, str(root))
+
+    def test_missing_project_root_does_not_anchor(self):
+        missing = self.root / "ghost"
+        sub = missing / "sub"
+        folder = self._project_dir_for(missing)
+        path = folder / "missing-root.jsonl"
+        path.write_text(json.dumps({**self.user_line("a"), "cwd": str(sub)}) + "\n",
+                        encoding="utf-8")
+
+        mon = monitor.Monitor(600)
+        mon.scan_once()
+
+        self.assertEqual(mon.by_sid("missing-root").cwd, str(sub))
+
+    def test_non_descendant_cwd_change_is_accepted(self):
+        root = self.root / "proj"
+        other = self.root / "other"
+        root.mkdir()
+        other.mkdir()
+        folder = self._project_dir_for(root)
+        path = folder / "moved.jsonl"
+        path.write_text(
+            json.dumps({**self.user_line("a"), "cwd": str(root)}) + "\n" +
+            json.dumps({**self.user_line("b"), "cwd": str(other)}) + "\n",
+            encoding="utf-8")
+
+        mon = monitor.Monitor(600)
+        mon.scan_once()
+
+        self.assertEqual(mon.by_sid("moved").cwd, str(other))
+
+    def test_subagent_cwd_drift_is_anchored(self):
+        root = self.root / "proj"
+        sub = root / "videos" / ".cache"
+        sub.mkdir(parents=True)
+        folder = self._project_dir_for(root)
+        (folder / "parent-sid.jsonl").write_text(
+            json.dumps({**self.user_line("parent"), "cwd": str(root)}) + "\n",
+            encoding="utf-8")
+        agent_dir = folder / "parent-sid" / "subagents"
+        agent_dir.mkdir(parents=True)
+        (agent_dir / "agent-abc.jsonl").write_text(
+            json.dumps({**self.user_line("sub"), "cwd": str(sub)}) + "\n",
+            encoding="utf-8")
+
+        mon = monitor.Monitor(600)
+        mon.scan_once()
+        self.assertTrue(mon.ensure_subagent("parent-sid::agent-abc"))
+        self.assertEqual(mon.by_sid("parent-sid::agent-abc").cwd, str(root))
+
+    def test_worktree_cwd_change_is_accepted(self):
+        root = self.root / "proj"
+        worktree = root / ".claude" / "worktrees" / "feature"
+        worktree.mkdir(parents=True)
+        folder = self._project_dir_for(root)
+        path = folder / "worktree.jsonl"
+        path.write_text(
+            json.dumps({**self.user_line("a"), "cwd": str(root)}) + "\n" +
+            json.dumps({**self.user_line("b"), "cwd": str(worktree)}) + "\n",
+            encoding="utf-8")
+
+        mon = monitor.Monitor(600)
+        mon.scan_once()
+
+        self.assertEqual(mon.by_sid("worktree").cwd, str(worktree))
+
+    @unittest.skipUnless(os.name == "nt", "Windows 项目存储目录名大小写不敏感")
+    def test_drifted_cwd_anchors_with_lowercase_slug_folder(self):
+        root = self.root / "Proj"
+        sub = root / "web"
+        sub.mkdir(parents=True)
+        folder = (self.root / "config" / "projects"
+                  / re.sub(r"[^A-Za-z0-9]", "-", str(root)).lower())
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / "case.jsonl"
+        path.write_text(json.dumps({**self.user_line("a"), "cwd": str(sub)}) + "\n",
+                        encoding="utf-8")
+
+        mon = monitor.Monitor(600)
+        mon.scan_once()
+
+        self.assertEqual(mon.by_sid("case").cwd, str(root))
 
     def test_scan_budget_splits_large_backlog(self):
         lines = [self.user_line("hello")]

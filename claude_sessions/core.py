@@ -320,14 +320,80 @@ class Monitor:
             return path.parent.parent.parent
         return path.parent
 
+    @staticmethod
+    def _is_subdir_drift(old_cwd, new_cwd):
+        """新 cwd 是否是项目内切子目录造成的漂移；进入 worktree 属于合法切目录。"""
+        if not old_cwd or not util.path_is_within(new_cwd, old_cwd):
+            return False
+        if util.project_root(new_cwd) != new_cwd and util.project_root(old_cwd) == old_cwd:
+            return False
+        return True
+
+    @staticmethod
+    def _cwd_anchor(path, cwd):
+        """cwd 落在项目存储目录对应路径的子目录里时，返回那个项目根目录。"""
+        if not isinstance(cwd, str) or not cwd:
+            return None
+        folder = Monitor._project_storage_dir(path).name
+        if (not folder or util.project_slug_matches(cwd, folder)
+                or util.project_root(cwd) != cwd):
+            return None
+        try:
+            current = Path(cwd)
+        except (TypeError, ValueError):
+            return None
+        if not current.is_absolute():
+            return None
+        for parent in current.parents:
+            try:
+                if (util.project_slug_matches(str(parent), folder)
+                        and parent.is_dir()):
+                    return str(parent)
+            except OSError:
+                continue
+        return None
+
+    def _repair_drifted_cwd(self):
+        """把代理 cd 到项目子目录造成的 cwd 漂移锚回项目根目录。
+
+        只处理能由转录所属 projects/<目录名> 反推出项目根（当前 cwd 的祖先里
+        slug 与存储目录名相同且存在的目录）的会话；旧目录已不存在的真实迁移
+        仍交给后续的迁移逻辑。
+        """
+        with self.lock:
+            sessions = list(self.sessions.items())
+        plans = []
+        for key, sess in sessions:
+            if not sess.cwd:
+                continue
+            anchored = self._cwd_anchor(sess.path, sess.cwd)
+            if anchored and anchored != sess.cwd:
+                plans.append((key, sess, sess.cwd, anchored))
+        if not plans:
+            return
+        changed = 0
+        with self.lock:
+            for key, sess, old_cwd, new_cwd in plans:
+                if self.sessions.get(key) is not sess or sess.cwd != old_cwd:
+                    continue
+                sess.cwd = new_cwd
+                changed += 1
+                if not sess.is_subagent:
+                    self._assign_waiting_secret_paths_locked(key, new_cwd)
+            if changed:
+                self.cache_dirty = True
+
     def _apply_cwd_migrations(self):
         """把已迁移目录的历史会话 cwd 对齐到项目存储目录对应的新路径。
+
+        先修复代理切子目录造成的 cwd 漂移，再处理真实迁移。
 
         旧转录里的每一行仍写着搬迁前的 cwd。同一 Claude 项目存储目录下若已
         有会话的 cwd 与该目录名对应且路径存在，说明项目目录已迁移；旧 cwd
         不再存在时把会话归到新路径。旧路径仍存在、候选不唯一或目录不匹配时
         保持原样。
         """
+        self._repair_drifted_cwd()
         with self.lock:
             sessions = list(self.sessions.items())
         targets = {}    # 项目存储目录名 -> {规范化 cwd: 原始 cwd}
@@ -336,7 +402,7 @@ class Monitor:
             if not cwd:
                 continue
             folder = self._project_storage_dir(sess.path).name
-            if util.claude_project_slug(cwd) != folder:
+            if not util.project_slug_matches(cwd, folder):
                 continue
             try:
                 if not os.path.isdir(cwd):
@@ -353,7 +419,7 @@ class Monitor:
             choices = targets.get(folder)
             if not choices or len(choices) != 1:
                 continue
-            if util.claude_project_slug(cwd) == folder:
+            if util.project_slug_matches(cwd, folder):
                 continue
             try:
                 if os.path.isdir(cwd):
@@ -1011,7 +1077,10 @@ class Monitor:
             approval = self.approvals.get(sid, None)
             if approval is None and rec.get("approval") in APPROVAL_MODES:
                 approval = rec["approval"]
-        code, resp = self.host_session(rec["cwd"], sid, RESUME_PROMPT, force=True,
+        cwd = rec["cwd"]
+        if sess.cwd:
+            cwd = self._cwd_anchor(sess.path, cwd) or cwd
+        code, resp = self.host_session(cwd, sid, RESUME_PROMPT, force=True,
                                        approval=approval, resume_source={"sid": sid, "rec": rec})
         if code == 202 and approval is not None and self.approvals.get(sid, None) is None:
             # 审批档来自登记而不是偏好：记下来，下拉显示的才是续跑真正在用的那一档
@@ -1422,8 +1491,10 @@ class Monitor:
             return
         if not isinstance(obj, dict):
             return
-        if isinstance(obj.get("cwd"), str) and obj["cwd"] and obj["cwd"] != sess.cwd:
-            sess.cwd = obj["cwd"]
+        new_cwd = obj.get("cwd")
+        if (isinstance(new_cwd, str) and new_cwd and new_cwd != sess.cwd
+                and not self._is_subdir_drift(sess.cwd, new_cwd)):
+            sess.cwd = new_cwd
             if not sess.is_subagent:
                 key = str(sess.path)
                 with self.lock:

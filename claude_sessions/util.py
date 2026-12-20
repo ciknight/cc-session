@@ -421,9 +421,20 @@ def claude_project_slug(path):
     return _PROJECT_SLUG_RE.sub("-", str(path).replace("\\", "/").rstrip("/"))
 
 
+def project_slug_matches(path, folder):
+    """项目存储目录名是否对应 path 的 slug；Windows 上盘符/目录名大小写不敏感。"""
+    left = claude_project_slug(path)
+    right = str(folder or "")
+    if os.name == "nt":
+        left, right = os.path.normcase(left), os.path.normcase(right)
+    return left == right
+
+
 def path_is_within(path, root):
     try:
-        return os.path.commonpath([os.path.normcase(str(path)), os.path.normcase(str(root))]) == os.path.normcase(str(root))
+        left = os.path.normcase(os.path.normpath(str(path)))
+        right = os.path.normcase(os.path.normpath(str(root)))
+        return os.path.commonpath([left, right]) == right
     except ValueError:
         return False
 

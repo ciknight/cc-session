@@ -253,6 +253,12 @@ uv run monitor.py --webhook http://localhost:3000/hook
 - **已迁移项目目录**：转录里的历史行仍带搬迁前的 cwd；同一 Claude 项目存储目录下若已有
   会话的 cwd 与该目录名（`util.claude_project_slug`）对应且路径存在，而旧 cwd 已不存在，
   扫描时把旧会话 cwd 对齐到新路径（候选不唯一、旧路径仍存在或存储目录不匹配时保持原样）。
+- **会话 cwd 漂移**：Claude Code 的 Bash/PowerShell 工具会把项目内 `cd` 后的子目录写进
+  转录 `cwd`。`handle_line` 忽略落在当前 `sess.cwd` 之内的新 cwd（进入 worktree 除外）；
+  `_repair_drifted_cwd`（`_apply_cwd_migrations` 开头）对已漂移会话按转录所属
+  `projects/<目录名>` 从当前 cwd 向上找 slug 相同的已存在祖先目录并锚回项目根（worktree
+  路径不锚定，Windows 上 slug 比较大小写不敏感），保证会话页 `/cc-switch` 与消息、托管、
+  续跑（含旧回合记录里的漂移 cwd）都用项目目录启动 CLI。
 - **状态机**：`working`（有活动且助手未完成回复）/ `idle`（`system/turn_duration`；
   当前为托管/SDK、子代理自身或从未见过该标记时也认 `stop_reason=end_turn`；主链上助手以 `end_turn` 正常收尾且
   没有待回传工具时记 `last_end_turn_ts`——随缓存落盘，托管/SDK 模式的 CLI 不写 `turn_duration`，
