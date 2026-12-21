@@ -13,6 +13,32 @@ class Preferences:
         return self.value
 
 
+class ProjectPreferences:
+    def __init__(self, record=None):
+        self.record = record
+
+    def get(self, cwd):
+        return self.record
+
+
+class FakeCCSwitch:
+    def __init__(self, summaries=None, missing=()):
+        self.summaries = summaries or {}
+        self.missing = set(missing)
+
+    def profile_summary(self, name):
+        from cc_switch import SwitchError
+
+        if name in self.missing or name not in self.summaries:
+            raise SwitchError(404, "cc-switch profile 不存在")
+        return self.summaries[name]
+
+
+def summary(name, model=None, effort=None):
+    return {"name": name, "builtin": False, "model_options": [],
+            "default_model": model, "default_effort": effort}
+
+
 def make_hosted(alive=True, process_model="proc-model", retry=None):
     return SimpleNamespace(
         alive=lambda: alive,
@@ -70,6 +96,124 @@ class ApiProjectionTests(unittest.TestCase):
         self.assertEqual(http_api.default_effort_value(mon, "s"), ("low", True))
         mon.claude_args = []
         self.assertEqual(http_api.default_effort_value(mon, "s"), (None, False))
+
+    def test_active_model_project_and_profile_layers(self):
+        mon = SimpleNamespace(
+            hosted_by_sid={"s": make_hosted(process_model=None)},
+            preferences=Preferences(None),
+            profiles=Preferences(None),
+            project_cc=ProjectPreferences({"profile": "glm", "model": "proj-model"}),
+            cc_switch=FakeCCSwitch({"glm": summary("glm", "glm-model"),
+                                    "kimi": summary("kimi", "kimi-model")}),
+        )
+        self.assertEqual(http_api.active_model(mon, "s", "recent", "/proj"), "proj-model")
+        mon.project_cc = ProjectPreferences({"profile": "glm", "model": None})
+        self.assertEqual(http_api.active_model(mon, "s", "recent", "/proj"), "glm-model")
+        # 会话覆盖的 profile 决定生效 profile 的默认模型
+        mon.profiles = Preferences("kimi")
+        self.assertEqual(http_api.active_model(mon, "s", "recent", "/proj"), "kimi-model")
+        # 会话模型覆盖优先于项目/profile 默认
+        mon.preferences = Preferences("selected")
+        self.assertEqual(http_api.active_model(mon, "s", "recent", "/proj"), "selected")
+        # 托管进程实际模型最高优先
+        mon.hosted_by_sid = {"s": make_hosted(process_model="proc-model")}
+        self.assertEqual(http_api.active_model(mon, "s", "recent", "/proj"), "proc-model")
+        # 没有 profile/项目默认时回退最近回复模型
+        mon.hosted_by_sid = {}
+        mon.preferences = Preferences(None)
+        mon.profiles = Preferences(None)
+        mon.project_cc = ProjectPreferences(None)
+        self.assertEqual(http_api.active_model(mon, "s", "recent", "/proj"), "recent")
+
+    def test_default_model_value_project_profile_layers_and_override(self):
+        mon = SimpleNamespace(
+            hosted_by_sid={},
+            preferences=Preferences(None),
+            profiles=Preferences(None),
+            project_cc=ProjectPreferences({"profile": "glm", "model": "proj-model"}),
+            cc_switch=FakeCCSwitch({"glm": summary("glm", "glm-model")}),
+            claude_args=["--model", "arg-model"],
+        )
+        detail = {"model": "recent", "cwd": "/proj"}
+        self.assertEqual(http_api.default_model_value(mon, "s", detail), "proj-model")
+        mon.project_cc = ProjectPreferences({"profile": "glm", "model": None})
+        self.assertEqual(http_api.default_model_value(mon, "s", detail), "glm-model")
+        # profile 缺失时不静默换别的配置，落到 hosted 观测与 claude_args
+        mon.cc_switch = FakeCCSwitch({}, missing={"glm"})
+        self.assertEqual(http_api.default_model_value(mon, "s", detail), "arg-model")
+        host = SimpleNamespace(alive=lambda: True, applied_model="applied", init_model=None)
+        mon.hosted_by_sid = {"s": host}
+        self.assertEqual(http_api.default_model_value(mon, "s", detail), "applied")
+        mon.claude_args = []
+        mon.hosted_by_sid = {}
+        self.assertEqual(http_api.default_model_value(mon, "s", detail), "recent")
+        # 会话模型覆盖时不看项目/profile/hosted 观测，按现有回退到 claude_args 或 None
+        mon.preferences = Preferences("selected")
+        self.assertIsNone(http_api.default_model_value(mon, "s", detail))
+        mon.claude_args = ["--model", "arg-model"]
+        self.assertEqual(http_api.default_model_value(mon, "s", detail), "arg-model")
+
+    def test_default_effort_value_profile_project_layers(self):
+        mon = SimpleNamespace(
+            hosted_by_sid={},
+            efforts=Preferences(None),
+            profiles=Preferences(None),
+            project_cc=ProjectPreferences({"profile": "glm", "model": None}),
+            cc_switch=FakeCCSwitch({"glm": summary("glm", "glm-model", "high")}),
+            claude_args=["--effort=low"],
+        )
+        self.assertEqual(http_api.default_effort_value(mon, "s", "/proj"), ("high", True))
+        # 非法/缺失的 profile effort 忽略，回退 hosted 观测与 claude_args
+        mon.cc_switch = FakeCCSwitch({"glm": summary("glm", "glm-model", "bogus")})
+        self.assertEqual(http_api.default_effort_value(mon, "s", "/proj"), ("low", True))
+        mon.cc_switch = FakeCCSwitch({}, missing={"glm"})
+        host = SimpleNamespace(alive=lambda: True, applied_effort="medium",
+                               applied_effort_known=True)
+        mon.hosted_by_sid = {"s": host}
+        self.assertEqual(http_api.default_effort_value(mon, "s", "/proj"), ("medium", True))
+        # 会话显式档位优先，按现有规则跳过 profile/hosted 观测
+        mon.efforts = Preferences("max")
+        self.assertEqual(http_api.default_effort_value(mon, "s", "/proj"), ("low", True))
+        mon.claude_args = []
+        self.assertEqual(http_api.default_effort_value(mon, "s", "/proj"), (None, False))
+
+    def test_cc_projection_reports_missing_profile_and_project_fields(self):
+        mon = SimpleNamespace(
+            profiles=Preferences("kimi"),
+            project_cc=ProjectPreferences({"profile": "glm", "model": "proj-model"}),
+            cc_switch=FakeCCSwitch({"glm": summary("glm", "glm-model", "high"),
+                                    "kimi": summary("kimi", "kimi-model", "medium")}),
+        )
+        projection = http_api.cc_projection(mon, "s", "/proj")
+        self.assertEqual(projection, {
+            "selected_profile": "kimi",
+            "effective_profile": "kimi",
+            "effective_profile_missing": False,
+            "project_profile": "glm",
+            "project_model": "proj-model",
+            "profile_default_model": "kimi-model",
+            "profile_effort": "medium",
+        })
+        # 生效 profile 文件被删/不可读：标记缺失且不给出 profile 默认值
+        mon.cc_switch = FakeCCSwitch({"glm": summary("glm", "glm-model", "high")},
+                                     missing={"kimi"})
+        projection = http_api.cc_projection(mon, "s", "/proj")
+        self.assertEqual(projection["selected_profile"], "kimi")
+        self.assertEqual(projection["effective_profile"], "kimi")
+        self.assertTrue(projection["effective_profile_missing"])
+        self.assertIsNone(projection["profile_default_model"])
+        self.assertIsNone(projection["profile_effort"])
+        # 没有会话覆盖时生效 profile 跟随项目默认；项目字段仍按项目根给出
+        mon.profiles = Preferences(None)
+        mon.cc_switch = FakeCCSwitch({"glm": summary("glm", "glm-model", "high")})
+        projection = http_api.cc_projection(mon, "s", "/proj")
+        self.assertEqual((projection["selected_profile"], projection["effective_profile"],
+                          projection["effective_profile_missing"]),
+                         (None, "glm", False))
+        projection = http_api.cc_projection(mon, "s", None)
+        self.assertIsNone(projection["effective_profile"])
+        self.assertIsNone(projection["project_profile"])
+        self.assertFalse(projection["effective_profile_missing"])
 
     def test_merge_hosted_retry_adds_normalized_error(self):
         retry = {"attempt": 2, "max_retries": 10, "error_status": 503,

@@ -77,6 +77,10 @@ LIVENESS_EXIT_GRACE = 30
 # 回合登记清理的宽限：刚登记的记录这期间不清理（新会话的转录可能还没被扫到）
 TURN_LEDGER_GRACE_SECONDS = 120
 
+# cc-switch 管理接口请求体上限：profile/base 内容是 JSON 文本，256 KiB 足够，
+# 超限按 _read_body 行为拒绝，避免把大段配置读进内存
+CC_SWITCH_BODY_LIMIT = 256 * 1024
+
 # 网页图片消息：base64 在 JSON 中传输，单张/总量同时设限，避免请求与进程内存膨胀
 IMAGE_MEDIA_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
 IMAGE_MAX_COUNT = 8

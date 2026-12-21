@@ -22,7 +22,7 @@ from session_preferences import (EFFORT_LEVELS, PreferenceStoreError, UNSET,
                                  default_model as default_cli_model, validate_metadata_patch)
 from cc_switch import SwitchError
 
-from . import config, fileview, system, tool_tasks, util
+from . import cc_launch, config, fileview, system, tool_tasks, util
 from .secret_display import mask_text
 from .commands import scan_slash_commands
 from .interactions import Interaction
@@ -52,23 +52,172 @@ def decode_url_path(path):
     return "/".join(unquote(seg) for seg in path.split("/"))
 
 
-def active_model(mon, sid, fallback=None):
+def _project_root_cwd(mon, cwd):
+    """项目根目录：优先按看板的 project_map 归并；假对象或无归并时退回 util 规则。"""
+    if not isinstance(cwd, str) or not cwd:
+        return ""
+    try:
+        root = cc_launch.project_root_cwd(mon, cwd)
+    except (AttributeError, TypeError, ValueError, OSError):
+        root = ""
+    return root or util.project_root(cwd) or cwd
+
+
+def _project_cc_record(mon, cwd):
+    """项目默认 cc-switch 记录；属性缺失（旧调用/单测假对象）或读取失败时返回 None。"""
+    project_cc = getattr(mon, "project_cc", None)
+    if project_cc is None:
+        return None
+    root = _project_root_cwd(mon, cwd)
+    if not root:
+        return None
+    try:
+        record = project_cc.get(root)
+    except (AttributeError, TypeError, ValueError, OSError):
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def _effective_profile_name(mon, sid, cwd):
+    """会话覆盖 → 项目默认；不静默回退其他 profile（缺失时名字仍保留供投影标记）。"""
+    if getattr(mon, "profiles", None) is None:
+        return None
+    try:
+        name = cc_launch.effective_profile(mon, sid, cwd)
+    except (AttributeError, TypeError, ValueError, OSError):
+        return None
+    return name if isinstance(name, str) and name else None
+
+
+def _profile_summary(mon, name):
+    """生效 profile 的脱敏摘要；不存在或不可用时返回 None（不向上抛凭据相关信息）。"""
+    if not name:
+        return None
+    try:
+        summary = mon.cc_switch.profile_summary(name)
+    except (SwitchError, ValueError, OSError, AttributeError, TypeError):
+        return None
+    return summary if isinstance(summary, dict) else None
+
+
+def _profile_default_model(summary):
+    value = (summary or {}).get("default_model")
+    return value if isinstance(value, str) and value else None
+
+
+def _profile_default_effort(summary):
+    value = (summary or {}).get("default_effort")
+    return value if value in EFFORT_LEVELS else None
+
+
+def cc_projection(mon, sid, cwd):
+    """列表/详情共用的 cc-switch 投影；不包含任何凭据或配置原文。"""
+    profiles = getattr(mon, "profiles", None)
+    selected_profile = None
+    if profiles is not None and sid:
+        try:
+            selected_profile = profiles.get(sid)
+        except (AttributeError, TypeError, ValueError):
+            selected_profile = None
+    if not isinstance(selected_profile, str):
+        selected_profile = None
+    effective_profile = _effective_profile_name(mon, sid, cwd)
+    record = _project_cc_record(mon, cwd)
+    project_profile = record.get("profile") if record else None
+    project_model = record.get("model") if record else None
+    if not isinstance(project_profile, str):
+        project_profile = None
+    if not isinstance(project_model, str):
+        project_model = None
+    summary = _profile_summary(mon, effective_profile) if effective_profile else None
+    missing = bool(effective_profile) and summary is None
+    return {
+        "selected_profile": selected_profile,
+        "effective_profile": effective_profile,
+        "effective_profile_missing": missing,
+        "project_profile": project_profile,
+        "project_model": project_model,
+        "profile_default_model": None if missing else _profile_default_model(summary),
+        "profile_effort": None if missing else _profile_default_effort(summary),
+    }
+
+
+def _cc_switch_payload(mon, cwd=None):
+    """GET /cc-switch 的响应：全局 status（含掩码凭据）+ claude_args 默认 + 项目默认层。"""
+    status = mon.cc_switch.status(cwd or None)
+    payload = {
+        **status,
+        "default_model": default_cli_model(mon.claude_args),
+        "default_effort": default_cli_effort(mon.claude_args),
+        "project_profile": None,
+        "project_model": None,
+        "project_default_model": None,
+        "project_default_effort": None,
+    }
+    if cwd:
+        record = _project_cc_record(mon, cwd)
+        project_profile = record.get("profile") if record else None
+        project_model = record.get("model") if record else None
+        if not isinstance(project_profile, str):
+            project_profile = None
+        if not isinstance(project_model, str):
+            project_model = None
+        summary = _profile_summary(mon, project_profile) if project_profile else None
+        profile_model = _profile_default_model(summary)
+        profile_effort = _profile_default_effort(summary)
+        payload.update({
+            "project_profile": project_profile,
+            "project_model": project_model,
+            "project_default_model": (project_model or profile_model
+                                      or default_cli_model(mon.claude_args)),
+            "project_default_effort": profile_effort or default_cli_effort(mon.claude_args),
+        })
+    return payload
+
+
+def active_model(mon, sid, fallback=None, cwd=None):
     """当前实际生效/选用的模型：托管进程的 process_model 优先，
-    其次用户为该会话保存的选择，最后才是转录里最近一条回复的模型。"""
+    其次会话覆盖、项目默认模型、生效 profile 默认模型，最后回退最近回复的模型。"""
     h = mon.hosted_by_sid.get(sid)
     if h and h.alive() and getattr(h, "process_model", None):
         return h.process_model
-    return mon.preferences.get(sid) or fallback
+    selected = mon.preferences.get(sid)
+    if selected is not None:
+        return selected
+    record = _project_cc_record(mon, cwd)
+    if record:
+        model = record.get("model")
+        if isinstance(model, str) and model:
+            return model
+    profile = _effective_profile_name(mon, sid, cwd)
+    if profile:
+        model = _profile_default_model(_profile_summary(mon, profile))
+        if model:
+            return model
+    return fallback
 
 
-def default_model_value(mon, sid, detail):
+def default_model_value(mon, sid, detail, cwd=UNSET):
     """「默认」模型选择实际对应的模型，供界面在默认项括号中展示。"""
     selected = mon.preferences.get(sid)
-    h = mon.hosted_by_sid.get(sid)
-    if selected is None and h and h.alive():
-        value = getattr(h, "applied_model", None) or getattr(h, "init_model", None)
-        if isinstance(value, str) and value:
-            return value
+    if cwd is UNSET:
+        cwd = (detail or {}).get("cwd")
+    if selected is None:
+        record = _project_cc_record(mon, cwd)
+        if record:
+            model = record.get("model")
+            if isinstance(model, str) and model:
+                return model
+        profile = _effective_profile_name(mon, sid, cwd)
+        if profile:
+            model = _profile_default_model(_profile_summary(mon, profile))
+            if model:
+                return model
+        h = mon.hosted_by_sid.get(sid)
+        if h and h.alive():
+            value = getattr(h, "applied_model", None) or getattr(h, "init_model", None)
+            if isinstance(value, str) and value:
+                return value
     configured = default_cli_model(mon.claude_args)
     if configured:
         return configured
@@ -77,13 +226,19 @@ def default_model_value(mon, sid, detail):
     return None
 
 
-def default_effort_value(mon, sid):
+def default_effort_value(mon, sid, cwd=None):
     """返回 (默认思考档位, 是否已知)；已从 CLI 得知 effort 为 null 时也算已知。"""
     selected = mon.efforts.get(sid)
     h = mon.hosted_by_sid.get(sid)
-    if selected is None and h and h.alive() and getattr(h, "applied_effort_known", False):
-        effort = getattr(h, "applied_effort", None)
-        return (effort if effort in EFFORT_LEVELS else None), True
+    if selected is None:
+        profile = _effective_profile_name(mon, sid, cwd)
+        if profile:
+            effort = _profile_default_effort(_profile_summary(mon, profile))
+            if effort:
+                return effort, True
+        if h and h.alive() and getattr(h, "applied_effort_known", False):
+            effort = getattr(h, "applied_effort", None)
+            return (effort if effort in EFFORT_LEVELS else None), True
     configured = default_cli_effort(mon.claude_args)
     if configured:
         return configured, True
@@ -553,7 +708,7 @@ def make_handler(mon, refresh_interval):
                 return self._fs_endpoint(u)
             if u.path == "/view":
                 return self._preview()
-            if u.path in ("/", "/pending", "/hosted", "/usage") or u.path.startswith("/p/"):
+            if u.path in ("/", "/pending", "/hosted", "/usage", "/profiles") or u.path.startswith("/p/"):
                 # /p/<项目>[/s/<会话>|/new] 都由前端路由裁决，服务端统一回模板
                 return self._index()
             if u.path == "/sessions":
@@ -578,16 +733,22 @@ def make_handler(mon, refresh_interval):
                     # 没有记录的会话下面补 None
                     interrupted = {s.id: info for s in sessions
                                    if (info := mon.interrupted_info(s))}
+                cwd_by_id = {s.id: s.cwd for s in sessions}
                 for it in items:
                     it["project_secret_detected"] = it["project"] in detected
                     mon.with_metadata(it)
+                    cwd = cwd_by_id.get(it["id"])
                     h = mon.hosted_by_sid.get(it["id"])
                     it["hosted"] = bool(h and h.alive())
                     it["hosted_id"] = h.hid if it["hosted"] else None
                     it["hosted_rate_limit"] = (util.active_rate_limit(h.last_rate_limit)
                                                if it["hosted"] else None)
                     it["selected_model"] = mon.preferences.get(it["id"])
-                    it["active_model"] = active_model(mon, it["id"], it.get("model"))
+                    it["active_model"] = active_model(mon, it["id"], it.get("model"), cwd)
+                    projection = cc_projection(mon, it["id"], cwd)
+                    it.update({key: projection[key] for key in (
+                        "selected_profile", "effective_profile", "effective_profile_missing",
+                        "project_profile", "project_model")})
                     it["pending_interactions"] = counts.get(it["id"], 0)
                     it["interrupted"] = interrupted.get(it["id"])
                 return self._json(items, headers=_NO_STORE)
@@ -704,11 +865,13 @@ def make_handler(mon, refresh_interval):
                     d = s.detail(mon.stale_after, mon.project_of(s, mon.project_map()))
                 mon.with_metadata(d)
                 d["selected_model"] = mon.preferences.get(sid)
-                d["active_model"] = active_model(mon, sid, d.get("model"))
-                d["default_model"] = default_model_value(mon, sid, d)
+                d.update(cc_projection(mon, sid, s.cwd))
+                d["active_model"] = active_model(mon, sid, d.get("model"), s.cwd)
+                d["default_model"] = default_model_value(mon, sid, d, s.cwd)
                 merge_hosted_retry(mon, sid, d)
                 d["effort"] = mon.efforts.get(sid)
-                d["default_effort"], d["default_effort_known"] = default_effort_value(mon, sid)
+                d["default_effort"], d["default_effort_known"] = \
+                    default_effort_value(mon, sid, s.cwd)
                 d["interactions"] = mon.pending_interactions(sid)
                 d["interrupted"] = mon.interrupted_info(s)
                 d["subagent_session_ids"] = mon.subagent_ids(s)
@@ -744,18 +907,38 @@ def make_handler(mon, refresh_interval):
                     return self._json({"error": "目标目录不属于已监控项目"}, 400)
                 return self._json({"commands": scan_slash_commands(config.CLAUDE_DIR, cwd)})
             if u.path == "/cc-switch":
-                cwd = parse_qs(u.query).get("cwd", [""])[0]
-                if not mon.known_project_cwd(cwd):
-                    return self._json({"error": "目标目录不属于已监控项目"}, 400)
+                qs = parse_qs(u.query, keep_blank_values=True)
+                cwd = qs.get("cwd", [""])[0]
+                if cwd and not mon.known_project_cwd(cwd):
+                    return self._json({"error": "目标目录不属于已监控项目"}, 400,
+                                      headers=_NO_STORE)
                 try:
-                    status = mon.cc_switch.status(cwd)
-                    return self._json({
-                        **status,
-                        "default_model": default_cli_model(mon.claude_args),
-                        "default_effort": default_cli_effort(mon.claude_args),
-                    })
+                    payload = _cc_switch_payload(mon, cwd or None)
                 except SwitchError as e:
-                    return self._json({"error": e.message}, e.code)
+                    return self._json({"error": e.message}, e.code, headers=_NO_STORE)
+                except ValueError as e:
+                    return self._json({"error": str(e)}, 400, headers=_NO_STORE)
+                return self._json(payload, headers=_NO_STORE)
+            if u.path in ("/cc-switch/profile", "/cc-switch/profile/edit"):
+                name = parse_qs(u.query).get("name", [""])[0]
+                try:
+                    if u.path.endswith("/edit"):
+                        payload = mon.cc_switch.profile_edit(name)
+                    else:
+                        payload = mon.cc_switch.profile_summary(name)
+                except SwitchError as e:
+                    return self._json({"error": e.message}, e.code, headers=_NO_STORE)
+                except ValueError as e:
+                    return self._json({"error": str(e)}, 400, headers=_NO_STORE)
+                return self._json(payload, headers=_NO_STORE)
+            if u.path == "/cc-switch/base":
+                try:
+                    payload = mon.cc_switch.base_get()
+                except SwitchError as e:
+                    return self._json({"error": e.message}, e.code, headers=_NO_STORE)
+                except ValueError as e:
+                    return self._json({"error": str(e)}, 400, headers=_NO_STORE)
+                return self._json(payload, headers=_NO_STORE)
             if u.path == "/hosted/list":
                 with mon.lock:
                     hosts = list(mon.hosted.values())
@@ -1106,13 +1289,76 @@ def make_handler(mon, refresh_interval):
                     return self._json({"error": "minutes 必须是 0-720 之间的整数分钟（0 为取消）"}, 400)
                 remaining = mon.set_sleep_timer(int(raw))
                 return self._json({"ok": True, "remaining": remaining})
-            if u.path == "/cc-switch/local":
-                body = self._read_body()
+            if u.path in ("/cc-switch/init", "/cc-switch/sync", "/cc-switch/profiles",
+                          "/cc-switch/profiles/update", "/cc-switch/base",
+                          "/cc-switch/global", "/cc-switch/project"):
+                body = self._read_body(config.CC_SWITCH_BODY_LIMIT)
                 if not isinstance(body, dict):
-                    return self._json({"error": "invalid JSON body"}, 400)
+                    return self._json({"error": "invalid JSON body"}, 400, headers=_NO_STORE)
+                try:
+                    if u.path == "/cc-switch/init":
+                        token = body.get("token")
+                        if not isinstance(token, str) or not token.strip():
+                            return self._json({"error": "token 必须是非空字符串"}, 400,
+                                              headers=_NO_STORE)
+                        base_url = body.get("base_url")
+                        if base_url is None or base_url == "":
+                            base_url = "https://api.anthropic.com"
+                        elif not isinstance(base_url, str):
+                            return self._json({"error": "base_url 必须是字符串"}, 400,
+                                              headers=_NO_STORE)
+                        mon.cc_switch.init(token, base_url, body.get("confirm") is True)
+                        affected = mon.mark_affected_hosted(None)
+                        payload = {**_cc_switch_payload(mon), "affected_hosted": affected}
+                        return self._json(payload, headers=_NO_STORE)
+                    if u.path == "/cc-switch/sync":
+                        result = mon.cc_switch.sync()
+                        affected = mon.mark_affected_hosted(set(result.get("changed") or ()))
+                        payload = {**result, **_cc_switch_payload(mon),
+                                   "affected_hosted": affected}
+                        return self._json(payload, headers=_NO_STORE)
+                    if u.path == "/cc-switch/profiles":
+                        name = body.get("name")
+                        mon.cc_switch.profile_save(name, body.get("content"), create=True)
+                        return self._json(mon.cc_switch.profile_edit(name), 201,
+                                          headers=_NO_STORE)
+                    if u.path == "/cc-switch/profiles/update":
+                        name = body.get("name")
+                        mon.cc_switch.profile_save(name, body.get("content"), create=False,
+                                                   revision=body.get("revision"))
+                        affected = mon.mark_affected_hosted({name})
+                        payload = {**mon.cc_switch.profile_edit(name),
+                                   "affected_hosted": affected}
+                        return self._json(payload, headers=_NO_STORE)
+                    if u.path == "/cc-switch/base":
+                        result = mon.cc_switch.base_save(body.get("content"),
+                                                         body.get("revision"))
+                        affected = mon.mark_affected_hosted(None)
+                        saved = result if isinstance(result, dict) else {"revision": result}
+                        return self._json({**saved, "affected_hosted": affected},
+                                          headers=_NO_STORE)
+                    if u.path == "/cc-switch/global":
+                        result = mon.cc_switch.apply_global(
+                            body.get("profile"), confirm=body.get("confirm") is True)
+                        affected = mon.mark_affected_hosted(all_hosted=True)
+                        return self._json({**result, "affected_hosted": affected},
+                                          headers=_NO_STORE)
+                    code, resp = mon.set_project_cc(body.get("cwd"),
+                                                    profile=body.get("profile", UNSET),
+                                                    model=body.get("model", UNSET))
+                    return self._json(resp, code, headers=_NO_STORE)
+                except SwitchError as e:
+                    return self._json({"error": e.message}, e.code, headers=_NO_STORE)
+                except ValueError as e:
+                    return self._json({"error": str(e)}, 400, headers=_NO_STORE)
+            if u.path == "/cc-switch/local":
+                body = self._read_body(config.CC_SWITCH_BODY_LIMIT)
+                if not isinstance(body, dict):
+                    return self._json({"error": "invalid JSON body"}, 400, headers=_NO_STORE)
                 cwd, profile = body.get("cwd"), body.get("profile")
                 if not mon.known_project_cwd(cwd):
-                    return self._json({"error": "目标目录不属于已监控项目"}, 400)
+                    return self._json({"error": "目标目录不属于已监控项目"}, 400,
+                                      headers=_NO_STORE)
                 target = Path(cwd).expanduser().resolve()
                 with mon.cc_switch.operation(cwd):
                     with mon.lock:
@@ -1123,19 +1369,22 @@ def make_handler(mon, refresh_interval):
                     busy = busy or any(h.cwd and path_is_within(Path(h.cwd).expanduser().resolve(), target)
                                        and (h.current or h.pending or h.processing) for h in hosts)
                     if busy:
-                        return self._json({"error": "该目录有消息正在执行或排队，请完成后再切换配置"}, 409)
+                        return self._json({"error": "该目录有消息正在执行或排队，请完成后再切换配置"}, 409,
+                                          headers=_NO_STORE)
                     try:
-                        result = mon.cc_switch.apply(cwd, profile, body.get("revision"),
-                                                     confirm=body.get("confirm") is True)
+                        result = mon.cc_switch.apply_local(cwd, profile, body.get("revision"),
+                                                           confirm=body.get("confirm") is True)
                     except SwitchError as e:
-                        return self._json({"error": e.message}, e.code)
+                        return self._json({"error": e.message}, e.code, headers=_NO_STORE)
+                    except ValueError as e:
+                        return self._json({"error": str(e)}, 400, headers=_NO_STORE)
                     for h in hosts:
                         try:
                             if path_is_within(Path(h.cwd).expanduser().resolve(), target) and h.status != "exited":
                                 h.needs_rehost = True
                         except OSError:
                             continue
-                    return self._json(result)
+                    return self._json(result, headers=_NO_STORE)
             if u.path == "/hosted":
                 body = self._read_body(config.HTTP_IMAGE_BODY_LIMIT)
                 if not isinstance(body, dict):
@@ -1146,7 +1395,19 @@ def make_handler(mon, refresh_interval):
                 code, resp = mon.host_session(body.get("cwd"), body.get("resume_id"),
                                               text, bool(body.get("force")),
                                               body.get("model", UNSET), body.get("approval"),
-                                              body.get("effort", UNSET), body.get("images"))
+                                              body.get("effort", UNSET), body.get("images"),
+                                              profile=body.get("profile", UNSET))
+                if code == 202 and isinstance(resp, dict):
+                    resume_id = body.get("resume_id")
+                    if isinstance(resume_id, str) and resume_id:
+                        cwd = body.get("cwd")
+                        if not cwd:
+                            with mon.lock:
+                                sess = mon.by_sid(resume_id)
+                            cwd = sess.cwd if sess else None
+                        projection = cc_projection(mon, resume_id, cwd)
+                        resp.setdefault("selected_profile", projection["selected_profile"])
+                        resp.setdefault("effective_profile", projection["effective_profile"])
                 return self._json(resp, code)
             if u.path.startswith("/interactions/") and u.path.endswith("/respond"):
                 iid = u.path.split("/")[2]
@@ -1172,7 +1433,8 @@ def make_handler(mon, refresh_interval):
                 if not isinstance(text, str):
                     return self._json({"error": '"text" 必须是字符串'}, 400)
                 code, resp = mon.new_session(body.get("cwd"), text, body.get("model", UNSET),
-                                             body.get("images"))
+                                             body.get("images"),
+                                             profile=body.get("profile", UNSET))
                 return self._json(resp, code)
             parts = u.path.strip("/").split("/")
             if len(parts) == 5 and parts[0] == "sessions" and parts[2] == "jobs" and parts[4] == "cancel":
@@ -1202,6 +1464,20 @@ def make_handler(mon, refresh_interval):
                 if isinstance(reply.get("alias"), str):
                     reply["alias"] = mask_text(reply["alias"])
                 return self._json(reply)
+            if len(parts) == 3 and parts[0] == "sessions" and parts[2] == "profile":
+                body = self._read_body()
+                if not isinstance(body, dict) or "profile" not in body:
+                    return self._json({"error": "body must contain profile (string or null)"}, 400)
+                profile = body["profile"]
+                if profile is not None and not isinstance(profile, str):
+                    return self._json({"error": "profile 必须是字符串或 null"}, 400)
+                if "model" in body:
+                    model = body["model"]
+                    if model is not None and not isinstance(model, str):
+                        return self._json({"error": "model 必须是字符串或 null"}, 400)
+                code, resp = mon.set_session_profile(parts[1], profile,
+                                                     body.get("model", UNSET))
+                return self._json(resp, code)
             if len(parts) == 3 and parts[0] == "sessions" and parts[2] == "model":
                 body = self._read_body()
                 if not isinstance(body, dict) or "model" not in body:
@@ -1261,6 +1537,18 @@ def make_handler(mon, refresh_interval):
                 return
             print(f"[http] {self.command} {self.path} 收到", flush=True)
             parts = u.path.strip("/").split("/")
+            if (len(parts) == 3 and parts[0] == "cc-switch"
+                    and parts[1] == "profiles"):
+                name = parts[2]
+                try:
+                    mon.cc_switch.profile_delete(name)
+                    affected = mon.mark_affected_hosted({name})
+                except SwitchError as e:
+                    return self._json({"error": e.message}, e.code, headers=_NO_STORE)
+                except ValueError as e:
+                    return self._json({"error": str(e)}, 400, headers=_NO_STORE)
+                return self._json({"ok": True, "affected_hosted": affected},
+                                  headers=_NO_STORE)
             if len(parts) == 2 and parts[0] == "prompt-templates":
                 try:
                     removed = mon.prompts.delete(parts[1])
@@ -1514,10 +1802,12 @@ def make_handler(mon, refresh_interval):
                     h = None
                 stream_job, stream_text, stream_revision = _stream_snapshot(h)
                 if detail:
-                    detail["active_model"] = active_model(mon, only, detail.get("model"))
-                    detail["default_model"] = default_model_value(mon, only, detail)
+                    cwd = s.cwd if s else detail.get("cwd")
+                    detail.update(cc_projection(mon, only, cwd))
+                    detail["active_model"] = active_model(mon, only, detail.get("model"), cwd)
+                    detail["default_model"] = default_model_value(mon, only, detail, cwd)
                     detail["default_effort"], detail["default_effort_known"] = \
-                        default_effort_value(mon, only)
+                        default_effort_value(mon, only, cwd)
                     merge_hosted_retry(mon, only, detail)
                     detail["interrupted"] = interrupted
                 data = {
@@ -1549,9 +1839,11 @@ def make_handler(mon, refresh_interval):
                         reverse=True)
                     counts = Counter(i.session_id for i in mon.interactions.values()
                                      if i.state == "pending")
+                cwd_by_id = {s.id: s.cwd for s in unique}
                 for item in sessions:
                     item["project_secret_detected"] = item["project"] in detected
                     mon.with_metadata(item)
+                    cwd = cwd_by_id.get(item["id"])
                     item["pending_interactions"] = counts.get(item["id"], 0)
                     item["interrupted"] = interrupted.get(item["id"])
                     h = mon.hosted_by_sid.get(item["id"])
@@ -1559,7 +1851,11 @@ def make_handler(mon, refresh_interval):
                     item["hosted_id"] = h.hid if item["hosted"] else None
                     item["hosted_rate_limit"] = (util.active_rate_limit(h.last_rate_limit)
                                                  if item["hosted"] else None)
-                    item["active_model"] = active_model(mon, item["id"], item.get("model"))
+                    item["active_model"] = active_model(mon, item["id"], item.get("model"), cwd)
+                    projection = cc_projection(mon, item["id"], cwd)
+                    item.update({key: projection[key] for key in (
+                        "selected_profile", "effective_profile", "effective_profile_missing",
+                        "project_profile", "project_model")})
                 starred, starred_revision = mon.project_stars.snapshot()
                 data = {"sessions": sessions, "interactions": mon.pending_interactions(),
                         "starred_projects": starred, "starred_revision": starred_revision}

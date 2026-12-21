@@ -651,28 +651,18 @@ class ManagementAPITests(unittest.TestCase):
 
     def test_profile_apply_checks_same_origin_and_delegates_confirmed_revision(self):
         result = {"current_profile": "safe", "target_cwd": str(self.project), "backed_up": True}
-        with patch.object(self.mon.cc_switch, "apply", return_value=result) as apply:
+        with patch.object(self.mon.cc_switch, "apply_local", return_value=result) as apply_local:
             response = self.request("/cc-switch/local", {
                 "cwd": str(self.project), "profile": "safe", "confirm": True, "revision": "rev1",
             }, {"Content-Type": "application/json", "Origin": self.base})
         self.assertEqual(json.load(response), result)
-        apply.assert_called_once_with(str(self.project), "safe", "rev1", confirm=True)
+        apply_local.assert_called_once_with(str(self.project), "safe", "rev1", confirm=True)
 
-    def test_profile_apply_failure_returns_safe_error_and_logs_exit_code(self):
-        from cc_switch import CCSwitch
-        import io
-        import subprocess
+    def test_profile_apply_failure_returns_safe_error_without_leaking_secrets(self):
+        from cc_switch import SwitchError
 
-        home = self.root / "home"
-        profiles = home / ".cc-switch" / "profiles"
-        profiles.mkdir(parents=True)
-        (profiles / "safe.json").write_text("{}", encoding="utf-8")
-        self.mon.cc_switch = CCSwitch(home / ".claude", home=home)
-        output = io.StringIO()
-        with (patch("cc_switch.shutil.which", return_value="cc-switch"),
-              patch("cc_switch.subprocess.run", return_value=subprocess.CompletedProcess(
-                  [], 3, stdout="secret-stdout", stderr="secret-stderr")),
-              patch("sys.stdout", output)):
+        with patch.object(self.mon.cc_switch, "apply_local",
+                          side_effect=SwitchError(500, "cc-switch 切换失败（退出码 3，详见服务端日志）")):
             with self.assertRaises(HTTPError) as error:
                 self.request("/cc-switch/local", {
                     "cwd": str(self.project), "profile": "safe", "confirm": True, "revision": "absent",
@@ -680,17 +670,426 @@ class ManagementAPITests(unittest.TestCase):
             result = json.load(error.exception)
         self.assertEqual(error.exception.code, 500)
         self.assertEqual(set(result), {"error"})
-        self.assertIn("退出码=3", output.getvalue())
-        self.assertNotIn("secret", json.dumps(result) + output.getvalue())
+        self.assertNotIn("secret", json.dumps(result))
 
     def test_profile_apply_rejects_cross_origin_before_delegation(self):
-        with patch.object(self.mon.cc_switch, "apply") as apply:
+        with patch.object(self.mon.cc_switch, "apply_local") as apply_local:
             with self.assertRaises(HTTPError) as error:
                 self.request("/cc-switch/local", {
                     "cwd": str(self.project), "profile": "safe", "confirm": True, "revision": "rev1",
                 }, {"Content-Type": "application/json", "Origin": "http://evil.invalid"})
         self.assertEqual(error.exception.code, 403)
-        apply.assert_not_called()
+        apply_local.assert_not_called()
+
+    def _use_temp_cc_switch(self):
+        from cc_switch import CCSwitch
+
+        self.mon.cc_switch = CCSwitch(config.CLAUDE_DIR, home=self.root)
+        return self.root / ".cc-switch"
+
+    def test_cc_switch_status_requires_known_cwd_when_given_and_allows_global_without_cwd(self):
+        self._use_temp_cc_switch()
+        self.mon.claude_args = ["--model", "arg-model", "--effort", "high"]
+        with self.assertRaises(HTTPError) as error:
+            self.request("/cc-switch?cwd=" + urllib.parse.quote(str(self.root)))
+        self.assertEqual(error.exception.code, 400)
+        with self.request("/cc-switch") as response:
+            self.assertEqual(response.headers["Cache-Control"], "no-store")
+            data = json.load(response)
+        self.assertFalse(data["initialized"])
+        self.assertTrue(data["env_available"] is False)
+        self.assertEqual(data["default_model"], "arg-model")
+        self.assertEqual(data["default_effort"], "high")
+        for key in ("project_profile", "project_model",
+                    "project_default_model", "project_default_effort"):
+            self.assertIsNone(data[key])
+        with self.request("/cc-switch?cwd=" + urllib.parse.quote(str(self.project))) as response:
+            data = json.load(response)
+        self.assertIn("initialized", data)
+        self.assertEqual(data["default_model"], "arg-model")
+        self.assertIsNone(data["project_profile"])
+        self.assertIsNone(data["project_model"])
+
+    def test_cc_switch_init_sync_profile_crud_base_and_global_endpoints(self):
+        token = "sk-ant-test-SECRET-1234567890"
+        secret = "sk-custom-PROFILE-SECRET-abcdef"
+        headers = {"Content-Type": "application/json"}
+        data_dir = self._use_temp_cc_switch()
+        with self.request("/cc-switch/init", {
+                "token": token, "base_url": "https://gateway.example/anthropic/v1"},
+                headers) as response:
+            self.assertEqual(response.headers["Cache-Control"], "no-store")
+            raw = response.read().decode()
+        payload = json.loads(raw)
+        self.assertEqual(payload["affected_hosted"], 0)
+        self.assertTrue(payload["initialized"])
+        self.assertTrue(payload["token_set"])
+        self.assertEqual(payload["base_url"], "https://gateway.example/…")
+        self.assertIn("glm", payload["profiles"])
+        self.assertNotIn(token, raw)
+        self.assertNotIn("/anthropic/v1", raw)
+        self.assertTrue((data_dir / "base.json").is_file())
+        self.assertTrue((data_dir / "private.json").is_file())
+        self.assertTrue((data_dir / "profiles" / "glm.json").is_file())
+
+        # profile 摘要只给模型/档位，不含凭据
+        with self.request("/cc-switch/profile?name=glm") as response:
+            summary = json.load(response)
+        self.assertEqual(summary["name"], "glm")
+        self.assertEqual(set(summary), {"name", "builtin", "model_options",
+                                        "default_model", "default_effort"})
+        self.assertNotIn(token, json.dumps(summary))
+        self.assertNotIn("gateway.example", json.dumps(summary))
+
+        # 新建 profile：编辑回显脱敏，占位符回存保留原值，revision 冲突 409
+        content = json.dumps({"env": {
+            "ANTHROPIC_AUTH_TOKEN": secret,
+            "ANTHROPIC_BASE_URL": "https://custom.example/v1",
+            "ANTHROPIC_MODEL": "custom-model",
+        }, "model": "custom-top"}, ensure_ascii=False)
+        with self.request("/cc-switch/profiles", {"name": "custom", "content": content},
+                          headers) as response:
+            self.assertEqual(response.status, 201)
+            created = json.load(response)
+        self.assertEqual(created["name"], "custom")
+        self.assertEqual(created["content"]["env"]["ANTHROPIC_AUTH_TOKEN"], "__CC_SWITCH_KEEP__")
+        self.assertEqual(created["content"]["env"]["ANTHROPIC_BASE_URL"], "__CC_SWITCH_KEEP__")
+        self.assertEqual(created["content"]["env"]["ANTHROPIC_MODEL"], "custom-model")
+        self.assertEqual(created["content"]["model"], "custom-top")
+        self.assertNotIn(secret, json.dumps(created))
+        revision = created["revision"]
+        with self.request("/cc-switch/profile/edit?name=custom") as response:
+            edit = json.load(response)
+        self.assertEqual(edit["revision"], revision)
+        self.assertEqual(edit["content"]["env"]["ANTHROPIC_AUTH_TOKEN"], "__CC_SWITCH_KEEP__")
+        self.assertNotIn(secret, json.dumps(edit))
+        updated_content = json.dumps({
+            "env": {"ANTHROPIC_AUTH_TOKEN": "__CC_SWITCH_KEEP__",
+                    "ANTHROPIC_BASE_URL": "__CC_SWITCH_KEEP__",
+                    "ANTHROPIC_MODEL": "custom-model-2"},
+            "model": "custom-top"}, ensure_ascii=False)
+        with self.request("/cc-switch/profiles/update", {
+                "name": "custom", "content": updated_content, "revision": revision},
+                headers) as response:
+            updated = json.load(response)
+        self.assertEqual(updated["content"]["env"]["ANTHROPIC_MODEL"], "custom-model-2")
+        self.assertEqual(updated["affected_hosted"], 0)
+        self.assertNotIn(secret, json.dumps(updated))
+        on_disk = json.loads((data_dir / "profiles" / "custom.json").read_text(encoding="utf-8"))
+        self.assertEqual(on_disk["env"]["ANTHROPIC_AUTH_TOKEN"], secret)
+        self.assertEqual(on_disk["env"]["ANTHROPIC_BASE_URL"], "https://custom.example/v1")
+        with self.assertRaises(HTTPError) as error:
+            self.request("/cc-switch/profiles/update", {
+                "name": "custom", "content": updated_content, "revision": revision}, headers)
+        self.assertEqual(error.exception.code, 409)
+        self.assertNotIn(secret, error.exception.read().decode())
+
+        # 内置 profile 不可删除，自定义可删
+        with self.assertRaises(HTTPError) as error:
+            urlopen(Request(self.base + "/cc-switch/profiles/glm", method="DELETE"))
+        self.assertEqual(error.exception.code, 400)
+        with urlopen(Request(self.base + "/cc-switch/profiles/custom",
+                             method="DELETE")) as response:
+            deleted = json.load(response)
+        self.assertEqual(deleted, {"ok": True, "affected_hosted": 0})
+        self.assertFalse((data_dir / "profiles" / "custom.json").exists())
+
+        # base 脱敏读取、revision 校验与占位符回填
+        with self.request("/cc-switch/base") as response:
+            base = json.load(response)
+        self.assertIn("content", base)
+        self.assertIn("revision", base)
+        self.assertNotIn(token, json.dumps(base))
+        base_content = json.dumps({"env": {
+            "ANTHROPIC_MODEL": "base-model",
+            "ANTHROPIC_AUTH_TOKEN": "base-secret-value"}}, ensure_ascii=False)
+        with self.request("/cc-switch/base", {
+                "content": base_content, "revision": base["revision"]}, headers) as response:
+            saved_base = json.load(response)
+        self.assertEqual(saved_base["affected_hosted"], 0)
+        self.assertNotIn("base-secret-value", json.dumps(saved_base))
+        with self.request("/cc-switch/base") as response:
+            base2 = json.load(response)
+        self.assertEqual(base2["revision"], saved_base["revision"])
+        self.assertEqual(base2["content"]["env"]["ANTHROPIC_MODEL"], "base-model")
+        self.assertEqual(base2["content"]["env"]["ANTHROPIC_AUTH_TOKEN"], "__CC_SWITCH_KEEP__")
+        self.assertNotIn("base-secret-value", json.dumps(base2))
+        with self.assertRaises(HTTPError) as error:
+            self.request("/cc-switch/base", {
+                "content": base_content, "revision": base["revision"]}, headers)
+        self.assertEqual(error.exception.code, 409)
+
+        # 同步内置 profile
+        with self.request("/cc-switch/sync", {}, headers) as response:
+            synced = json.load(response)
+        self.assertEqual(synced["affected_hosted"], 0)
+        for key in ("synced", "preserved", "changed", "profiles", "initialized"):
+            self.assertIn(key, synced)
+
+        # 全局应用写 settings 并返回备份信息；响应不含凭据
+        with self.request("/cc-switch/global", {"profile": "glm", "confirm": True},
+                          headers) as response:
+            self.assertEqual(response.status, 200)
+            raw_global = response.read().decode()
+        global_result = json.loads(raw_global)
+        self.assertEqual(global_result["affected_hosted"], 0)
+        for key in ("backed_up", "backup_path", "retained", "message"):
+            self.assertIn(key, global_result)
+        self.assertNotIn(token, raw_global)
+        self.assertNotIn("base-secret-value", raw_global)
+        settings = json.loads((self.root / ".claude" / "settings.json")
+                              .read_text(encoding="utf-8"))
+        self.assertEqual(settings.get("_ccSwitchProfile"), "glm")
+        self.assertIn("env", settings)
+
+    def test_cc_switch_project_default_and_session_profile_endpoints_validation(self):
+        self._use_temp_cc_switch()
+        headers = {"Content-Type": "application/json"}
+        self.request("/cc-switch/init", {"token": "sk-ant-test-SECRET-123456"},
+                     headers).read()
+        with self.assertRaises(HTTPError) as error:
+            self.request("/cc-switch/project", {"cwd": str(self.root), "profile": None},
+                         headers)
+        self.assertEqual(error.exception.code, 400)
+        for profile in ("../escape", "con", "missing-profile"):
+            with self.subTest(profile=profile), self.assertRaises(HTTPError) as error:
+                self.request("/cc-switch/project",
+                             {"cwd": str(self.project), "profile": profile}, headers)
+            self.assertEqual(error.exception.code, 400)
+        with self.assertRaises(HTTPError) as error:
+            self.request("/cc-switch/project",
+                         {"cwd": str(self.project), "profile": "missing-profile"}, headers)
+        self.assertIn("所选 profile 不存在或不可用", json.load(error.exception)["error"])
+        with self.request("/sessions/sid-1/profile", {"profile": "glm"},
+                          headers) as response:
+            result = json.load(response)
+        self.assertEqual(result["selected_profile"], "glm")
+        self.assertEqual(result["effective_profile"], "glm")
+        self.assertIsNone(result["selected_model"])
+        self.assertFalse(result["needs_rehost"])
+        with self.assertRaises(HTTPError) as error:
+            self.request("/sessions/sid-1/profile", {"profile": "missing-profile"}, headers)
+        self.assertEqual(error.exception.code, 400)
+        for body in ({}, {"model": "m"}, {"profile": 12},
+                     {"profile": None, "model": 5}):
+            with self.subTest(body=body), self.assertRaises(HTTPError) as error:
+                self.request("/sessions/sid-1/profile", body, headers)
+            self.assertEqual(error.exception.code, 400)
+        child = monitor.Session("parent::agent-child", self.project / "child.jsonl")
+        child.is_subagent = True
+        child.cwd = str(self.project)
+        self.mon.sessions[str(child.path)] = child
+        encoded = urllib.parse.quote("parent::agent-child", safe="")
+        with self.assertRaises(HTTPError) as error:
+            self.request("/sessions/" + encoded + "/profile", {"profile": None},
+                         headers)
+        self.assertEqual(error.exception.code, 400)
+        bad_json = Request(self.base + "/sessions/sid-1/profile", data=b"{not json",
+                           headers=headers, method="POST")
+        with self.assertRaises(HTTPError) as error:
+            urlopen(bad_json)
+        self.assertEqual(error.exception.code, 400)
+        # 超过 CC_SWITCH_BODY_LIMIT 的请求体被 _read_body 截断/拒绝
+        huge = json.dumps({"name": "huge",
+                           "content": "x" * (config.CC_SWITCH_BODY_LIMIT + 100)}).encode()
+        req = Request(self.base + "/cc-switch/profiles", data=huge, headers=headers,
+                      method="POST")
+        with self.assertRaises(HTTPError) as error:
+            urlopen(req)
+        self.assertIn(error.exception.code, (400, 413))
+
+    def test_cc_switch_projection_and_default_values(self):
+        self._use_temp_cc_switch()
+        headers = {"Content-Type": "application/json"}
+        self.request("/cc-switch/init", {"token": "sk-ant-test-SECRET-123456"},
+                     headers).read()
+        with self.request("/cc-switch/profile?name=glm") as response:
+            glm_summary = json.load(response)
+        with self.request("/cc-switch/profile?name=kimi") as response:
+            kimi_summary = json.load(response)
+        result = json.load(self.request("/cc-switch/project", {
+            "cwd": str(self.project), "profile": "glm", "model": "proj-model"}, headers))
+        self.assertEqual(result, {"project_profile": "glm", "project_model": "proj-model",
+                                  "affected_hosted": 0})
+        detail = json.load(self.request("/sessions/sid-1"))
+        self.assertIsNone(detail["selected_profile"])
+        self.assertEqual(detail["effective_profile"], "glm")
+        self.assertFalse(detail["effective_profile_missing"])
+        self.assertEqual(detail["project_profile"], "glm")
+        self.assertEqual(detail["project_model"], "proj-model")
+        self.assertEqual(detail["profile_default_model"], glm_summary["default_model"])
+        self.assertEqual(detail["profile_effort"], glm_summary["default_effort"])
+        self.assertEqual(detail["default_model"], "proj-model")
+        self.assertEqual(detail["active_model"], "proj-model")
+        if glm_summary["default_effort"] is not None:
+            self.assertEqual(detail["default_effort"], glm_summary["default_effort"])
+            self.assertTrue(detail["default_effort_known"])
+        list_item = json.load(self.request("/sessions"))[0]
+        for key in ("selected_profile", "effective_profile", "effective_profile_missing",
+                    "project_profile", "project_model"):
+            self.assertEqual(list_item[key], detail[key], key)
+        for key in ("profile_default_model", "profile_effort"):
+            self.assertNotIn(key, list_item)
+        snapshot_item = self.snapshot()[0]
+        for key in ("selected_profile", "effective_profile", "effective_profile_missing",
+                    "project_profile", "project_model"):
+            self.assertEqual(snapshot_item[key], detail[key], key)
+        session_snapshot = self.snapshot("sid-1")[0]
+        for key in ("selected_profile", "effective_profile", "effective_profile_missing",
+                    "project_profile", "project_model", "profile_default_model",
+                    "profile_effort", "default_model", "active_model"):
+            self.assertEqual(session_snapshot[key], detail[key], key)
+        cc_state = json.load(self.request(
+            "/cc-switch?cwd=" + urllib.parse.quote(str(self.project))))
+        self.assertEqual(cc_state["project_profile"], "glm")
+        self.assertEqual(cc_state["project_model"], "proj-model")
+        self.assertEqual(cc_state["project_default_model"], "proj-model")
+        self.assertEqual(cc_state["project_default_effort"],
+                         glm_summary["default_effort"] or cc_state["default_effort"])
+        cleared = json.load(self.request("/cc-switch/project", {
+            "cwd": str(self.project), "model": None}, headers))
+        self.assertEqual(cleared["project_profile"], "glm")
+        self.assertIsNone(cleared["project_model"])
+        detail = json.load(self.request("/sessions/sid-1"))
+        expected_default = glm_summary["default_model"] or "actual-model"
+        self.assertEqual(detail["default_model"], expected_default)
+        self.assertEqual(detail["active_model"], expected_default)
+        cc_state = json.load(self.request(
+            "/cc-switch?cwd=" + urllib.parse.quote(str(self.project))))
+        self.assertEqual(cc_state["project_default_model"], expected_default)
+
+        # 会话模型/配置覆盖：改配置清空会话模型，默认跟随新 profile
+        self.request("/sessions/sid-1/model", {"model": "session-model"},
+                     headers).read()
+        detail = json.load(self.request("/sessions/sid-1"))
+        self.assertEqual(detail["active_model"], "session-model")
+        self.assertIsNone(detail["default_model"])
+        result = json.load(self.request("/sessions/sid-1/profile",
+                                        {"profile": "kimi"}, headers))
+        self.assertEqual(result["selected_profile"], "kimi")
+        self.assertEqual(result["effective_profile"], "kimi")
+        self.assertIsNone(result["selected_model"])
+        detail = json.load(self.request("/sessions/sid-1"))
+        self.assertEqual(detail["selected_profile"], "kimi")
+        self.assertEqual(detail["effective_profile"], "kimi")
+        self.assertEqual(detail["project_profile"], "glm")
+        self.assertEqual(detail["profile_default_model"], kimi_summary["default_model"])
+        self.assertEqual(detail["project_model"], None)
+        expected_kimi = kimi_summary["default_model"] or "actual-model"
+        self.assertEqual(detail["default_model"], expected_kimi)
+        self.assertEqual(detail["active_model"], expected_kimi)
+        result = json.load(self.request("/sessions/sid-1/profile",
+                                        {"profile": "kimi", "model": "explicit-model"},
+                                        headers))
+        self.assertEqual(result["selected_model"], "explicit-model")
+        detail = json.load(self.request("/sessions/sid-1"))
+        self.assertEqual(detail["active_model"], "explicit-model")
+        # 选中的 profile 文件被删：标记缺失、不静默回退其他配置
+        (self.root / ".cc-switch" / "profiles" / "kimi.json").unlink()
+        detail = json.load(self.request("/sessions/sid-1"))
+        self.assertEqual(detail["selected_profile"], "kimi")
+        self.assertEqual(detail["effective_profile"], "kimi")
+        self.assertTrue(detail["effective_profile_missing"])
+        self.assertIsNone(detail["profile_default_model"])
+        self.assertIsNone(detail["profile_effort"])
+        self.mon.preferences.set("sid-1", None)
+        detail = json.load(self.request("/sessions/sid-1"))
+        self.assertEqual(detail["default_model"], "actual-model")
+        self.assertEqual(detail["active_model"], "actual-model")
+
+    def test_management_actions_mark_affected_hosted(self):
+        self._use_temp_cc_switch()
+        headers = {"Content-Type": "application/json"}
+
+        def fake(profile, status="running"):
+            return SimpleNamespace(
+                profile=profile, selected_profile=None, status=status,
+                needs_rehost=False, hid="h-" + str(profile),
+                cwd=str(self.project), current=None, pending=[], processing=None,
+                alive=lambda: status != "exited")
+
+        h_glm = fake("glm")
+        h_none = fake(None)
+        h_exited = fake("glm", status="exited")
+        self.mon.hosted = {"h-glm": h_glm, "h-none": h_none, "h-exit": h_exited}
+        with self.request("/cc-switch/init", {"token": "sk-ant-test-SECRET-123456"},
+                          headers) as response:
+            result = json.load(response)
+        self.assertEqual(result["affected_hosted"], 1)
+        self.assertTrue(h_glm.needs_rehost)
+        self.assertFalse(h_none.needs_rehost)
+        self.assertFalse(h_exited.needs_rehost)
+
+        h_glm.needs_rehost = False
+        with self.request("/cc-switch/base") as response:
+            base = json.load(response)
+        result = json.load(self.request("/cc-switch/base", {
+            "content": json.dumps({"env": {}}), "revision": base["revision"]}, headers))
+        self.assertEqual(result["affected_hosted"], 1)
+        self.assertTrue(h_glm.needs_rehost)
+        self.assertFalse(h_none.needs_rehost)
+
+        h_glm.needs_rehost = False
+        with patch.object(self.mon.cc_switch, "sync",
+                          return_value={"synced": [], "preserved": [],
+                                        "changed": ["glm"]}):
+            result = json.load(self.request("/cc-switch/sync", {}, headers))
+        self.assertEqual(result["affected_hosted"], 1)
+        self.assertEqual(result["changed"], ["glm"])
+        self.assertTrue(h_glm.needs_rehost)
+
+        h_custom = fake("custom")
+        self.mon.hosted["h-custom"] = h_custom
+        content = json.dumps({"env": {"ANTHROPIC_MODEL": "custom-model"}})
+        with self.request("/cc-switch/profiles", {"name": "custom", "content": content},
+                          headers) as response:
+            created = json.load(response)
+        h_glm.needs_rehost = False
+        updated = json.dumps({"env": {"ANTHROPIC_MODEL": "custom-model-2"}})
+        result = json.load(self.request("/cc-switch/profiles/update", {
+            "name": "custom", "content": updated, "revision": created["revision"]}, headers))
+        self.assertEqual(result["affected_hosted"], 1)
+        self.assertTrue(h_custom.needs_rehost)
+        self.assertFalse(h_glm.needs_rehost)
+        self.assertFalse(h_none.needs_rehost)
+        h_custom.needs_rehost = False
+        with urlopen(Request(self.base + "/cc-switch/profiles/custom",
+                             method="DELETE")) as response:
+            result = json.load(response)
+        self.assertEqual(result, {"ok": True, "affected_hosted": 1})
+        self.assertTrue(h_custom.needs_rehost)
+        for host in (h_glm, h_none, h_custom, h_exited):
+            host.needs_rehost = False
+        with self.request("/cc-switch/global", {"profile": "glm", "confirm": True},
+                          headers) as response:
+            result = json.load(response)
+        self.assertEqual(result["affected_hosted"], 3)
+        self.assertTrue(h_glm.needs_rehost)
+        self.assertTrue(h_none.needs_rehost)
+        self.assertTrue(h_custom.needs_rehost)
+        self.assertFalse(h_exited.needs_rehost)
+
+    def test_profiles_page_route_returns_spa(self):
+        with self.request("/profiles") as response:
+            self.assertEqual(response.headers.get_content_type(), "text/html")
+            self.assertIn("Claude Sessions", response.read().decode("utf-8"))
+
+    def test_new_and_hosted_forward_profile_parameter(self):
+        headers = {"Content-Type": "application/json"}
+        with patch.object(self.mon, "new_session", return_value=(202, {})) as new:
+            json.load(self.request("/new", {"cwd": str(self.project), "text": "hi",
+                                            "profile": "glm"}, headers))
+        self.assertEqual(new.call_args.args[0], str(self.project))
+        self.assertEqual(new.call_args.kwargs["profile"], "glm")
+        with patch.object(self.mon, "host_session", return_value=(202, {})) as host:
+            json.load(self.request("/hosted", {"cwd": str(self.project), "resume_id": "sid-1",
+                                               "text": "hi", "profile": "glm"}, headers))
+        self.assertEqual(host.call_args.kwargs["profile"], "glm")
+        with patch.object(self.mon, "host_session", return_value=(202, {})) as host:
+            json.load(self.request("/hosted", {"cwd": str(self.project), "resume_id": "sid-1",
+                                               "text": "hi"}, headers))
+        from session_preferences import UNSET
+        self.assertIs(host.call_args.kwargs["profile"], UNSET)
 
     def wait_for(self, cond, timeout=5):
         end = time.time() + timeout
