@@ -41,7 +41,7 @@ Claude Code is great at running tasks. Once several sessions are active, keeping
 | **Self-contained frontend** | Local frontend assets with no external CDN required; the backend uses Python, Jinja2, and psutil. |
 | **Alerts and chime** | Alerts for new replies, pending approvals, and failures: in-page toasts while the tab is visible, browser notifications while it is hidden (with short-turn filtering), plus a chime; the tab title shows unread and pending-approval counts. |
 | **System panel** | Host CPU and memory, optional sleep/timed sleep/restart, keep-awake while sessions work (Windows), and orphaned-process cleanup. |
-| **cc-switch integration** | Optional project-local profile switching when `cc-switch` is installed, with confirmation and backups. |
+| **cc-switch integration** | Built-in cc-switch profiles and credentials management (init, sync, edit, global/local switch) with env-style per-project and per-session profile/model selection; no external CLI required. |
 
 ## Quick start
 

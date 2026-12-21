@@ -68,13 +68,14 @@ uv run monitor.py --webhook http://localhost:3000/hook
   `tool_tasks.py` — 托管命令的实时输出：跟着命令行写的任务输出文件读末尾；
   `prompts.py` — 常用提示词模板的服务端 JSON 存储（原子写、mtime 自动重载、数量/长度/字符校验）；
   `fileview.py` — 文件预览的分类、文本解码（BOM/UTF-16 启发 → utf-8 → gb18030 回退）与单段 Range 解析；
+  `cc_launch.py` — cc-switch profile 启动辅助（临时 `--settings` 文件、用户 settings/hook 合并、解析优先级）；
   `util.py` — 纯工具函数；`config.py` — 路径与可调常量；
   `hook.py` — hook 客户端；`app.py` — CLI 入口与完整用法文档
 
 **可替换依赖约定**：`config` 常量、`system` 电源/采样函数、`util.now_ts` 时钟一律以
 模块属性访问（`config.X` / `system.X` / `util.now_ts()`），测试 patch 对应模块属性即全局生效；
 其余纯函数自由 from import。根级另有扫描缓存 `scan_cache.py` + 冷回填的子进程池 `claude_sessions/backfill.py` + 会话偏好
-`session_preferences.py` + cc-switch 适配 `cc_switch.py` + Jinja 模板 `templates/index.html` +
+`session_preferences.py` + cc-switch 完整 Python 实现 `cc_switch.py`（含 `cc_switch_templates/` 内置 profile/base 模板）+ Jinja 模板 `templates/index.html` +
 独立文件预览页 `templates/preview.html` +
 本地前端依赖 `static/marked.min.js`、`static/purify.min.js`（不依赖外网 CDN）。
 
@@ -144,7 +145,9 @@ uv run monitor.py --webhook http://localhost:3000/hook
    会掐掉旧请求，响应头或正文写入遇 `OSError` 静默返回。
    `/sessions/<id>/messages` 支持 `limit`（默认 100）、`before`、`from` 分页。
    会话列表/详情额外投影 `activity`（当前步骤）、`active_model`（当前模型）、
-   `cli_live`（外部 CLI 进程仍存活），详情合并托管重试后的 `last_api_error`。
+   `cli_live`（外部 CLI 进程仍存活）、`selected_profile`/`effective_profile`/
+   `effective_profile_missing`/`project_profile`/`project_model`（详情另有 `profile_default_model`/
+   `profile_effort`），详情合并托管重试后的 `last_api_error`。
    托管进程通过 `POST /hook/PreToolUse` 接收 AskUserQuestion（仅回环 + 令牌）。
    `POST /sessions/<id>/approval` 设置审批模式，`POST /sessions/<id>/effort`
    设置托管思考档位（low/medium/high/xhigh/max/default），
@@ -164,6 +167,14 @@ uv run monitor.py --webhook http://localhost:3000/hook
    存 `CLAUDE_DIR/claude-sessions/prompt-templates.json`；每次操作前比对文件 mtime/size，
    运行期间手改文件会自动重载，损坏文件修复后也能自动恢复。网页发送框「模板」浮层支持搜索、
    插入光标处、保存当前输入、编辑与删除。
+   cc-switch 完整并入（详见「关键设计决策」）：`GET /cc-switch?cwd=`（无 cwd 只给全局状态；
+   带 cwd 校验已知项目并附 local 目标与 `project_*` 字段）、`GET /cc-switch/profile?name=`、
+   `GET /cc-switch/profile/edit?name=`、`GET/POST /cc-switch/base`、`POST /cc-switch/init`、
+   `POST /cc-switch/sync`、`POST /cc-switch/profiles`、`POST /cc-switch/profiles/update`、
+   `DELETE /cc-switch/profiles/<name>`、`POST /cc-switch/global`、`POST /cc-switch/local`、
+   `POST /cc-switch/project`（项目默认 profile+模型）、`POST /sessions/<id>/profile`（会话覆盖，
+   可带 `model`）；`/new`、`/hosted` 接受可选 `profile`。管理页路由 `GET /profiles` 与
+   `/usage` 一样回 SPA 模板。所有写接口沿用 JSON Content-Type / 同源校验与固定错误文案。
    `GET /system` 返回宿主机 CPU/内存快照（psutil），`POST /system/power` 执行重启/关机/睡眠（Popen 不等待、Windows 重启/关机带 /t 3 缓冲），
 `POST /system/sleep-timer` 定时睡眠（服务端 `threading.Timer` 内存态，minutes 0-720、0 取消，
 `GET /system` 的 `sleep_timer_remaining` 随轮询返回剩余秒）。
@@ -423,11 +434,36 @@ uv run monitor.py --webhook http://localhost:3000/hook
   `applied.model` / `applied.effort`（`applied_effort_known` 区分未知与明确 null；不保留
   `sources` 等配置原文，按请求序号丢弃乱序旧响应）；`system/init` 的 `model` 记作
   `init_model` 兜底。detail 的 `default_model` / `default_effort` / `default_effort_known`：
-  未保存 Web 覆盖且托管存活时优先 `applied_model` → `init_model` / `applied_effort`，否则
-  `--claude-args` 的 `--model` / `--effort`，模型再退到会话最近回复的 `model`；
-  `GET /cc-switch` 响应附带 `default_model` / `default_effort`（只来自 `--claude-args`）。
+  无会话覆盖时优先项目默认 → 生效 profile 默认模型/effortLevel → 托管存活的
+  `applied_model`/`init_model`、`applied_effort` → `--claude-args` 的 `--model`/`--effort`，
+  模型再退到会话最近回复的 `model`；`GET /cc-switch?cwd=` 响应保留 `default_model`/
+  `default_effort`（只来自 `--claude-args`）并另给 `project_default_model`/
+  `project_default_effort`（项目模型/项目 profile 默认 → `--claude-args`）。
   前端「默认」选项据此显示 `默认（<模型>）`、`默认（<档位>）` / `默认（模型默认）`，
   未知时保留原文案。
+- **cc-switch 完整并入（profile / env / 管理页）**：`cc_switch.py` 是 cc-switch 的 Python
+  完整实现，数据目录沿用 `~/.cc-switch/`（`base.json`、`private.json`、`profiles/`、
+  `state.json`、`profiles.manifest.json`、`backups/`、`.write-lock`），不调用外部 CLI；
+  内置模板在 `cc_switch_templates/`。移植了校验、base+profile+private 合并与 auth 规则、
+  `modelSettings` patch、manifest 同步、`_ccSwitchManaged` 摘要清理、备份和 Git 忽略检查。
+  网页管理页 `/profiles`（header「配置」）覆盖初始化/修改凭据、profile 新建/编辑/删除、
+  base.json 编辑、内置同步、设为全局与状态展示；凭据只写不读，编辑区用占位符
+  `__CC_SWITCH_KEEP__` 表示保留原值，回填只在服务端完成，响应/日志/错误不含 secret 原值。
+  **解析优先级**：profile = 会话覆盖 → 项目默认 → 无；模型 = 会话覆盖 → 项目默认 →
+  生效 profile 默认模型（patch 的 `model` 或 `ANTHROPIC_MODEL`）→ `--claude-args --model`；
+  思考档位 = 会话覆盖 → profile `effortLevel` → `--claude-args --effort`。前几项通过
+  `model_args`/`effort_args` 显式传入以压过静态 `--claude-args` 同名参数。profile 变化且请求
+  未同时给 `model` 时，同一层模型覆盖清空。会话 profile 存
+  `claude-sessions/profile-preferences.json`，项目默认（profile+model）存
+  `claude-sessions/cc-switch-projects.json`。**env 启动**：解析出 profile 时
+  `cc_launch` 按 cc-switch 规则合并 patch、`--claude-args` 里的 `--settings`（用户值覆盖
+  profile，内联/文件均可）与 AskUserQuestion hook，写 0600 临时文件到
+  `CLAUDE_DIR/claude-sessions/cc-switch-env/` 并以唯一 `--settings` 参数传给孩子进程；
+  一次性消息结束/超时、托管退出/关闭/启动失败都清理（启动清扫 >24h 遗留），没有 profile 时
+  保持原行为。切换配置/编辑 profile/改凭据/base/sync/global 会把受影响的存活托管标
+  `needs_rehost`（不杀进程，新消息返回需重托的 409）；项目/会话切换时忙碌托管返回 409。
+  列表页 cc-switch 面板设项目默认（不写项目文件）并保留 local 应用；composer 配置下拉按会话
+  覆盖并联动模型选项；profile 被删后启动给固定错误不回退，详情标 `effective_profile_missing`。
 - **fast mode（`/fast`）**：仅托管会话，会话级、不持久化（CLI 自身语义即 "this session only"，
   与计费相关，重托管回到关闭）。CLI 在 SDK（stream-json）模式下默认 `sdk_opt_in_required`，
   opt-in 靠 flagSettings（`--settings` 或 `apply_flag_settings` control）里的 `fastMode: true`，
@@ -566,8 +602,10 @@ uv run monitor.py --webhook http://localhost:3000/hook
   （反斜杠归一为 `/`，冒号保留，仅转义空格等特殊字符），旧的整体编码链接仍可解析。
   `/pending` 为全局待处理会话列表（header「待审批 N」徽章入口），只导航到原审批详情、不复制表单；
   `/hosted` 为托管会话列表页（进程 JSON 走 `/hosted/list`；header「托管 N」徽章入口，点击卡片进对话）；
-  `/usage` 为用量面板（header「用量」按钮入口），数据来自 `GET /usage/stats`。
-  `GET /pending`、`GET /hosted`、
+  `/usage` 为用量面板（header「用量」按钮入口），数据来自 `GET /usage/stats`；
+  `/profiles` 为 cc-switch 配置管理页（header「配置」按钮入口）；会话列表页 cc-switch 面板设 env
+  项目默认（不写项目文件）并保留 local 应用，发送框配置下拉按会话覆盖并联动模型选项。
+  `GET /pending`、`GET /hosted`、`GET /profiles`、
   `GET /p/...` 与 `/` 一样回退渲染同一 SPA 模板。导航统一走 `navigate`（`pushState`），
   首页自动选中项目时用 `replaceState` 避免多余历史记录；`popstate` 重新解析地址并恢复视图。
   会话页「返回」回到进入来源：`navigate` 从非会话视图进入会话时把旧视图存进

@@ -5,6 +5,7 @@
   ~/.claude/tasks/<sessionId>/*.json            任务清单（如果存在，作为补充）
   ~/.claude/claude-sessions/prompt-templates.json 常用提示词模板（网页或手工维护）
   ~/.claude/claude-sessions/project-stars.json   项目星标（侧栏置顶顺序）
+  ~/.cc-switch/                                  cc-switch 凭据、profile、base 与备份（网页管理）
 
 接口 (默认监听 http://0.0.0.0:8765，本机访问 http://127.0.0.1:8765):
   GET /                       网页看板：左侧项目列表，右侧会话列表/对话视图，自动刷新可开关
@@ -33,6 +34,22 @@
   GET /system                宿主机 CPU/内存利用率快照（psutil 采样，缺依赖时 503）
   POST /system/power         电源操作 {"action": "restart|shutdown|sleep"}，仅前端 confirm 防误触
   POST /system/sleep-timer   定时睡眠 {"minutes": 0-720}（0 取消，服务端计时，重启不恢复）
+  GET /profiles               cc-switch 配置管理页（HTML；初始化、凭据、profile、base、同步、全局）
+  GET /cc-switch[?cwd=]       cc-switch 状态（无 cwd 只给全局；带 cwd 校验已知项目并附 local 目标）
+  GET /cc-switch/profile?name=         profile 模型/effort 脱敏摘要
+  GET /cc-switch/profile/edit?name=    脱敏后的 profile 内容与 revision（占位符保留密钥原值）
+  GET/POST /cc-switch/base              读取/保存脱敏 base.json 模板
+  POST /cc-switch/init                初始化/替换凭据 {"token","base_url","confirm"}
+  POST /cc-switch/sync                同步内置 profile 模板
+  POST /cc-switch/profiles            新建 profile {"name","content"}
+  POST /cc-switch/profiles/update     更新 profile {"name","content","revision"}
+  DELETE /cc-switch/profiles/<name>   删除自定义 profile（内置拒绝）
+  POST /cc-switch/global              应用 profile 到全局 ~/.claude/settings.json {"profile","confirm"}
+  POST /cc-switch/local               应用 profile 到项目 local 配置（带 confirm/revision 与 Git 保护）
+  POST /cc-switch/project             设置项目默认 {"cwd","profile","model"}（env 方式，不写项目文件）
+  POST /sessions/<id>/profile         设置会话级 profile 覆盖 {"profile","model"?}（可清空模型）
+  /new、/hosted body 可选 profile：显式选择 profile 启动，缺省跟随项目默认；有 profile 时通过
+  临时 0600 --settings 文件注入，不改项目 local 设置；会话/项目 profile 解析优先级为会话 > 项目 > 无
 
 hook 子命令（由托管进程的内联 --settings 调用，不面向用户）:
   python monitor.py hook --port <port> --token <token>
