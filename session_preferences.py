@@ -1,6 +1,7 @@
 """看板独立的会话偏好与整理元数据，不改 Claude 的配置或转录。"""
 import json
 import os
+import re
 import tempfile
 import threading
 import unicodedata
@@ -426,3 +427,132 @@ class ApprovalPreferences(_MapPreferences):
             if self.error:
                 return "ask"
             return self.values.get(sid, default)
+
+
+PROFILE_NAME_ERROR = (
+    "profile 名称必须为 1-120 个字母、数字、下划线开头，可含字母、数字、下划线、点或连字符，"
+    "不能以点结尾，也不能是 Windows 保留名"
+)
+_RESERVED_PROFILE_NAME = re.compile(
+    r"(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|\Z)", re.IGNORECASE)
+
+
+def _profile_char_valid(char, first):
+    category = unicodedata.category(char)
+    if category.startswith(("L", "N")) or char == "_":
+        return True
+    return not first and char in ".-"
+
+
+def validate_profile_name(name):
+    """与 cc-switch validateProfileName 对齐：禁止路径、尾部点和 Windows 保留名。"""
+    if (not isinstance(name, str) or not 1 <= len(name) <= 120
+            or not _profile_char_valid(name[0], True)
+            or any(not _profile_char_valid(char, False) for char in name[1:])
+            or name.endswith(".")
+            or _RESERVED_PROFILE_NAME.match(name)):
+        raise ValueError(PROFILE_NAME_ERROR)
+    return name
+
+
+class ProfilePreferences(_MapPreferences):
+    """会话级 profile 覆盖；None 表示跟随项目默认，不写入存储。"""
+
+    field = "profiles"
+    prefix = "profile-preferences-"
+    load_error = "profile 偏好文件无法读取或格式损坏，请先修复或移走该文件"
+    save_error = "profile 偏好保存失败，请检查目录权限或磁盘空间"
+    record_error = "会话 profile 记录无效"
+
+    @staticmethod
+    def _record_valid(value):
+        if value is None:
+            return False
+        try:
+            validate_profile_name(value)
+            return True
+        except ValueError:
+            return False
+
+    @staticmethod
+    def _validate(value):
+        if value is None:
+            return None
+        return validate_profile_name(value)
+
+
+def default_project_key(cwd):
+    """项目默认配置的存储键：规范化绝对路径，Windows 上大小写不敏感。"""
+    cwd = validate_project_path(cwd)
+    return os.path.normcase(os.path.normpath(str(Path(cwd).expanduser().resolve())))
+
+
+class CCSwitchProjectPreferences:
+    """按项目根保存默认 profile 与模型（只存名称/ID，不存凭据）。"""
+
+    load_error = "cc-switch 项目配置文件无法读取或格式损坏，请先修复或移走该文件"
+    save_error = "cc-switch 项目配置保存失败，请检查目录权限或磁盘空间"
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.lock = threading.Lock()
+        self.projects = {}
+        self.error = None
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            if (not isinstance(data, dict) or type(data.get("version")) is not int
+                    or data["version"] != 1 or not isinstance(data.get("projects"), dict)):
+                raise ValueError("格式或版本不支持")
+            loaded = {}
+            for key, record in data["projects"].items():
+                if not isinstance(key, str) or not key:
+                    raise ValueError("项目路径无效")
+                validate_project_path(key)
+                if (not isinstance(record, dict)
+                        or set(record) != {"profile", "model"}):
+                    raise ValueError("项目配置记录无效")
+                profile = record["profile"]
+                if profile is not None:
+                    profile = validate_profile_name(profile)
+                model = validate_model(record["model"])
+                loaded[key] = {"profile": profile, "model": model}
+            self.projects = loaded
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError):
+            self.error = self.load_error
+
+    def get(self, cwd):
+        key = default_project_key(cwd)
+        with self.lock:
+            record = self.projects.get(key)
+            if record is None:
+                return None
+            return {"profile": record["profile"], "model": record["model"]}
+
+    def set(self, cwd, profile=UNSET, model=UNSET):
+        key = default_project_key(cwd)
+        if profile is not UNSET and profile is not None:
+            profile = validate_profile_name(profile)
+        if model is not UNSET and model is not None:
+            model = validate_model(model)
+        with self.lock:
+            if self.error:
+                raise PreferenceStoreError(self.error)
+            current = self.projects.get(key) or {"profile": None, "model": None}
+            new_profile = current["profile"] if profile is UNSET else profile
+            new_model = current["model"] if model is UNSET else model
+            if new_profile == current["profile"] and new_model == current["model"]:
+                return {"profile": new_profile, "model": new_model}
+            updated = dict(self.projects)
+            if new_profile is None and new_model is None:
+                updated.pop(key, None)
+            else:
+                updated[key] = {"profile": new_profile, "model": new_model}
+            try:
+                _atomic_json_dump(self.path, {"version": 1, "projects": updated},
+                                  "cc-switch-projects-")
+            except OSError as exc:
+                raise PreferenceStoreError(self.save_error) from exc
+            self.projects = updated
+            return {"profile": new_profile, "model": new_model}

@@ -1,4 +1,5 @@
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
 import threading
 import tempfile
@@ -469,6 +470,152 @@ class EffortPreferenceTests(unittest.TestCase):
         self.assertEqual(store.get("a"), "low")
         store.bind("b", "medium")
         self.assertEqual(store.get("b"), "medium")
+
+
+class ProfilePreferenceTests(unittest.TestCase):
+    def test_validate_profile_name_follows_cc_switch_rules(self):
+        for name in ("glm", "my_prof.v2", "中文配置", "_a", "配置1-2.3",
+                     "a" * 120, "a-b", "_a-b.c"):
+            self.assertEqual(prefs.validate_profile_name(name), name)
+        for name in ("", "../x", "a/b", "a\\b", ".x", "-a", "a.", "con", "prn",
+                     "aux", "nul", "com1", "COM1.json", "lpt9", "lpt9.txt",
+                     "con.anything", "a" * 121, "a b", "a\nb", "a:b",
+                     None, 1, [], {}):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                prefs.validate_profile_name(name)
+
+    def test_profile_preferences_roundtrip_and_corruption(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "private" / "profile-preferences.json"
+            store = prefs.ProfilePreferences(path)
+            self.assertIsNone(store.get("a"))
+            self.assertEqual(store.set("a", "glm"), "glm")
+            self.assertEqual(store.set("b", "my_prof.v2"), "my_prof.v2")
+            self.assertEqual(prefs.ProfilePreferences(path).get("a"), "glm")
+            self.assertEqual(json.loads(path.read_text("utf-8")), {
+                "version": 1, "profiles": {"a": "glm", "b": "my_prof.v2"}})
+            store.bind("a", "kimi")
+            self.assertEqual(store.get("a"), "glm")
+            store.bind("c", "中文配置")
+            self.assertEqual(store.get("c"), "中文配置")
+            store.set("a", None)
+            self.assertIsNone(store.get("a"))
+            self.assertIsNone(prefs.ProfilePreferences(path).get("a"))
+            self.assertEqual(store.get("b"), "my_prof.v2")
+            for bad in ("../x", "con", "", 7):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    store.set("x", bad)
+            path.write_text("broken", encoding="utf-8")
+            broken = prefs.ProfilePreferences(path)
+            self.assertEqual(broken.error,
+                             "profile 偏好文件无法读取或格式损坏，请先修复或移走该文件")
+            with self.assertRaises(ValueError):
+                broken.set("a", "glm")
+            self.assertEqual(path.read_text("utf-8"), "broken")
+            # 损坏记录或非字符串值同样按损坏处理
+            for document in ('{"version":1,"profiles":{"a":1}}',
+                             '{"version":1,"profiles":{"a":"../x"}}',
+                             '{"version":2,"profiles":{}}',
+                             '{"version":1,"profiles":[]}'):
+                path.write_text(document, encoding="utf-8")
+                bad = prefs.ProfilePreferences(path)
+                self.assertTrue(bad.error, document)
+                with self.assertRaises(ValueError):
+                    bad.set("a", "glm")
+                self.assertEqual(path.read_text("utf-8"), document)
+
+    def test_profile_preferences_save_failure_preserves_memory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "profile-preferences.json"
+            store = prefs.ProfilePreferences(path)
+            store.set("a", "glm")
+            with patch("session_preferences.os.replace", side_effect=OSError("fail")):
+                with self.assertRaises(ValueError) as caught:
+                    store.set("a", "kimi")
+            self.assertIn("profile 偏好保存失败", str(caught.exception))
+            self.assertEqual(store.get("a"), "glm")
+
+
+class CCSwitchProjectPreferencesTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.path = self.root / "private" / "cc-switch-projects.json"
+        self.project = self.root / "ProjectDir"
+        self.project.mkdir()
+
+    def test_project_cc_preferences_partial_update_and_key_normalization(self):
+        store = prefs.CCSwitchProjectPreferences(self.path)
+        self.assertIsNone(store.get(str(self.project)))
+        self.assertEqual(prefs.default_project_key(str(self.project)),
+                         prefs.default_project_key(str(self.project).replace("\\", "/")))
+        if os.name == "nt":
+            self.assertEqual(prefs.default_project_key(str(self.project)),
+                             prefs.default_project_key(str(self.project).upper()))
+        result = store.set(str(self.project), profile="glm")
+        self.assertEqual(result, {"profile": "glm", "model": None})
+        # 只改 model 保留 profile
+        self.assertEqual(store.set(str(self.project).replace("\\", "/"), model="glm-5.4"),
+                         {"profile": "glm", "model": "glm-5.4"})
+        self.assertEqual(store.get(str(self.project)),
+                         {"profile": "glm", "model": "glm-5.4"})
+        # profile 变化不自动清 model（清空由调用方传 model=None）
+        store.set(str(self.project), profile="kimi")
+        self.assertEqual(store.get(str(self.project)),
+                         {"profile": "kimi", "model": "glm-5.4"})
+        # UNSET 保持原值
+        store.set(str(self.project), model=None)
+        self.assertEqual(store.get(str(self.project)), {"profile": "kimi", "model": None})
+        data = json.loads(self.path.read_text("utf-8"))
+        self.assertEqual(data, {"version": 1, "projects": {
+            prefs.default_project_key(str(self.project)): {"profile": "kimi", "model": None}}})
+        # 值与现状相同不写文件
+        with patch("session_preferences._atomic_json_dump") as dump:
+            store.set(str(self.project), profile="kimi", model=None)
+            store.set(str(self.project))
+            dump.assert_not_called()
+        # 两项 None 删除记录
+        self.assertEqual(store.set(str(self.project), profile=None, model=None),
+                         {"profile": None, "model": None})
+        self.assertIsNone(store.get(str(self.project)))
+        self.assertEqual(prefs.CCSwitchProjectPreferences(self.path).get(str(self.project)), None)
+        self.assertEqual(json.loads(self.path.read_text("utf-8"))["projects"], {})
+        # 校验
+        for kwargs in ({"profile": "../x"}, {"profile": "con"}, {"model": "--bad"},
+                       {"model": " x"}, {"model": 3}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                store.set(str(self.project), **kwargs)
+        with self.assertRaises(ValueError):
+            prefs.default_project_key(" bad")
+        with self.assertRaises(ValueError):
+            store.get("")
+
+    def test_project_cc_corrupt_file_refuses_write_and_errors(self):
+        self.path.parent.mkdir(parents=True)
+        for document in ("broken", "[]", '{"version":2,"projects":{}}',
+                         '{"version":1,"projects":[]}',
+                         '{"version":1,"projects":{"x":[]}}',
+                         '{"version":1,"projects":{"x":{"profile":"../bad","model":null}}}',
+                         '{"version":1,"projects":{"x":{"profile":"glm","model":"bad model"}}}',
+                         '{"version":1,"projects":{"x":{"profile":"glm","model":null,"extra":1}}}'):
+            with self.subTest(document=document):
+                self.path.write_text(document, encoding="utf-8")
+                store = prefs.CCSwitchProjectPreferences(self.path)
+                self.assertEqual(store.error,
+                                 "cc-switch 项目配置文件无法读取或格式损坏，请先修复或移走该文件")
+                with self.assertRaises(ValueError):
+                    store.set(str(self.project), profile="glm")
+                self.assertEqual(self.path.read_text("utf-8"), document)
+        # 保存失败文案
+        self.path.unlink()
+        store = prefs.CCSwitchProjectPreferences(self.path)
+        with patch("session_preferences.os.replace", side_effect=OSError("disk")):
+            with self.assertRaises(ValueError) as caught:
+                store.set(str(self.project), profile="glm")
+        self.assertIn("cc-switch 项目配置保存失败，请检查目录权限或磁盘空间",
+                      str(caught.exception))
+        self.assertIsNone(store.get(str(self.project)))
 
 
 if __name__ == "__main__":
