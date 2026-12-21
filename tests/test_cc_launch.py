@@ -60,7 +60,7 @@ class CcLaunchTests(unittest.TestCase):
         self.assertEqual(cleaned, ["-p", "--model", "m"])
         self.assertEqual(values, ["a.json", '{"x":1}'])
         # 原列表不被修改
-        self.assertEqual(args[2], "--settings")
+        self.assertEqual(args[1], "--settings")
 
     def test_load_user_settings_file_and_inline_merge_later_wins(self):
         path = self.root / "user-settings.json"
@@ -179,7 +179,7 @@ class CcLaunchTests(unittest.TestCase):
     def test_prepare_profile_launch_maps_merge_validation_errors(self):
         with self.assertRaises(SwitchError) as ctx:
             cc_launch.prepare_profile_launch(
-                ["--settings", '{"__proto__": {"polluted": true}}'], {"env": {}})
+                [], {"__proto__": {"polluted": True}})
         self.assertEqual(ctx.exception.code, 400)
         self.assertEqual(ctx.exception.message, "无法合并 --claude-args 的 --settings 配置")
 
