@@ -2465,6 +2465,49 @@ test('配置页路由与入口：/profiles 解析、header 配置按钮与样式
   assert.match(b.node('main').innerHTML, /id="profilespage"/);
 });
 
+test('配置管理页：已有 private 未初始化需确认，替换凭据留空 URL 保持原地址', async () => {
+  const calls = [], confirms = [];
+  let status = {
+    initialized: false, private_exists: true, token_set: true,
+    base_url: 'https://gateway.example/…', reason: 'cc-switch 尚未初始化',
+    profiles: [], builtin_profiles: [], env_available: false, available: false,
+    global_view: null, default_model: null, default_effort: null,
+    project_profile: null, project_model: null,
+    project_default_model: null, project_default_effort: null,
+  };
+  const b = boot(async (url, opts = {}) => {
+    const method = opts.method || 'GET';
+    const body = opts.body ? JSON.parse(opts.body) : null;
+    calls.push([url, method, body]);
+    if (url === '/cc-switch' && method === 'GET') return response(status);
+    if (url === '/cc-switch/init' && method === 'POST') {
+      status = {...status, initialized: true, env_available: true, available: true,
+        profiles: ['glm'], builtin_profiles: ['glm'], reason: null};
+      return response({...status, affected_hosted: 0});
+    }
+    if (url === '/cc-switch/base' && method === 'GET')
+      return response({content: {env: {}}, revision: 'b1'});
+    if (url.startsWith('/cc-switch/profile?')) {
+      const name = decodeURIComponent(url.split('name=')[1]);
+      return response({name, builtin: true, model_options: [], default_model: null, default_effort: null});
+    }
+    throw Error('unexpected fetch ' + method + ' ' + url);
+  }, {confirm: msg => { confirms.push(msg); return true; }});
+  b.run('navigate({profiles:true,project:null,session:null,new:false})');
+  await flush(); await flush();
+  assert.match(b.node('profstate').innerHTML, /检测到已有 ~\/\.cc-switch\/private\.json/);
+  assert.match(b.node('profstate').innerHTML, /初始化并替换凭据/);
+  assert.equal(b.node('ccurl').value, '');
+  assert.match(b.node('profstate').innerHTML, /placeholder="留空保持当前地址/);
+  b.node('cctoken').value = 'sk-new-secret';
+  await b.node('ccinit').click();
+  await flush(); await flush();
+  assert.equal(confirms.length, 1);
+  const call = calls.find(item => item[0] === '/cc-switch/init' && item[1] === 'POST');
+  assert.deepEqual(call[2], {token: 'sk-new-secret', base_url: '', confirm: true, keep_base_url: true});
+  assert.match(b.node('profstate').innerHTML, /已设置/);
+});
+
 test('配置管理页：初始化、凭据编辑、base、同步、profile 增删改与全局应用', async () => {
   const calls = [], confirms = [];
   let initialized = false;
@@ -2945,6 +2988,8 @@ test('新建会话配置下拉：草稿随 /new 与 /hosted 提交，模型不�
     assert.equal(b.run('modelDraft("new:/project").value'), null);
     assert.equal(b.node('modelsel').value, 'default');
     assert.ok(b.node('modelsel').options.some(o => o.dataset && o.dataset.model === 'gpt-opus'));
+    assert.equal(b.node('modelsel').options[0].textContent, '默认（gpt-opus）',
+      '新建页切换配置后默认模型标签跟随该配置');
     assert.equal(b.run('profileDraft("new:/project").value'), 'gpt');
     assert.match(b.node('modelst').textContent, /随首次发送提交/);
     // 再选新 profile 的模型并发送
@@ -3038,6 +3083,11 @@ test('详情轮询切换生效配置刷新模型选项与默认标签，不覆�
     default_model: null, default_effort: null, default_effort_known: false})})`);
   await flush();
   assert.match(b.node('modelst').textContent, /cc-switch profile 不存在或不可用：missing/);
+  // 缺失 profile 仍允许在会话页切换回项目默认或其它现有配置
+  b.run('composerCcState("sid").profiles = ["glm", "gpt"]; composerCcState("sid").initialized = true; updateProfileSelect("sid");');
+  assert.equal(b.node('profilesel').disabled, false, '缺失 profile 不应禁用配置下拉');
+  assert.ok(b.node('profilesel').options.some(o => o.value === 'profile:gpt'));
+  assert.ok(b.node('profilesel').options.some(o => o.value === 'default'));
 });
 
 test('配置类瞬时提示几秒后回落为任务状态', () => {

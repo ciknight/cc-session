@@ -1082,6 +1082,109 @@ class CCSwitchOperationTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, 400)
         self.assertIn("ANTHROPIC_AUTH_TOKEN", caught.exception.message)
 
+    def test_profiles_named_base_private_do_not_confuse_bundle_directory(self):
+        self.init()
+        self.write_profile("base", {"env": {"ANTHROPIC_MODEL": "base-model"}})
+        self.write_profile("private", {"env": {"ANTHROPIC_MODEL": "private-model"}})
+        self.assertEqual(self.app.profile_summary("base")["default_model"], "base-model")
+        self.assertEqual(self.app.profile_summary("private")["default_model"], "private-model")
+        self.assertEqual(self.app.load_env_settings("glm")["env"]["ANTHROPIC_MODEL"],
+                         "glm-5.4[1m]")
+        self.assertEqual(profile_summary(self.cc_dir, "base")["default_model"], "base-model")
+        self.assertEqual(profile_summary(self.profiles, "base")["default_model"], "base-model")
+
+    def test_profile_summary_cache_invalidates_on_file_change_and_mutation(self):
+        self.init()
+        real = cc_switch.load_profile_bundle
+        calls = []
+
+        def wrapped(*args, **kwargs):
+            calls.append(args)
+            return real(*args, **kwargs)
+
+        with patch.object(cc_switch, "load_profile_bundle", side_effect=wrapped):
+            first = self.app.profile_summary("glm")
+            second = self.app.profile_summary("glm")
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(first, second)
+            first["model_options"].append({"name": "Mutated: x", "model": "x"})
+            self.assertNotIn({"name": "Mutated: x", "model": "x"},
+                             self.app.profile_summary("glm")["model_options"])
+            self.write_profile("custom", {"env": {"ANTHROPIC_MODEL": "m1"}})
+            self.assertEqual(self.app.profile_summary("custom")["default_model"], "m1")
+            self.assertEqual(len(calls), 2)
+            revision = self.app.profile_edit("custom")["revision"]
+            self.app.profile_save("custom", {"env": {"ANTHROPIC_MODEL": "m2-value"}},
+                                  revision=revision)
+            self.assertEqual(self.app.profile_summary("custom")["default_model"], "m2-value")
+            self.assertEqual(len(calls), 3)
+
+    def test_partial_private_status_and_preserve_base_url_on_replace(self):
+        self.cc_dir.mkdir(parents=True)
+        write_json(self.cc_dir / "private.json", {
+            "ANTHROPIC_AUTH_TOKEN": "old-secret-token",
+            "ANTHROPIC_BASE_URL": "https://custom.example/v1"})
+        status = self.app.status(None)
+        self.assertFalse(status["initialized"])
+        self.assertTrue(status["private_exists"])
+        self.assertTrue(status["token_set"])
+        self.assertFalse(status["available"])
+        with self.assertRaises(SwitchError) as caught:
+            self.app.init("new-secret-token", "")
+        self.assertEqual(caught.exception.code, 400)
+        self.app.init("new-secret-token", "", confirm=True, preserve_base_url=True)
+        private = json.loads((self.cc_dir / "private.json").read_text("utf-8"))
+        self.assertEqual(private["ANTHROPIC_AUTH_TOKEN"], "new-secret-token")
+        self.assertEqual(private["ANTHROPIC_BASE_URL"], "https://custom.example/v1")
+        self.assertTrue((self.cc_dir / "base.json").is_file())
+        self.assertTrue((self.profiles / "glm.json").is_file())
+        self.assertTrue(self.app.status(None)["initialized"])
+        self.app.init("newer-secret-token", "https://other.example", confirm=True)
+        private = json.loads((self.cc_dir / "private.json").read_text("utf-8"))
+        self.assertEqual(private["ANTHROPIC_BASE_URL"], "https://other.example")
+
+    def test_profile_delete_requires_manifest(self):
+        self.init()
+        self.write_profile("custom", {"model": "sonnet"})
+        (self.cc_dir / "profiles.manifest.json").unlink()
+        with self.assertRaises(SwitchError) as caught:
+            self.app.profile_delete("custom")
+        self.assertEqual(caught.exception.code, 400)
+        self.assertTrue((self.profiles / "custom.json").is_file())
+        self.app.sync()
+        self.app.profile_delete("custom")
+        self.assertFalse((self.profiles / "custom.json").exists())
+
+    def test_available_requires_profiles_after_initialization(self):
+        self.init()
+        shutil.rmtree(self.profiles)
+        status = self.app.status(None)
+        self.assertTrue(status["initialized"])
+        self.assertEqual(status["profiles"], [])
+        self.assertFalse(status["available"])
+        self.assertIn("未找到可用的 profile", status["reason"])
+
+    def test_profile_edit_and_delete_reject_symlinked_profiles_directory(self):
+        self.init()
+        outside = self.root / "outside-profiles"
+        outside.mkdir()
+        write_json(outside / "evil.json", {"env": {"ANTHROPIC_MODEL": "m"}})
+        shutil.rmtree(self.profiles)
+        try:
+            os.symlink(outside, self.profiles, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("平台不允许创建目录符号链接")
+        try:
+            with self.assertRaises(SwitchError) as caught:
+                self.app.profile_edit("evil")
+            self.assertEqual(caught.exception.code, 400)
+            with self.assertRaises(SwitchError) as caught:
+                self.app.profile_delete("evil")
+            self.assertEqual(caught.exception.code, 400)
+            self.assertTrue((outside / "evil.json").is_file())
+        finally:
+            self.profiles.unlink()
+
 
 if __name__ == "__main__":
     unittest.main()

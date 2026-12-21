@@ -212,6 +212,17 @@ class CcLaunchTests(unittest.TestCase):
             SimpleNamespace(project_map=lambda: {}),
             str(self.root / "a" / ".claude" / "worktrees" / "w")),
             str(self.root / "a"))
+        roots = cc_launch.normalized_project_map({
+            str(self.root / "project"): str(self.root / "project"),
+            str(self.root / "project" / "web"): str(self.root / "project"),
+        })
+        # 传入预计算 roots 时不再调用 project_map，并用父目录最长前缀匹配
+        no_map = SimpleNamespace(project_map=lambda: (_ for _ in ()).throw(
+            AssertionError("不应重新计算 project_map")))
+        self.assertEqual(cc_launch.project_root_cwd(
+            no_map, str(self.root / "project" / "web" / "sub"), roots=roots),
+            str(self.root / "project"))
+        self.assertEqual(cc_launch.project_root_from_roots(roots, ""), "")
 
         self.assertEqual(cc_launch.effective_model(mon, "sid", cwd), "sess-model")
         mon.preferences.values.clear()
@@ -236,8 +247,8 @@ class CcLaunchTests(unittest.TestCase):
                                                 ["--model", "arg"]), "resolved")
         self.assertEqual(cc_launch.launch_model(None, patch_data,
                                                 ["--model", "arg"]), "profile-model")
-        self.assertEqual(cc_launch.launch_model(None, None,
-                                                ["--model", "arg"]), "arg")
+        self.assertIsNone(cc_launch.launch_model(None, None,
+                                                 ["--model", "arg"]))
         self.assertIsNone(cc_launch.launch_model(None, None, []))
         self.assertEqual(cc_launch.launch_effort("low", patch_data,
                                                  ["--effort", "max"]), "low")

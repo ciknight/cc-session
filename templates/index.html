@@ -261,6 +261,7 @@ img.msg-image{cursor:zoom-in}
 .model-controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:6px 0}
 .model-controls input{min-width:180px;max-width:100%;background:var(--bg);color:var(--fg);border:1px solid var(--bd);border-radius:6px;padding:3px 8px;font:inherit;font-size:12px}
 .model-controls input[hidden]{display:none}
+#profilewrap[hidden]{display:none}
 .composer{position:relative}
 .composer textarea{width:100%;background:var(--bg);color:var(--fg);border:1px solid var(--bd);border-radius:6px;padding:6px 8px;resize:vertical;font:inherit;max-height:40vh;overflow-y:auto}
 .msg-image{display:block;max-width:min(420px,100%);max-height:420px;object-fit:contain;
@@ -1180,7 +1181,8 @@ function fetchProfileSummary(name, force = false){
 }
 function composerCcState(key){
   return composerCcStates[key] ||= {initialized: false, profiles: [], projectProfile: null, projectModel: null,
-    projectDefaultModel: null, projectDefaultEffort: null, selectedProfile: null, effectiveProfile: null,
+    projectDefaultModel: null, projectDefaultEffort: null, claudeDefaultModel: null, claudeDefaultEffort: null,
+    selectedProfile: null, effectiveProfile: null,
     profileDefaultModel: null, profileDefaultEffort: null, missing: false, detailApplied: false,
     profileSummary: null, localModelOptions: []};
 }
@@ -1242,12 +1244,16 @@ function applyCcSwitchData(key, data){
   if(Array.isArray(data.profiles)) st.profiles = data.profiles.filter(name => typeof name === "string" && name);
   if("project_profile" in data) st.projectProfile = typeof data.project_profile === "string" && data.project_profile ? data.project_profile : null;
   if("project_model" in data) st.projectModel = typeof data.project_model === "string" && data.project_model ? data.project_model : null;
+  if("default_model" in data) st.claudeDefaultModel = typeof data.default_model === "string" && data.default_model ? data.default_model : null;
+  if("default_effort" in data) st.claudeDefaultEffort = typeof data.default_effort === "string" && data.default_effort ? data.default_effort : null;
   if("project_default_model" in data)
     st.projectDefaultModel = typeof data.project_default_model === "string" && data.project_default_model ? data.project_default_model : null;
   else if("default_model" in data && !st.detailApplied)
     st.projectDefaultModel = typeof data.default_model === "string" && data.default_model ? data.default_model : null;
   if("project_default_effort" in data)
     st.projectDefaultEffort = typeof data.project_default_effort === "string" && data.project_default_effort ? data.project_default_effort : null;
+  else if("default_effort" in data && !st.detailApplied)
+    st.projectDefaultEffort = typeof data.default_effort === "string" && data.default_effort ? data.default_effort : null;
   if(Array.isArray(data.model_options)) st.localModelOptions = data.model_options;
 }
 function updateProfileSelect(key){
@@ -1269,7 +1275,7 @@ function updateProfileSelect(key){
   for(const name of names) add(name, "profile:" + name, "profile");
   if(draft.value && !names.includes(draft.value))
     add(`${draft.value}（不存在）`, "profile:" + draft.value, "missing");
-  sel.disabled = !hasProfiles || !!draft.saving || !!st.missing;
+  sel.disabled = !hasProfiles || !!draft.saving;
   if(wrap) wrap.hidden = !hasProfiles;
   const wanted = draft.value ? "profile:" + draft.value : PROFILE_DEFAULT_CHOICE;
   const exists = Array.from(sel.options).some(option => option.value === wanted);
@@ -1295,6 +1301,19 @@ function modelResetForNewProfile(key, options, previous){
   if((options || []).some(item => item && item.model === previous.value)) return;
   resetModelToDefault(key);
 }
+function applyNewComposerDefaults(key, summary){
+  if(!key || !key.startsWith("new:")) return;
+  const st = composerCcState(key), state = composerDefaultState(key);
+  if(summary){
+    state.model = st.profileDefaultModel || st.claudeDefaultModel || null;
+    state.effort = st.profileDefaultEffort || st.claudeDefaultEffort || null;
+  }else{
+    state.model = st.projectDefaultModel || st.claudeDefaultModel || null;
+    state.effort = st.projectDefaultEffort || st.claudeDefaultEffort || null;
+  }
+  state.effortKnown = true;
+  if(panelMatch(key)) syncDefaultOptionLabels(key);
+}
 function refreshComposerModelOptionsForEffectiveProfile(key, cwd, effective, opts = {}){
   if(!key) return Promise.resolve(null);
   const st = composerCcState(key);
@@ -1307,6 +1326,7 @@ function refreshComposerModelOptionsForEffectiveProfile(key, cwd, effective, opt
          && !(st.localModelOptions || []).some(item => item && item.model === ms.value))
         resetModelToDefault(key);
     }
+    if(key.startsWith("new:")) applyNewComposerDefaults(key, null);
     if(panelMatch(key)) updateModelOptions(key, st.localModelOptions || []);
     return Promise.resolve(null);
   }
@@ -1318,6 +1338,7 @@ function refreshComposerModelOptionsForEffectiveProfile(key, cwd, effective, opt
     const options = Array.isArray(summary.model_options) ? summary.model_options : [];
     if(opts.profileChanged && key.startsWith("new:")) modelResetForNewProfile(key, options, opts.previous || {});
     if(opts.clearModel) resetModelToDefault(key);
+    if(key.startsWith("new:")) applyNewComposerDefaults(key, summary);
     updateModelOptions(key, options);
     return summary;
   }).catch(() => null);
@@ -1671,6 +1692,7 @@ async function loadModelOptions(key, cwd){
     updateProfileSelect(key);
     const effective = effectiveComposerProfile(key);
     let options = data.model_options;
+    let loadedSummary = null;
     if(effective){
       let summary = null;
       try{ summary = await fetchProfileSummary(effective, false); }catch(e){ summary = null; }
@@ -1681,8 +1703,10 @@ async function loadModelOptions(key, cwd){
         st.profileDefaultModel = typeof summary.default_model === "string" && summary.default_model ? summary.default_model : null;
         st.profileDefaultEffort = typeof summary.default_effort === "string" && summary.default_effort ? summary.default_effort : null;
         if(Array.isArray(summary.model_options)) options = summary.model_options;
+        loadedSummary = summary;
       }
     }
+    if(loadedSummary && key.startsWith("new:")) applyNewComposerDefaults(key, loadedSummary);
     if(!isCurrent()) return;
     updateModelOptions(key, options);
     updateProfileSelect(key);
@@ -2182,14 +2206,14 @@ async function applyCc(cwd){
 
 /* ---------- cc-switch 配置管理页（/profiles） ---------- */
 const profPage = {status: null, error: "", notice: "", pending: false,
-  credOpen: false, credUrl: "https://api.anthropic.com", credError: "", credPending: false,
+  credOpen: false, credUrl: "", credError: "", credPending: false,
   syncPending: false, syncNotice: "", globalNotice: "", globalError: "",
   base: null, baseContent: "", baseLoaded: false, baseError: "", basePending: false,
   editor: null, newOpen: false, newName: "", newContent: '{\n  "model": "sonnet"\n}', newError: "", newPending: false,
   rowPending: "", rowError: "", rowNotice: ""};
 function resetProfPageState(){
   profPage.status = null; profPage.error = ""; profPage.notice = ""; profPage.pending = false;
-  profPage.credOpen = false; profPage.credUrl = "https://api.anthropic.com";
+  profPage.credOpen = false; profPage.credUrl = "";
   profPage.credError = ""; profPage.credPending = false;
   profPage.syncPending = false; profPage.syncNotice = "";
   profPage.globalNotice = ""; profPage.globalError = "";
@@ -2247,21 +2271,29 @@ function renderProfState(){
     return;
   }
   const showForm = !d.initialized || profPage.credOpen;
+  const hasPrivate = !!(d.private_exists || d.token_set);
+  const replacing = !!d.initialized || hasPrivate;
+  const urlValue = profPage.credUrl || (replacing ? "" : "https://api.anthropic.com");
+  const urlPlaceholder = replacing
+    ? ("留空保持当前地址" + (d.base_url ? "（" + d.base_url + "）" : ""))
+    : "https://api.anthropic.com";
   if(showForm){
     html += `<form class="proform" id="ccinitform">
       <p class="profnote">${d.initialized
-        ? "修改凭据会覆盖现有 ~/.cc-switch/private.json（替换前自动备份），需要二次确认。"
-        : "尚未初始化 cc-switch：凭据只保存到 ~/.cc-switch/private.json，不会回显。"}</p>
+        ? "修改凭据会覆盖现有 ~/.cc-switch/private.json（替换前自动备份），需要二次确认；Base URL 留空保持当前地址。"
+        : (hasPrivate
+          ? "检测到已有 ~/.cc-switch/private.json 但尚未完成初始化；提交会备份并替换现有凭据，补齐 base.json 与内置 profile。"
+          : "尚未初始化 cc-switch：凭据只保存到 ~/.cc-switch/private.json，不会回显。")}</p>
       <div class="prof-kv"><span>当前 Token：<b>${d.token_set ? "已设置" : "未设置"}</b></span>
         ${d.base_url ? `<span>Base URL：<code>${esc(d.base_url)}</code></span>` : ""}</div>
       <label for="cctoken">Token</label>
       <input id="cctoken" type="password" autocomplete="off" placeholder="只写不读，不会回显" maxlength="4096">
       <label for="ccurl">Base URL</label>
-      <input id="ccurl" type="text" value="${esc(profPage.credUrl || "https://api.anthropic.com")}"
-             placeholder="https://api.anthropic.com" maxlength="2048">
+      <input id="ccurl" type="text" value="${esc(urlValue)}"
+             placeholder="${esc(urlPlaceholder)}" maxlength="2048">
       ${profPage.credError ? `<div class="terror" role="status">${esc(profPage.credError)}</div>` : ""}
       <div class="model-controls">
-        <button class="back" type="button" id="ccinit" ${profPage.credPending ? "disabled" : ""}>${d.initialized ? "保存凭据（替换）" : "初始化"}</button>
+        <button class="back" type="button" id="ccinit" ${profPage.credPending ? "disabled" : ""}>${d.initialized ? "保存凭据（替换）" : (hasPrivate ? "初始化并替换凭据" : "初始化")}</button>
         ${d.initialized ? '<button class="back" type="button" id="ccinitcancel">取消</button>' : ""}
       </div>
     </form>`;
@@ -2274,7 +2306,7 @@ function renderProfState(){
   html += '<p class="profnote">项目级 local/env 在会话列表页设置；全局应用影响 ~/.claude/settings.json 且只对之后启动的 claude 生效；凭据不会回显。</p>';
   box.innerHTML = html;
   const urlInput = document.getElementById("ccurl");
-  if(showForm && urlInput) urlInput.value = profPage.credUrl || "https://api.anthropic.com";
+  if(showForm && urlInput) urlInput.value = urlValue;
   const initBtn = document.getElementById("ccinit");
   if(initBtn) initBtn.onclick = event => {
     if(event && event.preventDefault) event.preventDefault();
@@ -2289,7 +2321,7 @@ function renderProfState(){
   if(cancel) cancel.onclick = () => { profPage.credOpen = false; profPage.credError = ""; renderProfState(); };
   const editCred = document.getElementById("cceditcred");
   if(editCred) editCred.onclick = () => {
-    profPage.credOpen = true; profPage.credError = ""; profPage.credUrl = "https://api.anthropic.com";
+    profPage.credOpen = true; profPage.credError = ""; profPage.credUrl = "";
     renderProfState();
   };
   const reload = document.getElementById("profreload");
@@ -2302,15 +2334,20 @@ async function submitCcInit(){
   const token = tokenEl ? String(tokenEl.value || "").trim() : "";
   const baseUrl = urlEl ? String(urlEl.value || "").trim() : "";
   if(!token){ profPage.credError = "请输入 Token"; renderProfState(); return; }
-  const editing = !!d.initialized;
-  if(editing && !window.confirm("修改凭据将替换现有 ~/.cc-switch/private.json（原文件会自动备份），确定继续？")) return;
-  profPage.credUrl = baseUrl || "https://api.anthropic.com";
+  const hasPrivate = !!(d.private_exists || d.token_set);
+  const wasInitialized = !!d.initialized;
+  const replacing = wasInitialized || hasPrivate;
+  if(replacing && !window.confirm("修改凭据将替换现有 ~/.cc-switch/private.json（原文件会自动备份），确定继续？")) return;
+  profPage.credUrl = baseUrl;
   profPage.credError = "";
   profPage.credPending = true;
   renderProfState();
   try{
-    const body = {token, base_url: profPage.credUrl};
-    if(editing) body.confirm = true;
+    const body = {token, base_url: replacing ? baseUrl : (baseUrl || "https://api.anthropic.com")};
+    if(replacing){
+      body.confirm = true;
+      if(!baseUrl) body.keep_base_url = true;
+    }
     const r = await fetchT("/cc-switch/init", {method: "POST", headers: {"Content-Type": "application/json"},
       body: JSON.stringify(body)});
     let j = null;
@@ -2318,9 +2355,9 @@ async function submitCcInit(){
     if(!r.ok || !j || j.error) throw Error((j && j.error) || ("HTTP " + r.status));
     profPage.status = {...(profPage.status || {}), ...j};
     profPage.credOpen = false;
-    profPage.credUrl = "https://api.anthropic.com";
+    profPage.credUrl = "";
     const affected = Number(j.affected_hosted) || 0;
-    profPage.notice = (editing ? "凭据已更新" : "cc-switch 已初始化") +
+    profPage.notice = (wasInitialized ? "凭据已更新" : "cc-switch 已初始化") +
       (affected ? `；已标记 ${affected} 个存活托管进程需退出后重新托管` : "");
     renderProfPageSections();
     await refreshProfilesAfterChange(true);

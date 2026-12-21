@@ -710,6 +710,29 @@ class ManagementAPITests(unittest.TestCase):
         self.assertIsNone(data["project_profile"])
         self.assertIsNone(data["project_model"])
 
+    def test_cc_switch_partial_init_and_keep_base_url(self):
+        headers = {"Content-Type": "application/json"}
+        data_dir = self._use_temp_cc_switch()
+        data_dir.mkdir(parents=True)
+        (data_dir / "private.json").write_text(json.dumps({
+            "ANTHROPIC_AUTH_TOKEN": "old-secret-token-value",
+            "ANTHROPIC_BASE_URL": "https://custom.example/v1"}), encoding="utf-8")
+        with self.request("/cc-switch") as response:
+            data = json.load(response)
+        self.assertFalse(data["initialized"])
+        self.assertTrue(data["private_exists"])
+        self.assertTrue(data["token_set"])
+        with self.request("/cc-switch/init", {
+                "token": "new-secret-token-value", "base_url": "",
+                "confirm": True, "keep_base_url": True}, headers) as response:
+            payload = json.load(response)
+        self.assertTrue(payload["initialized"])
+        self.assertEqual(payload["base_url"], "https://custom.example/…")
+        private = json.loads((data_dir / "private.json").read_text("utf-8"))
+        self.assertEqual(private["ANTHROPIC_AUTH_TOKEN"], "new-secret-token-value")
+        self.assertEqual(private["ANTHROPIC_BASE_URL"], "https://custom.example/v1")
+        self.assertNotIn("new-secret-token-value", json.dumps(payload))
+
     def test_cc_switch_init_sync_profile_crud_base_and_global_endpoints(self):
         token = "sk-ant-test-SECRET-1234567890"
         secret = "sk-custom-PROFILE-SECRET-abcdef"

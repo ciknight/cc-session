@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 
 from cc_switch import SwitchError, deep_merge
-from session_preferences import (EFFORT_LEVELS, UNSET, default_effort, default_model,
+from session_preferences import (EFFORT_LEVELS, UNSET, default_effort,
                                  validate_model)
 
 from . import config, util
@@ -199,33 +199,69 @@ def _norm(path):
         return str(path)
 
 
-def project_root_cwd(mon, cwd):
-    """把会话 cwd 归并到项目根（worktree / 子目录 / 已有项目映射），空 cwd 返回空串。"""
+def normalized_project_map(pmap):
+    """把 Monitor.project_map() 的结果归一化为 {归一化 cwd: 项目根}，供单次请求复用。"""
+    if not isinstance(pmap, dict) or not pmap:
+        return {}
+    roots = {}
+    for key, value in pmap.items():
+        if not isinstance(key, str) or not isinstance(value, str) or not value:
+            continue
+        normalized = _norm(key)
+        if normalized:
+            roots[normalized] = value
+    return roots
+
+
+def project_root_from_roots(roots, cwd):
+    """用已归一化的项目根映射解析 cwd；沿父目录向上找最深的匹配（与原最长匹配一致）。"""
     if not cwd or not isinstance(cwd, str):
         return ""
     root = util.project_root(cwd)
-    project_map = getattr(mon, "project_map", None)
-    try:
-        pmap = project_map() if callable(project_map) else {}
-    except Exception:
-        pmap = {}
-    if not isinstance(pmap, dict) or not pmap:
+    if not isinstance(roots, dict) or not roots:
         return root
     target = _norm(root)
-    best = None
-    for key, value in pmap.items():
-        if not value:
-            continue
-        normalized = _norm(key)
-        if not normalized:
-            continue
-        if target == normalized or util.path_is_within(target, normalized):
-            if best is None or len(normalized) > best[0]:
-                best = (len(normalized), value)
-    return best[1] if best is not None else root
+    prefix = target
+    while prefix:
+        value = roots.get(prefix)
+        if value:
+            return value
+        parent = os.path.dirname(prefix)
+        if parent == prefix or not parent:
+            break
+        prefix = parent
+    return root
 
 
-def effective_profile(mon, sid, cwd, override=UNSET):
+def project_root_cwd(mon, cwd, roots=None):
+    """把会话 cwd 归并到项目根（worktree / 子目录 / 已有项目映射），空 cwd 返回空串。
+
+    roots 是 normalized_project_map(mon.project_map()) 的结果；请求循环里预先算一次传入，
+    避免每个会话都重算整张项目映射。未传入时优先走 Monitor.project_root_for（锁内快照），
+    兼容只提供 project_map 的测试替身。
+    """
+    if not cwd or not isinstance(cwd, str):
+        return ""
+    if roots is None:
+        resolver = getattr(mon, "project_root_for", None)
+        if callable(resolver):
+            try:
+                resolved = resolver(cwd)
+            except Exception:
+                resolved = None
+            if isinstance(resolved, str) and resolved:
+                return resolved
+            return util.project_root(cwd)
+        project_map = getattr(mon, "project_map", None)
+        try:
+            pmap = project_map() if callable(project_map) else {}
+        except Exception:
+            pmap = {}
+        roots = normalized_project_map(pmap)
+    return project_root_from_roots(roots, cwd)
+
+
+def effective_profile(mon, sid, cwd, override=UNSET, roots=None):
     """生效 profile：显式 override → 会话覆盖 → 项目默认 → None。"""
     if override is not UNSET:
         return override
@@ -234,7 +270,7 @@ def effective_profile(mon, sid, cwd, override=UNSET):
         if value is not None:
             return value
     if cwd:
-        root = project_root_cwd(mon, cwd)
+        root = project_root_cwd(mon, cwd, roots=roots)
         if root:
             record = mon.project_cc.get(root)
             if isinstance(record, dict):
@@ -244,14 +280,14 @@ def effective_profile(mon, sid, cwd, override=UNSET):
     return None
 
 
-def effective_model(mon, sid, cwd):
+def effective_model(mon, sid, cwd, roots=None):
     """生效模型覆盖：会话覆盖 → 项目默认模型 → None（不含 profile 默认）。"""
     if sid:
         value = mon.preferences.get(sid)
         if value is not None:
             return value
     if cwd:
-        root = project_root_cwd(mon, cwd)
+        root = project_root_cwd(mon, cwd, roots=roots)
         if root:
             record = mon.project_cc.get(root)
             if isinstance(record, dict):
@@ -297,13 +333,13 @@ def patch_effort(patch):
 
 
 def launch_model(resolved, patch, claude_args):
-    """启动模型：解析结果 → profile 默认 → --claude-args 的 --model。"""
+    """启动模型：解析结果 → profile 默认；都没有返回 None，保留 --claude-args 原有参数。"""
     if resolved is not None:
         return resolved
     value = patch_default_model(patch)
     if value is not None:
         return value
-    return default_model(claude_args)
+    return None
 
 
 def launch_effort(resolved, patch, claude_args):

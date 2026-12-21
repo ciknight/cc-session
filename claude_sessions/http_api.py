@@ -52,23 +52,40 @@ def decode_url_path(path):
     return "/".join(unquote(seg) for seg in path.split("/"))
 
 
-def _project_root_cwd(mon, cwd):
+def _project_roots(mon):
+    """锁内取一次项目映射并归一化；单测假对象或读取失败时返回 {}。"""
+    project_map = getattr(mon, "project_map", None)
+    if not callable(project_map):
+        return {}
+    lock = getattr(mon, "lock", None)
+    try:
+        if lock is not None:
+            with lock:
+                pmap = project_map()
+        else:
+            pmap = project_map()
+    except Exception:
+        return {}
+    return cc_launch.normalized_project_map(pmap)
+
+
+def _project_root_cwd(mon, cwd, roots=None):
     """项目根目录：优先按看板的 project_map 归并；假对象或无归并时退回 util 规则。"""
     if not isinstance(cwd, str) or not cwd:
         return ""
     try:
-        root = cc_launch.project_root_cwd(mon, cwd)
+        root = cc_launch.project_root_cwd(mon, cwd, roots=roots)
     except (AttributeError, TypeError, ValueError, OSError):
         root = ""
     return root or util.project_root(cwd) or cwd
 
 
-def _project_cc_record(mon, cwd):
+def _project_cc_record(mon, cwd, roots=None):
     """项目默认 cc-switch 记录；属性缺失（旧调用/单测假对象）或读取失败时返回 None。"""
     project_cc = getattr(mon, "project_cc", None)
     if project_cc is None:
         return None
-    root = _project_root_cwd(mon, cwd)
+    root = _project_root_cwd(mon, cwd, roots=roots)
     if not root:
         return None
     try:
@@ -78,12 +95,12 @@ def _project_cc_record(mon, cwd):
     return record if isinstance(record, dict) else None
 
 
-def _effective_profile_name(mon, sid, cwd):
+def _effective_profile_name(mon, sid, cwd, roots=None):
     """会话覆盖 → 项目默认；不静默回退其他 profile（缺失时名字仍保留供投影标记）。"""
     if getattr(mon, "profiles", None) is None:
         return None
     try:
-        name = cc_launch.effective_profile(mon, sid, cwd)
+        name = cc_launch.effective_profile(mon, sid, cwd, roots=roots)
     except (AttributeError, TypeError, ValueError, OSError):
         return None
     return name if isinstance(name, str) and name else None
@@ -110,7 +127,7 @@ def _profile_default_effort(summary):
     return value if value in EFFORT_LEVELS else None
 
 
-def cc_projection(mon, sid, cwd):
+def cc_projection(mon, sid, cwd, roots=None):
     """列表/详情共用的 cc-switch 投影；不包含任何凭据或配置原文。"""
     profiles = getattr(mon, "profiles", None)
     selected_profile = None
@@ -121,8 +138,8 @@ def cc_projection(mon, sid, cwd):
             selected_profile = None
     if not isinstance(selected_profile, str):
         selected_profile = None
-    effective_profile = _effective_profile_name(mon, sid, cwd)
-    record = _project_cc_record(mon, cwd)
+    effective_profile = _effective_profile_name(mon, sid, cwd, roots=roots)
+    record = _project_cc_record(mon, cwd, roots=roots)
     project_profile = record.get("profile") if record else None
     project_model = record.get("model") if record else None
     if not isinstance(project_profile, str):
@@ -155,7 +172,8 @@ def _cc_switch_payload(mon, cwd=None):
         "project_default_effort": None,
     }
     if cwd:
-        record = _project_cc_record(mon, cwd)
+        roots = _project_roots(mon)
+        record = _project_cc_record(mon, cwd, roots=roots)
         project_profile = record.get("profile") if record else None
         project_model = record.get("model") if record else None
         if not isinstance(project_profile, str):
@@ -175,7 +193,7 @@ def _cc_switch_payload(mon, cwd=None):
     return payload
 
 
-def active_model(mon, sid, fallback=None, cwd=None):
+def active_model(mon, sid, fallback=None, cwd=None, roots=None):
     """当前实际生效/选用的模型：托管进程的 process_model 优先，
     其次会话覆盖、项目默认模型、生效 profile 默认模型，最后回退最近回复的模型。"""
     h = mon.hosted_by_sid.get(sid)
@@ -184,12 +202,12 @@ def active_model(mon, sid, fallback=None, cwd=None):
     selected = mon.preferences.get(sid)
     if selected is not None:
         return selected
-    record = _project_cc_record(mon, cwd)
+    record = _project_cc_record(mon, cwd, roots=roots)
     if record:
         model = record.get("model")
         if isinstance(model, str) and model:
             return model
-    profile = _effective_profile_name(mon, sid, cwd)
+    profile = _effective_profile_name(mon, sid, cwd, roots=roots)
     if profile:
         model = _profile_default_model(_profile_summary(mon, profile))
         if model:
@@ -197,18 +215,18 @@ def active_model(mon, sid, fallback=None, cwd=None):
     return fallback
 
 
-def default_model_value(mon, sid, detail, cwd=UNSET):
+def default_model_value(mon, sid, detail, cwd=UNSET, roots=None):
     """「默认」模型选择实际对应的模型，供界面在默认项括号中展示。"""
     selected = mon.preferences.get(sid)
     if cwd is UNSET:
         cwd = (detail or {}).get("cwd")
     if selected is None:
-        record = _project_cc_record(mon, cwd)
+        record = _project_cc_record(mon, cwd, roots=roots)
         if record:
             model = record.get("model")
             if isinstance(model, str) and model:
                 return model
-        profile = _effective_profile_name(mon, sid, cwd)
+        profile = _effective_profile_name(mon, sid, cwd, roots=roots)
         if profile:
             model = _profile_default_model(_profile_summary(mon, profile))
             if model:
@@ -226,12 +244,12 @@ def default_model_value(mon, sid, detail, cwd=UNSET):
     return None
 
 
-def default_effort_value(mon, sid, cwd=None):
+def default_effort_value(mon, sid, cwd=None, roots=None):
     """返回 (默认思考档位, 是否已知)；已从 CLI 得知 effort 为 null 时也算已知。"""
     selected = mon.efforts.get(sid)
     h = mon.hosted_by_sid.get(sid)
     if selected is None:
-        profile = _effective_profile_name(mon, sid, cwd)
+        profile = _effective_profile_name(mon, sid, cwd, roots=roots)
         if profile:
             effort = _profile_default_effort(_profile_summary(mon, profile))
             if effort:
@@ -734,6 +752,7 @@ def make_handler(mon, refresh_interval):
                     interrupted = {s.id: info for s in sessions
                                    if (info := mon.interrupted_info(s))}
                 cwd_by_id = {s.id: s.cwd for s in sessions}
+                roots = cc_launch.normalized_project_map(pmap)
                 for it in items:
                     it["project_secret_detected"] = it["project"] in detected
                     mon.with_metadata(it)
@@ -744,8 +763,9 @@ def make_handler(mon, refresh_interval):
                     it["hosted_rate_limit"] = (util.active_rate_limit(h.last_rate_limit)
                                                if it["hosted"] else None)
                     it["selected_model"] = mon.preferences.get(it["id"])
-                    it["active_model"] = active_model(mon, it["id"], it.get("model"), cwd)
-                    projection = cc_projection(mon, it["id"], cwd)
+                    it["active_model"] = active_model(mon, it["id"], it.get("model"), cwd,
+                                                      roots=roots)
+                    projection = cc_projection(mon, it["id"], cwd, roots=roots)
                     it.update({key: projection[key] for key in (
                         "selected_profile", "effective_profile", "effective_profile_missing",
                         "project_profile", "project_model")})
@@ -862,16 +882,18 @@ def make_handler(mon, refresh_interval):
                 if not s:
                     return self._json({"error": "not found"}, 404)
                 with mon.lock:
-                    d = s.detail(mon.stale_after, mon.project_of(s, mon.project_map()))
+                    pmap = mon.project_map()
+                    d = s.detail(mon.stale_after, mon.project_of(s, pmap))
+                roots = cc_launch.normalized_project_map(pmap)
                 mon.with_metadata(d)
                 d["selected_model"] = mon.preferences.get(sid)
-                d.update(cc_projection(mon, sid, s.cwd))
-                d["active_model"] = active_model(mon, sid, d.get("model"), s.cwd)
-                d["default_model"] = default_model_value(mon, sid, d, s.cwd)
+                d.update(cc_projection(mon, sid, s.cwd, roots=roots))
+                d["active_model"] = active_model(mon, sid, d.get("model"), s.cwd, roots=roots)
+                d["default_model"] = default_model_value(mon, sid, d, s.cwd, roots=roots)
                 merge_hosted_retry(mon, sid, d)
                 d["effort"] = mon.efforts.get(sid)
                 d["default_effort"], d["default_effort_known"] = \
-                    default_effort_value(mon, sid, s.cwd)
+                    default_effort_value(mon, sid, s.cwd, roots=roots)
                 d["interactions"] = mon.pending_interactions(sid)
                 d["interrupted"] = mon.interrupted_info(s)
                 d["subagent_session_ids"] = mon.subagent_ids(s)
@@ -1302,12 +1324,14 @@ def make_handler(mon, refresh_interval):
                             return self._json({"error": "token 必须是非空字符串"}, 400,
                                               headers=_NO_STORE)
                         base_url = body.get("base_url")
+                        keep_base_url = body.get("keep_base_url") is True
                         if base_url is None or base_url == "":
-                            base_url = "https://api.anthropic.com"
+                            base_url = "" if keep_base_url else "https://api.anthropic.com"
                         elif not isinstance(base_url, str):
                             return self._json({"error": "base_url 必须是字符串"}, 400,
                                               headers=_NO_STORE)
-                        mon.cc_switch.init(token, base_url, body.get("confirm") is True)
+                        mon.cc_switch.init(token, base_url, body.get("confirm") is True,
+                                           preserve_base_url=keep_base_url)
                         affected = mon.mark_affected_hosted(None)
                         payload = {**_cc_switch_payload(mon), "affected_hosted": affected}
                         return self._json(payload, headers=_NO_STORE)
@@ -1792,7 +1816,8 @@ def make_handler(mon, refresh_interval):
             if only:
                 with mon.lock:
                     s = mon.by_sid(only)
-                    detail = (s.detail(mon.stale_after, mon.project_of(s, mon.project_map()))
+                    pmap = mon.project_map()
+                    detail = (s.detail(mon.stale_after, mon.project_of(s, pmap))
                               if s else None)
                     # 没跑完的托管回合：断线重连后横幅靠这份快照对账
                     interrupted = mon.interrupted_info(s) if s else None
@@ -1803,11 +1828,14 @@ def make_handler(mon, refresh_interval):
                 stream_job, stream_text, stream_revision = _stream_snapshot(h)
                 if detail:
                     cwd = s.cwd if s else detail.get("cwd")
-                    detail.update(cc_projection(mon, only, cwd))
-                    detail["active_model"] = active_model(mon, only, detail.get("model"), cwd)
-                    detail["default_model"] = default_model_value(mon, only, detail, cwd)
+                    roots = cc_launch.normalized_project_map(pmap)
+                    detail.update(cc_projection(mon, only, cwd, roots=roots))
+                    detail["active_model"] = active_model(mon, only, detail.get("model"), cwd,
+                                                          roots=roots)
+                    detail["default_model"] = default_model_value(mon, only, detail, cwd,
+                                                                  roots=roots)
                     detail["default_effort"], detail["default_effort_known"] = \
-                        default_effort_value(mon, only, cwd)
+                        default_effort_value(mon, only, cwd, roots=roots)
                     merge_hosted_retry(mon, only, detail)
                     detail["interrupted"] = interrupted
                 data = {
@@ -1840,6 +1868,7 @@ def make_handler(mon, refresh_interval):
                     counts = Counter(i.session_id for i in mon.interactions.values()
                                      if i.state == "pending")
                 cwd_by_id = {s.id: s.cwd for s in unique}
+                roots = cc_launch.normalized_project_map(pmap)
                 for item in sessions:
                     item["project_secret_detected"] = item["project"] in detected
                     mon.with_metadata(item)
@@ -1851,8 +1880,9 @@ def make_handler(mon, refresh_interval):
                     item["hosted_id"] = h.hid if item["hosted"] else None
                     item["hosted_rate_limit"] = (util.active_rate_limit(h.last_rate_limit)
                                                  if item["hosted"] else None)
-                    item["active_model"] = active_model(mon, item["id"], item.get("model"), cwd)
-                    projection = cc_projection(mon, item["id"], cwd)
+                    item["active_model"] = active_model(mon, item["id"], item.get("model"), cwd,
+                                                         roots=roots)
+                    projection = cc_projection(mon, item["id"], cwd, roots=roots)
                     item.update({key: projection[key] for key in (
                         "selected_profile", "effective_profile", "effective_profile_missing",
                         "project_profile", "project_model")})

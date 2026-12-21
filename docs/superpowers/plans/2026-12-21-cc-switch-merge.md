@@ -594,3 +594,23 @@ git commit -m "docs: cc-switch 并入说明与计划回写" -- CLAUDE.md claude_
 - `templates/index.html` Jinja 实际渲染通过（仅保留原有一处 Jinja 表达式）。
 - 用本机现有 `~/.cc-switch` 的 7 个 profile 做只读对照：Python 生成的 env patch 与已安装
   cc-switch CLI `env --print` 的键集合、非凭据模型/effort 值一致（CLI 对非受管键脱敏所以值不同属预期）。
+
+### 审查后修复（2026-12-21）
+
+- `load_profile_bundle` 目录身份判断改为检查 `profiles` 子目录，内部调用统一传 `config_dir`，修复 profile 名为
+  `base`/`private` 时破坏所有 profile 加载的问题。
+- `CCSwitch.profile_summary` 增加基于 base/private/profile/manifest 文件状态（size/mtime_ns/ino）的缓存并在
+  `profile_save`/`profile_delete`/`base_save`/`init`/`sync` 后清空；`http_api` 投影循环与 `core` 解析改用
+  请求级 `roots`（`cc_launch.normalized_project_map`）和锁内的 `Monitor.project_root_for`/`project_roots`，
+  `Monitor.project_map` 改为按路径前缀查表，避免每会话重算与无锁读取。
+- `status` 增加 `private_exists`；前端对「已有 private 但未完成初始化」进入替换确认流程（`confirm: true`），
+  修改凭据时 Base URL 留空表示保持原地址（`keep_base_url: true`；`init(..., preserve_base_url=True)`），
+  避免静默重置为官方地址。
+- 会话页生效 profile 缺失时不再禁用配置下拉，仍可切回项目默认或其他 profile；补 `#profilewrap[hidden]`
+  的 CSS 规则；新建页切换 profile 后默认模型/effort 标签跟随 profile 摘要刷新。
+- `profile_delete` 在 manifest 缺失时拒绝删除（与 cc-switch 一致）；读写/删除路径检查直接父目录不是符号链接。
+- `available` 要求存在可用 profile；`launch_model` 在无解析结果/profile 默认模型时返回 `None`，保留
+  `--claude-args` 原有参数不做二次校验。
+- 新增/更新回归测试：profile 名 `base`/`private`、摘要缓存失效、半初始化与保持 URL、缺失 manifest 删除、
+  父目录符号链接、缺失 profile 下拉可操作、新建页默认标签、HTTP 半初始化保持 URL；项目根 `roots` 匹配。
+  验证：Python 865 tests OK；前端 `node --test tests/test_frontend_controls.js` 287 tests 全 PASS。

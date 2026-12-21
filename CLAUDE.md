@@ -449,6 +449,9 @@ uv run monitor.py --webhook http://localhost:3000/hook
   网页管理页 `/profiles`（header「配置」）覆盖初始化/修改凭据、profile 新建/编辑/删除、
   base.json 编辑、内置同步、设为全局与状态展示；凭据只写不读，编辑区用占位符
   `__CC_SWITCH_KEEP__` 表示保留原值，回填只在服务端完成，响应/日志/错误不含 secret 原值。
+  修改凭据时 Base URL 留空表示保持原地址（`keep_base_url` / `preserve_base_url`）；已有 `private.json`
+  但 base 未初始化时状态带 `private_exists`，网页仍走替换确认流程补齐初始化；缺失生效 profile 时会话页
+  配置下拉仍可切回项目默认或其他 profile；profile 摘要按文件状态缓存并在配置写入后失效。
   **解析优先级**：profile = 会话覆盖 → 项目默认 → 无；模型 = 会话覆盖 → 项目默认 →
   生效 profile 默认模型（patch 的 `model` 或 `ANTHROPIC_MODEL`）→ `--claude-args --model`；
   思考档位 = 会话覆盖 → profile `effortLevel` → `--claude-args --effort`。前几项通过

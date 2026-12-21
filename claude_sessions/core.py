@@ -469,17 +469,37 @@ class Monitor:
         cwds = {util.project_root(s.cwd) for s in self.sessions.values() if s.cwd}
         cwds |= {util.project_root(c) for c in extra if c}
         norm = {c: c.replace("\\", "/").rstrip("/").lower() for c in cwds}
+        by_norm = {}
+        for cwd, n in norm.items():
+            by_norm.setdefault(n, cwd)
 
         def root_of(cwd):
             n = norm[cwd]
-            best = None   # 最短祖先 = 根目录
-            for other, on in norm.items():
-                if on != n and n.startswith(on + "/"):
-                    if best is None or len(on) < len(norm[best]):
-                        best = other
-            return best or cwd
+            # 沿 "/" 从短到长检查祖先键（等价于原来的逐个比较取最短祖先）
+            idx = n.find("/")
+            while idx != -1:
+                match = by_norm.get(n[:idx])
+                if match is not None and match != cwd:
+                    return match
+                idx = n.find("/", idx + 1)
+            return cwd
 
         return {c: root_of(c) for c in cwds}
+
+    def project_root_for(self, cwd):
+        """在锁内取项目映射快照并解析 cwd 的项目根，避免无锁读取会话表。"""
+        if not cwd or not isinstance(cwd, str):
+            return ""
+        with self.lock:
+            pmap = self.project_map()
+        return cc_launch.project_root_from_roots(
+            cc_launch.normalized_project_map(pmap), cwd)
+
+    def project_roots(self):
+        """当前会话表的归一化项目根映射；请求循环与启动解析复用一次。"""
+        with self.lock:
+            pmap = self.project_map()
+        return cc_launch.normalized_project_map(pmap)
 
     def project_of(self, sess, pmap):
         return pmap.get(util.project_root(sess.cwd))
@@ -534,11 +554,11 @@ class Monitor:
         self.preferences.set(sid, model)
         return model
 
-    def _project_default_model(self, cwd):
+    def _project_default_model(self, cwd, roots=None):
         """项目默认模型（会话列表页设置）；不读 profile 默认（由启动 patch 决定）。"""
         if not cwd:
             return None
-        record = self.project_cc.get(cc_launch.project_root_cwd(self, cwd))
+        record = self.project_cc.get(cc_launch.project_root_cwd(self, cwd, roots=roots))
         if isinstance(record, dict):
             return record.get("model")
         return None
@@ -590,8 +610,10 @@ class Monitor:
         with self.lock:
             sess = self.by_sid(sid)
         cwd = (h.cwd if h and h.status != "exited" else None) or (sess.cwd if sess else None)
+        roots = self.project_roots() if cwd else {}
         # 生效模型：会话偏好（或显式值）→ 项目默认模型；profile 默认由启动 patch / 托管进程补
-        effective = selected if selected is not None else self._project_default_model(cwd)
+        effective = (selected if selected is not None
+                     else self._project_default_model(cwd, roots=roots))
         if h and ((expected_hosted_id is not UNSET and expected_hosted_id is not None)
                   or (h.status != "exited" and (h.alive() or h.control_failed or h.stopping))):
             try:
@@ -609,8 +631,9 @@ class Monitor:
                 self.preferences.set(sid, selected)
         except ValueError as e:
             return 500, {"error": str(e)}
-        effective = selected if selected is not None else self._project_default_model(sess.cwd)
-        profile = cc_launch.effective_profile(self, sid, sess.cwd)
+        effective = (selected if selected is not None
+                     else self._project_default_model(sess.cwd, roots=roots))
+        profile = cc_launch.effective_profile(self, sid, sess.cwd, roots=roots)
         job = self._new_job(sid, text, effective)
         with self.lock:
             queued = sid in self.busy
@@ -819,12 +842,13 @@ class Monitor:
                      explicit_profile=None, explicit_model=None):
         settings_path = None
         try:
+            roots = self.project_roots()
             launch_profile = cc_launch.effective_profile(
-                self, None, cwd,
+                self, None, cwd, roots=roots,
                 override=explicit_profile if explicit_profile is not None else UNSET)
             patch = cc_launch.profile_patch(self, launch_profile)
             resolved_model = (explicit_model if explicit_model is not None
-                              else cc_launch.effective_model(self, None, cwd))
+                              else cc_launch.effective_model(self, None, cwd, roots=roots))
             launch = cc_launch.launch_model(resolved_model, patch, self.claude_args)
             cmd = [self.claude_bin, "-p", "--output-format", "json"]
             if patch is not None:
@@ -1119,16 +1143,18 @@ class Monitor:
             session_override = None
         override = (requested_profile
                     if profile is not UNSET and requested_profile is not None else UNSET)
-        launch_profile = cc_launch.effective_profile(self, resume_id, cwd, override=override)
+        roots = self.project_roots()
+        launch_profile = cc_launch.effective_profile(
+            self, resume_id, cwd, override=override, roots=roots)
         try:
             patch = cc_launch.profile_patch(self, launch_profile)
         except SwitchError as e:
             return e.code, {"error": e.message}
         if resume_id:
-            resolved_model = cc_launch.effective_model(self, resume_id, cwd)
+            resolved_model = cc_launch.effective_model(self, resume_id, cwd, roots=roots)
         else:
             resolved_model = (selected if selected is not None
-                              else cc_launch.effective_model(self, None, cwd))
+                              else cc_launch.effective_model(self, None, cwd, roots=roots))
         launch_model = cc_launch.launch_model(resolved_model, patch, self.claude_args)
         profile_default_model = cc_launch.patch_default_model(patch)
         profile_effort = cc_launch.patch_effort(patch)
@@ -1384,11 +1410,12 @@ class Monitor:
             sess = self.by_sid(sid)
         cwd = ((sess.cwd if sess else None)
                or (getattr(h, "cwd", None) if h else None))
+        roots = self.project_roots()
         return 200, {
             "selected_profile": self.profiles.get(sid),
-            "effective_profile": cc_launch.effective_profile(self, sid, cwd),
+            "effective_profile": cc_launch.effective_profile(self, sid, cwd, roots=roots),
             "selected_model": self.preferences.get(sid),
-            "effective_model": cc_launch.effective_model(self, sid, cwd),
+            "effective_model": cc_launch.effective_model(self, sid, cwd, roots=roots),
             "needs_rehost": bool(h and getattr(h, "needs_rehost", False)),
         }
 
@@ -1396,7 +1423,8 @@ class Monitor:
         """设置项目默认 profile/模型；profile 变化时清空项目模型并失效相关托管。"""
         if not self.known_project_cwd(cwd):
             return 400, {"error": "目标目录不属于已监控项目"}
-        root = cc_launch.project_root_cwd(self, cwd)
+        roots = self.project_roots()
+        root = cc_launch.project_root_cwd(self, cwd, roots=roots)
         try:
             new_profile_arg = profile if profile is UNSET else self._validated_profile(profile)
             if model is not UNSET:
@@ -1420,7 +1448,7 @@ class Monitor:
                 continue
             if getattr(h, "selected_profile", None) is not None:
                 continue
-            if _norm_path(cc_launch.project_root_cwd(self, h.cwd)) == root_key:
+            if _norm_path(cc_launch.project_root_cwd(self, h.cwd, roots=roots)) == root_key:
                 affected.append(h)
         if profile_changed and any(
                 h.alive() and (h.current or h.pending or h.processing)

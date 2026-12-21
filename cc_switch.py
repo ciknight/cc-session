@@ -227,8 +227,16 @@ def _file_kind(file):
     return "other"
 
 
+def _checked_parent(file):
+    """确认直接父目录不是符号链接或特殊文件（不存在的父目录留给后续缺失判断）。"""
+    parent_kind = _file_kind(Path(file).parent)
+    if parent_kind is not None and parent_kind != "dir":
+        raise SwitchError(400, "cc-switch 配置路径不能是符号链接或非普通文件")
+
+
 def _read_json(file, missing_message="cc-switch 配置文件不存在"):
     file = Path(file)
+    _checked_parent(file)
     kind = _file_kind(file)
     if kind is None:
         raise SwitchError(404, missing_message)
@@ -302,9 +310,10 @@ def load_profile_bundle(profile_dir, name):
     if raw_kind is not None and raw_kind != "dir":
         raise SwitchError(400, "cc-switch 配置路径不能是符号链接或非普通文件")
     directory = raw_dir
-    # 兼容调用方传入 ~/.cc-switch（配置目录）或其 profiles 子目录
-    if raw_dir.name == "profiles" and not any(
-            (raw_dir / entry).exists() for entry in ("base.json", "private.json", "profiles")):
+    # 兼容调用方传入 ~/.cc-switch（配置目录）或其 profiles 子目录。
+    # 注意不能检查 base.json/private.json 是否存在：合法 profile 名也可以叫 base/private，
+    # 那会在 profiles 子目录里产生同名文件，导致目录身份误判。
+    if raw_dir.name == "profiles" and not (raw_dir / "profiles").is_dir():
         directory = raw_dir.parent
     try:
         kind = _file_kind(directory)
@@ -485,6 +494,7 @@ def _write_json(file, data):
 
 def _read_json_raw(file, missing_message="cc-switch 配置文件不存在"):
     file = Path(file)
+    _checked_parent(file)
     kind = _file_kind(file)
     if kind is None:
         raise SwitchError(404, missing_message)
@@ -505,6 +515,7 @@ def _read_json_raw(file, missing_message="cc-switch 配置文件不存在"):
 
 def _raw_digest(file):
     file = Path(file)
+    _checked_parent(file)
     kind = _file_kind(file)
     if kind is None:
         return None
@@ -721,6 +732,29 @@ class CCSwitch:
         self.profile_dir = self.config_dir / "profiles"
         self.settings_path = self.home / ".claude" / "settings.json"
         self.claude_dir = Path(claude_dir).expanduser().resolve()
+        self._summary_cache = {}
+        self._summary_lock = threading.Lock()
+
+    def _clear_summary_cache(self):
+        with self._summary_lock:
+            self._summary_cache.clear()
+
+    def _profile_cache_key(self, name):
+        """profile 摘要缓存键：base/private/profile/manifest 的文件状态；异常路径绕过缓存。"""
+        markers = []
+        for path in (self.config_dir / "base.json", self.config_dir / "private.json",
+                     self.profile_dir / f"{name}.json", self._manifest_path()):
+            try:
+                st = os.lstat(path)
+            except FileNotFoundError:
+                markers.append(("missing", str(path)))
+                continue
+            except OSError:
+                return None
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                return None
+            markers.append((st.st_size, st.st_mtime_ns, st.st_ino))
+        return (name, tuple(markers))
 
     @contextmanager
     def _with_lock(self):
@@ -887,21 +921,26 @@ class CCSwitch:
         env_ok, _ = self.env_available()
         default_claude = (self.home / ".claude").resolve()
         custom_claude = self.claude_dir != default_claude
-        available = (not custom_claude) and initialized
+        available = (not custom_claude) and initialized and bool(profiles)
         reasons = []
         if not initialized:
             reasons.append("cc-switch 尚未初始化")
         if custom_claude:
             reasons.append("cc-switch 使用默认 ~/.claude；当前 CLAUDE_CONFIG_DIR 不同，已禁用配置切换")
-        if initialized and not custom_claude and not profiles:
+        if initialized and not profiles:
             reasons.append("cc-switch 未找到可用的 profile")
         reason = "；".join(reasons) if reasons else None
+        try:
+            private_exists = _file_kind(self.config_dir / "private.json") is not None
+        except SwitchError:
+            private_exists = False
         private = self._read_private_optional()
         token_set = bool(private and private.get(TOKEN_KEY))
         raw_base = private.get(URL_KEY) if private else None
         base_url = safe_url(raw_base) if isinstance(raw_base, str) and raw_base else None
         return {
             "initialized": initialized,
+            "private_exists": private_exists,
             "profiles": profiles,
             "builtin_profiles": builtin,
             "env_available": env_ok,
@@ -1015,8 +1054,19 @@ class CCSwitch:
             name = validate_profile_name(name)
         except ValueError as exc:
             raise SwitchError(400, "profile 名称无效") from exc
-        summary = profile_summary(self.profile_dir, name)
+        key = self._profile_cache_key(name)
+        if key is not None:
+            with self._summary_lock:
+                cached = self._summary_cache.get(key)
+            if cached is not None:
+                return copy.deepcopy(cached)
+        summary = profile_summary(self.config_dir, name)
         summary["builtin"] = self._is_builtin(name)
+        if key is not None:
+            with self._summary_lock:
+                if len(self._summary_cache) >= 256:
+                    self._summary_cache.clear()
+                self._summary_cache[key] = copy.deepcopy(summary)
         return summary
 
     def profile_edit(self, name):
@@ -1025,6 +1075,9 @@ class CCSwitch:
         except ValueError as exc:
             raise SwitchError(400, "profile 名称无效") from exc
         path = self.profile_dir / f"{name}.json"
+        dir_kind = _file_kind(self.profile_dir)
+        if dir_kind is not None and dir_kind != "dir":
+            raise SwitchError(400, "cc-switch 配置路径不能是符号链接或非普通文件")
         kind = _file_kind(path)
         if kind is None:
             raise SwitchError(404, "cc-switch profile 不存在")
@@ -1084,6 +1137,7 @@ class CCSwitch:
             except ValueError as exc:
                 raise SwitchError(400, str(exc)) from exc
             _write_json(path, restored)
+            self._clear_summary_cache()
         return self.profile_edit(name)
 
     def profile_delete(self, name):
@@ -1092,11 +1146,21 @@ class CCSwitch:
         except ValueError as exc:
             raise SwitchError(400, "profile 名称无效") from exc
         with self._with_lock():
+            dir_kind = _file_kind(self.profile_dir)
+            if dir_kind is None:
+                raise SwitchError(404, "cc-switch profile 不存在")
+            if dir_kind != "dir":
+                raise SwitchError(400, "cc-switch 配置路径不能是符号链接或非普通文件")
             path = self.profile_dir / f"{name}.json"
             kind = _file_kind(path)
             if kind is None:
                 raise SwitchError(404, "cc-switch profile 不存在")
             if kind != "file":
+                raise SwitchError(400, "cc-switch 配置路径不能是符号链接或非普通文件")
+            manifest_kind = _file_kind(self._manifest_path())
+            if manifest_kind is None:
+                raise SwitchError(400, "缺少 profile 清单，请先同步内置后再删除 profile")
+            if manifest_kind != "file":
                 raise SwitchError(400, "cc-switch 配置路径不能是符号链接或非普通文件")
             if self._is_builtin(name):
                 raise SwitchError(400, "内置 profile 不能删除")
@@ -1106,6 +1170,7 @@ class CCSwitch:
                 raise SwitchError(404, "cc-switch profile 不存在") from exc
             except OSError as exc:
                 raise SwitchError(500, "删除 profile 失败") from exc
+            self._clear_summary_cache()
 
     def base_get(self):
         path = self.config_dir / "base.json"
@@ -1140,6 +1205,7 @@ class CCSwitch:
                 raise SwitchError(400, str(exc)) from exc
             _backup(self.config_dir, path)
             _write_json(path, restored)
+            self._clear_summary_cache()
             return {"revision": _raw_digest(path) or _ABSENT}
 
     def _read_bundled_base(self):
@@ -1198,6 +1264,7 @@ class CCSwitch:
             managed[name] = digest
         _write_json(self._manifest_path(),
                     {"version": 2, "profiles": managed})
+        self._clear_summary_cache()
         return {"synced": list(managed.keys()), "preserved": preserved,
                 "changed": changed}
 
@@ -1205,7 +1272,11 @@ class CCSwitch:
         with self._with_lock():
             return self._sync_locked()
 
-    def init(self, token, base_url, confirm=False):
+    def init(self, token, base_url, confirm=False, preserve_base_url=False):
+        if preserve_base_url and (base_url is None or base_url == ""):
+            old = self._read_private_optional()
+            if old and isinstance(old.get(URL_KEY), str) and old.get(URL_KEY):
+                base_url = old[URL_KEY]
         if base_url is None or base_url == "":
             base_url = "https://api.anthropic.com"
         private = {TOKEN_KEY: token, URL_KEY: base_url}
@@ -1233,6 +1304,7 @@ class CCSwitch:
             if private_kind is not None:
                 _backup(self.config_dir, private_path)
             _write_json(private_path, private)
+            self._clear_summary_cache()
         return result["synced"]
 
     def _check_git_target(self, target):
@@ -1348,7 +1420,7 @@ class CCSwitch:
         if not global_status["available"]:
             raise SwitchError(400, global_status["reason"] or "cc-switch 全局配置不可用")
         with self._with_lock():
-            _merged, patch = load_profile_bundle(self.profile_dir, profile)
+            _merged, patch = load_profile_bundle(self.config_dir, profile)
             backed_up, backup_path, retained = self._apply_profile_locked(
                 profile, patch, self.settings_path, record_state=True, local=False)
             result = self.status()
@@ -1372,7 +1444,7 @@ class CCSwitch:
             raise SwitchError(400, global_status["reason"] or "cc-switch 配置不可用")
         project, target = self._target(cwd)
         with self.operation(str(project)), self._with_lock():
-            _merged, patch = load_profile_bundle(self.profile_dir, profile)
+            _merged, patch = load_profile_bundle(self.config_dir, profile)
             if revision != self._revision(target):
                 raise SwitchError(409, "目标配置已变化，请刷新后重新确认")
             self._check_git_target(target)
@@ -1399,7 +1471,7 @@ class CCSwitch:
         if kind != "file":
             raise SwitchError(400, f"cc-switch profile 不存在或不可用：{name}")
         try:
-            _merged, patch = load_profile_bundle(self.profile_dir, name)
+            _merged, patch = load_profile_bundle(self.config_dir, name)
         except SwitchError as exc:
             if exc.code == 404 or "不存在或不可用" in exc.message:
                 raise SwitchError(400, f"cc-switch profile 不存在或不可用：{name}") from exc
