@@ -996,7 +996,7 @@ class ExecutionTests(unittest.TestCase):
             seen["content"] = json.loads(Path(settings).read_text(encoding="utf-8"))
             return completed
 
-        with patch.object(cc, "load_env_settings", create=True, return_value=patch_data), \
+        with patch.object(cc, "load_env_settings", return_value=patch_data), \
                 patch.object(core.subprocess, "run", side_effect=run):
             code, response = self.mon.send_message("existing", "hello")
             self.assertEqual(code, 202)
@@ -1022,7 +1022,7 @@ class ExecutionTests(unittest.TestCase):
             seen["settings_path"] = cmd[cmd.index("--settings") + 1]
             raise subprocess.TimeoutExpired(cmd, 5)
 
-        with patch.object(cc, "load_env_settings", create=True, return_value={
+        with patch.object(cc, "load_env_settings", return_value={
                 "env": {"ANTHROPIC_AUTH_TOKEN": token}}), \
                 patch.object(core.subprocess, "run", side_effect=timeout_run):
             code, response = self.mon.send_message("existing", "hello")
@@ -1039,7 +1039,7 @@ class ExecutionTests(unittest.TestCase):
             seen["settings_path"] = cmd[cmd.index("--settings") + 1]
             raise FileNotFoundError()
 
-        with patch.object(cc, "load_env_settings", create=True, return_value={
+        with patch.object(cc, "load_env_settings", return_value={
                 "env": {"ANTHROPIC_AUTH_TOKEN": token}}), \
                 patch.object(core.subprocess, "run", side_effect=missing_run):
             code, response = self.mon.send_message("existing", "hello")
@@ -1053,7 +1053,7 @@ class ExecutionTests(unittest.TestCase):
         cc, _ = self._use_temp_cc_switch(("glm",))
         self.mon.project_cc.set(str(self.root), profile="glm")
         error = SwitchError(400, "cc-switch profile 不存在或不可用：glm")
-        with patch.object(cc, "load_env_settings", create=True, side_effect=error), \
+        with patch.object(cc, "load_env_settings", side_effect=error), \
                 patch.object(core.subprocess, "run") as run:
             code, response = self.mon.send_message("existing", "hello")
             self.assertEqual(code, 202)
@@ -1076,7 +1076,7 @@ class ExecutionTests(unittest.TestCase):
             seen.append((cmd, path, json.loads(Path(path).read_text(encoding="utf-8"))))
             return subprocess.CompletedProcess(cmd, 0, json.dumps(result), "")
 
-        with patch.object(cc, "load_env_settings", create=True, return_value=patch_data), \
+        with patch.object(cc, "load_env_settings", return_value=patch_data), \
                 patch.object(core.subprocess, "run", side_effect=run):
             code, response = self.mon.new_session(str(self.root), "new", profile="glm")
             self.assertEqual(code, 202)
@@ -1098,7 +1098,7 @@ class ExecutionTests(unittest.TestCase):
         self.mon.profiles.set("new-sid", None)
         self.mon.project_cc.set(str(self.root), profile="glm")
         result["session_id"] = "new-sid-2"
-        with patch.object(cc, "load_env_settings", create=True, return_value=patch_data), \
+        with patch.object(cc, "load_env_settings", return_value=patch_data), \
                 patch.object(core.subprocess, "run", side_effect=run):
             code, response = self.mon.new_session(str(self.root), "new2", profile=None)
             self.assertEqual(code, 202)
@@ -1128,7 +1128,7 @@ class ExecutionTests(unittest.TestCase):
                 job["status"] = "done"
                 job["finished_at"] = monitor.now_ts()
 
-        with patch.object(cc, "load_env_settings", create=True, return_value={"env": {"X": "1"}}), \
+        with patch.object(cc, "load_env_settings", return_value={"env": {"X": "1"}}), \
                 patch.object(monitor.Monitor, "_exec", fake_exec):
             code, first = self.mon.send_message("existing", "first", model="opus")
             self.assertEqual(code, 202)
@@ -1191,7 +1191,7 @@ class ExecutionTests(unittest.TestCase):
         patch_data = {"env": {"ANTHROPIC_MODEL": "m-glm",
                               "ANTHROPIC_AUTH_TOKEN": "hosted-secret"},
                       "effortLevel": "high"}
-        with patch.object(cc, "load_env_settings", create=True, return_value=patch_data):
+        with patch.object(cc, "load_env_settings", return_value=patch_data):
             code, response, captured, host = self._start_host_with_capture(profile="glm")
         self.assertEqual(code, 202)
         entry = captured[0]
@@ -1217,7 +1217,7 @@ class ExecutionTests(unittest.TestCase):
             host.proc.wait(timeout=5)
 
         # 进程退出（_read_out 收尾）同样删除临时 settings
-        with patch.object(cc, "load_env_settings", create=True, return_value=patch_data):
+        with patch.object(cc, "load_env_settings", return_value=patch_data):
             code, response, captured2, host2 = self._start_host_with_capture(
                 resume_id="existing", profile="glm")
         self.assertEqual(code, 202)
@@ -1231,7 +1231,7 @@ class ExecutionTests(unittest.TestCase):
         # Popen 失败时也要清理临时 settings
         env_dir = config.CLAUDE_DIR / "claude-sessions" / "cc-switch-env"
         before = set(env_dir.iterdir()) if env_dir.exists() else set()
-        with patch.object(cc, "load_env_settings", create=True, return_value=patch_data), \
+        with patch.object(cc, "load_env_settings", return_value=patch_data), \
                 patch.object(hosted.subprocess, "Popen", side_effect=OSError("boom")):
             code, response = self.mon.host_session(
                 str(self.root), None, "hi", profile="glm")
@@ -1246,7 +1246,7 @@ class ExecutionTests(unittest.TestCase):
         patch_data = {"env": {"ANTHROPIC_MODEL": "m-glm",
                               "ANTHROPIC_AUTH_TOKEN": "tok"},
                       "effortLevel": "high"}
-        with patch.object(cc, "load_env_settings", create=True, return_value=patch_data):
+        with patch.object(cc, "load_env_settings", return_value=patch_data):
             code, response, captured, host = self._start_host_with_capture(
                 profile="glm")
         self.assertEqual(code, 202)
@@ -1288,7 +1288,7 @@ class ExecutionTests(unittest.TestCase):
         cc, _ = self._use_temp_cc_switch(("glm",))
         self.mon.claude_args = ["--model", "arg-model", "--effort", "max"]
         self.mon.profiles.set("existing", "glm")
-        with patch.object(cc, "load_env_settings", create=True, return_value={
+        with patch.object(cc, "load_env_settings", return_value={
                 "model": "m-glm", "effortLevel": "high"}):
             code, response, captured, h2 = self._start_host_with_capture(
                 resume_id="existing")
@@ -1438,7 +1438,7 @@ class ExecutionTests(unittest.TestCase):
 
     def test_hosted_new_session_explicit_profile_binds_after_init(self):
         cc, _ = self._use_temp_cc_switch(("glm", "other"))
-        with patch.object(cc, "load_env_settings", create=True, return_value={"env": {"X": "1"}}):
+        with patch.object(cc, "load_env_settings", return_value={"env": {"X": "1"}}):
             code, response, captured, host = self._start_host_with_capture(
                 profile="glm")
         self.assertEqual(code, 202)
@@ -1454,7 +1454,7 @@ class ExecutionTests(unittest.TestCase):
         self.mon.profiles.set("fake-session", None)
         self.mon.hosted_by_sid.pop("fake-session", None)
         self.mon.project_cc.set(str(self.root), profile="other")
-        with patch.object(cc, "load_env_settings", create=True, return_value={"env": {"Y": "2"}}):
+        with patch.object(cc, "load_env_settings", return_value={"env": {"Y": "2"}}):
             code, response, captured, host2 = self._start_host_with_capture(
                 profile=None)
         self.assertEqual(code, 202)
@@ -1468,7 +1468,7 @@ class ExecutionTests(unittest.TestCase):
     def test_host_resume_explicit_profile_saves_override_and_clears_model(self):
         cc, _ = self._use_temp_cc_switch(("glm",))
         self.mon.preferences.set("existing", "old-model")
-        with patch.object(cc, "load_env_settings", create=True, return_value={"env": {"X": "1"}}):
+        with patch.object(cc, "load_env_settings", return_value={"env": {"X": "1"}}):
             code, response, captured, host = self._start_host_with_capture(
                 resume_id="existing", profile="glm")
         self.assertEqual(code, 202)
