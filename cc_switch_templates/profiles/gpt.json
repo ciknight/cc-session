@@ -1,0 +1,15 @@
+{
+  "env": {
+    "ANTHROPIC_MODEL": "gpt-6.2-sol[1m]",
+    "ANTHROPIC_DEFAULT_FABLE_MODEL": "gpt-6.3-astra[1m]",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "gpt-6.2-sol[1m]",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "gpt-6.1-terra",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "gpt-6-luna",
+    "ANTHROPIC_SMALL_FAST_MODEL": "gpt-6-luna",
+    "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "1000000",
+    "CLAUDE_CODE_MODEL_CAPABILITIES": "gpt-6.2-sol=fast_mode;gpt-6.1-sol=fast_mode;gpt-6.3-astra=fast_mode",
+    "CLAUDE_CODE_SKIP_FAST_MODE_NETWORK_ERRORS": "true",
+    "API_TIMEOUT_MS": "3000000"
+  },
+  "effortLevel": "high"
+}

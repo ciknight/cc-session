@@ -1,16 +1,22 @@
-"""对已安装 cc-switch CLI 的受限调用，仅向调用方暴露安全摘要。"""
+"""cc-switch 兼容的 Python 实现：合并/校验/脱敏纯逻辑与文件操作。"""
+import copy
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import threading
 import time
+import uuid
+from contextlib import contextmanager
 from pathlib import Path
+from urllib.parse import urlsplit
 
-from session_preferences import validate_model
+from session_preferences import EFFORT_LEVELS, validate_model, validate_profile_name
 
 
 class SwitchError(Exception):
@@ -22,8 +28,401 @@ class SwitchError(Exception):
 
 _LOCKS = {}
 _LOCKS_GUARD = threading.Lock()
+_LOCKS_STATE = threading.local()
+_PROCESS_LOCK = threading.RLock()
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _ABSENT = "absent"
+
+TEMPLATES_DIR = Path(__file__).resolve().parent / "cc_switch_templates"
+BUNDLED_PROFILES_DIR = TEMPLATES_DIR / "profiles"
+BUNDLED_BASE = TEMPLATES_DIR / "base.json"
+
+TOKEN_KEY = "ANTHROPIC_AUTH_TOKEN"
+URL_KEY = "ANTHROPIC_BASE_URL"
+META_KEYS = frozenset({"_ccSwitchProfile", "_ccSwitchManaged"})
+UNSAFE_KEYS = frozenset({"__proto__", "prototype", "constructor"})
+MANAGED_KEYS = frozenset({
+    TOKEN_KEY, URL_KEY, "ANTHROPIC_MODEL", "ANTHROPIC_SMALL_FAST_MODEL",
+    "CLAUDE_CODE_SUBAGENT_MODEL", "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+    "API_TIMEOUT_MS", "CLAUDE_CODE_EFFORT_LEVEL",
+})
+_MANAGED_KEY_RE = re.compile(
+    r"ANTHROPIC_DEFAULT_[A-Z0-9_]+_MODEL(?:_NAME|_DESCRIPTION|_SUPPORTED_CAPABILITIES)?")
+KEEP_SECRET = "__CC_SWITCH_KEEP__"
+_SECRET_KEY_RE = re.compile(r"TOKEN|KEY|SECRET|PASSWORD", re.IGNORECASE)
+_MANIFEST_HASH_RE = re.compile(r"[a-f0-9]{64}")
+
+
+def managed_key(key):
+    return isinstance(key, str) and (
+        key in MANAGED_KEYS or _MANAGED_KEY_RE.fullmatch(key) is not None)
+
+
+def endpoint(value):
+    """校验 HTTP(S) 端点并去掉一个尾部斜杠（与 cc-switch endpoint 一致）。"""
+    message = "ANTHROPIC_BASE_URL 必须为不含用户信息或片段的 HTTP(S) URL"
+    if not isinstance(value, str) or not value or re.search(r"[\s\0]", value):
+        raise ValueError(message)
+    try:
+        parts = urlsplit(value)
+        parts.port
+    except ValueError:
+        raise ValueError(message) from None
+    if (parts.scheme.lower() not in ("http", "https") or not parts.netloc
+            or not parts.hostname or parts.username is not None
+            or parts.password is not None or "@" in parts.netloc
+            or parts.fragment or "#" in value):
+        raise ValueError(message)
+    return value[:-1] if value.endswith("/") else value
+
+
+def validate_private(data):
+    if not isinstance(data, dict):
+        raise ValueError("cc-switch 凭据必须为 JSON 对象")
+    token = data.get(TOKEN_KEY)
+    if (not isinstance(token, str) or not token.strip()
+            or re.search(r"[\r\n\0]", token)):
+        raise ValueError("ANTHROPIC_AUTH_TOKEN 必须为非空且不含换行或 NUL 的字符串")
+    endpoint(data.get(URL_KEY))
+    return data
+
+
+def validate_settings(data, source=""):
+    """校验 settings 对象；任何错误信息都不包含配置内容。"""
+    if not isinstance(data, dict):
+        raise ValueError("配置必须为 JSON 对象")
+    if "model" in data:
+        model = data["model"]
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError("配置中的 model 必须为非空字符串")
+    if "env" in data:
+        env = data["env"]
+        if not isinstance(env, dict):
+            raise ValueError("配置中的 env 必须为对象")
+        for key, value in env.items():
+            if not isinstance(key, str) or not key or "=" in key or "\0" in key:
+                raise ValueError("配置中的 env 键无效：必须为非空且不含 = 或 NUL 的字符串")
+            if not isinstance(value, str):
+                raise ValueError("配置中的 env 值必须为字符串")
+            if "\0" in value:
+                raise ValueError("配置中的 env 值不能包含 NUL 字符")
+    return data
+
+
+def _js_number_text(value):
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return None
+        if value.is_integer():
+            return str(int(value))
+        return repr(value)
+    return None
+
+
+def normalize_settings_env(data):
+    """读取文件时把非凭据、非保留键的 bool/有限数字 env 值转为字符串。"""
+    if not isinstance(data, dict) or not isinstance(data.get("env"), dict):
+        return data
+    normalized = {}
+    for key, value in data["env"].items():
+        if (isinstance(key, str) and key not in (TOKEN_KEY, URL_KEY)
+                and key not in UNSAFE_KEYS):
+            if isinstance(value, bool):
+                normalized[key] = "true" if value else "false"
+                continue
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                text = _js_number_text(value)
+                if text is not None:
+                    normalized[key] = text
+                    continue
+        normalized[key] = value
+    result = dict(data)
+    result["env"] = normalized
+    return result
+
+
+def _check_unsafe(value):
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key in UNSAFE_KEYS:
+                raise ValueError("配置包含不安全的键")
+            _check_unsafe(item)
+    elif isinstance(value, list):
+        for item in value:
+            _check_unsafe(item)
+
+
+def deep_merge(base, override):
+    if not isinstance(base, dict):
+        base = {}
+    if not isinstance(override, dict):
+        raise ValueError("配置必须为对象")
+    _check_unsafe(base)
+    _check_unsafe(override)
+    result = copy.deepcopy(base)
+    for key, value in override.items():
+        if isinstance(value, dict):
+            existing = result.get(key)
+            result[key] = deep_merge(existing if isinstance(existing, dict) else {}, value)
+        else:
+            result[key] = copy.deepcopy(value)
+    return result
+
+
+def build_settings(base, profile, priv):
+    validate_settings(base, "base.json")
+    validate_settings(profile, "profile")
+    validate_private(priv)
+    # 地址变化必须在同一层显式提供配套凭据，不能借用另一端点的密钥。
+    auth = {URL_KEY: priv[URL_KEY], TOKEN_KEY: priv[TOKEN_KEY]}
+    for layer in (base, profile):
+        env = layer.get("env") if isinstance(layer.get("env"), dict) else {}
+        if (URL_KEY in env and endpoint(env[URL_KEY]) != endpoint(auth[URL_KEY])
+                and TOKEN_KEY not in env):
+            raise ValueError(
+                "修改 ANTHROPIC_BASE_URL 时必须在同一配置中显式提供 ANTHROPIC_AUTH_TOKEN")
+        for key in (TOKEN_KEY, URL_KEY):
+            if key in env:
+                auth[key] = env[key]
+        validate_private(auth)
+    merged = deep_merge(base, profile)
+    merged_env = merged.get("env") if isinstance(merged.get("env"), dict) else {}
+    env = dict(merged_env)
+    env.update(auth)
+    result = dict(merged)
+    result["env"] = env
+    return result
+
+
+def model_settings(merged, profile):
+    if not isinstance(merged, dict) or not isinstance(profile, dict):
+        raise ValueError("配置必须为对象")
+    declared = profile.get("env") if isinstance(profile.get("env"), dict) else {}
+    merged_env = merged.get("env") if isinstance(merged.get("env"), dict) else {}
+    env = {key: copy.deepcopy(value) for key, value in merged_env.items()
+           if managed_key(key) or key in declared}
+    extras = {}
+    for key, value in profile.items():
+        if key not in ("env", "model") and key not in META_KEYS:
+            extras[key] = copy.deepcopy(value)
+    base = {"env": env}
+    if merged.get("model"):
+        base["model"] = merged["model"]
+    return deep_merge(base, extras)
+
+
+def _file_kind(file):
+    try:
+        info = os.lstat(file)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise SwitchError(500, "cc-switch 配置路径无法访问") from exc
+    if stat.S_ISLNK(info.st_mode):
+        return "link"
+    if stat.S_ISREG(info.st_mode):
+        return "file"
+    if stat.S_ISDIR(info.st_mode):
+        return "dir"
+    return "other"
+
+
+def _read_json(file, missing_message="cc-switch 配置文件不存在"):
+    file = Path(file)
+    kind = _file_kind(file)
+    if kind is None:
+        raise SwitchError(404, missing_message)
+    if kind != "file":
+        raise SwitchError(400, "cc-switch 配置路径不能是符号链接或非普通文件")
+    try:
+        raw = file.read_bytes()
+    except OSError as exc:
+        raise SwitchError(500, "cc-switch 配置文件无法读取") from exc
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise SwitchError(500, "cc-switch 配置无法解析") from exc
+    try:
+        return json.loads(
+            text, parse_constant=lambda value: (_ for _ in ()).throw(ValueError()))
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise SwitchError(500, "cc-switch 配置无法解析") from exc
+
+
+def _read_settings_file(file, missing_message="cc-switch 配置文件不存在"):
+    data = _read_json(file, missing_message)
+    try:
+        data = normalize_settings_env(data)
+        validate_settings(data)
+    except ValueError as exc:
+        raise SwitchError(400, str(exc)) from exc
+    return data
+
+
+def list_profiles(profile_dir):
+    directory = Path(profile_dir)
+    try:
+        kind = _file_kind(directory)
+    except SwitchError:
+        return []
+    if kind != "dir":
+        return []
+    try:
+        entries = list(os.scandir(directory))
+    except OSError:
+        return []
+    names = []
+    for entry in entries:
+        if not entry.name.endswith(".json"):
+            continue
+        try:
+            if not entry.is_file(follow_symlinks=False):
+                continue
+        except OSError:
+            continue
+        stem = entry.name[:-5]
+        try:
+            validate_profile_name(stem)
+        except ValueError:
+            continue
+        names.append(stem)
+    return sorted(names)
+
+
+def load_profile_bundle(profile_dir, name):
+    try:
+        validate_profile_name(name)
+    except ValueError as exc:
+        raise SwitchError(400, str(exc)) from exc
+    directory = Path(profile_dir)
+    try:
+        kind = _file_kind(directory)
+    except SwitchError:
+        kind = None
+    if kind is None:
+        raise SwitchError(400, "cc-switch 未初始化")
+    if kind != "dir":
+        raise SwitchError(400, "cc-switch 配置路径不能是符号链接或非普通文件")
+    base_path = directory / "base.json"
+    private_path = directory / "private.json"
+    for file in (base_path, private_path):
+        try:
+            file_kind = _file_kind(file)
+        except SwitchError:
+            file_kind = None
+        if file_kind is None:
+            raise SwitchError(400, "cc-switch 未初始化")
+        if file_kind != "file":
+            raise SwitchError(400, "cc-switch 配置路径不能是符号链接或非普通文件")
+    profiles_dir = directory / "profiles"
+    try:
+        profiles_kind = _file_kind(profiles_dir)
+    except SwitchError:
+        profiles_kind = None
+    if profiles_kind is None:
+        raise SwitchError(400, f"cc-switch profile 不存在或不可用：{name}")
+    if profiles_kind != "dir":
+        raise SwitchError(400, "cc-switch 配置路径不能是符号链接或非普通文件")
+    profile_path = profiles_dir / f"{name}.json"
+    try:
+        profile_kind = _file_kind(profile_path)
+    except SwitchError:
+        profile_kind = None
+    if profile_kind is None:
+        raise SwitchError(400, f"cc-switch profile 不存在或不可用：{name}")
+    if profile_kind != "file":
+        raise SwitchError(400, "cc-switch 配置路径不能是符号链接或非普通文件")
+    base = _read_settings_file(base_path)
+    profile = _read_settings_file(profile_path)
+    priv = _read_json(private_path)
+    try:
+        validate_private(priv)
+    except ValueError as exc:
+        raise SwitchError(400, str(exc)) from exc
+    try:
+        merged = build_settings(base, profile, priv)
+        patch = model_settings(merged, profile)
+    except ValueError as exc:
+        raise SwitchError(400, str(exc)) from exc
+    return merged, patch
+
+
+def model_options_from_env(env):
+    if not isinstance(env, dict):
+        return []
+    options = []
+    for family in ("Opus", "Sonnet", "Haiku", "Fable"):
+        key = f"{family.upper()}_MODEL"
+        model = env.get(key) if key in env else env.get(f"ANTHROPIC_DEFAULT_{key}")
+        try:
+            model = validate_model(model)
+        except ValueError:
+            continue
+        if model is not None:
+            options.append({"name": f"{family}: {model}", "model": model})
+    return options
+
+
+def profile_summary(profile_dir, name):
+    merged, patch = load_profile_bundle(profile_dir, name)
+    env = patch.get("env") if isinstance(patch.get("env"), dict) else {}
+    default_model = None
+    for candidate in (patch.get("model"), env.get("ANTHROPIC_MODEL")):
+        if candidate is None:
+            continue
+        try:
+            default_model = validate_model(candidate)
+        except ValueError:
+            continue
+        if default_model is not None:
+            break
+    effort = patch.get("effortLevel")
+    default_effort = effort if isinstance(effort, str) and effort in EFFORT_LEVELS else None
+    return {"name": name, "model_options": model_options_from_env(env),
+            "default_model": default_model, "default_effort": default_effort}
+
+
+def safe_url(value):
+    if not isinstance(value, str) or not value or re.search(r"[\s\0]", value):
+        return "***"
+    try:
+        parts = urlsplit(value)
+        if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
+            return "***"
+        port = parts.port
+    except ValueError:
+        return "***"
+    host = parts.hostname
+    if ":" in host:
+        host = f"[{host}]"
+    origin = f"{parts.scheme.lower()}://{host}"
+    if port is not None:
+        origin += f":{port}"
+    return origin + ("" if parts.path in ("", "/") else "/…")
+
+
+def redact_settings_content(data):
+    result = copy.deepcopy(data)
+    if isinstance(result, dict) and isinstance(result.get("env"), dict):
+        for key in list(result["env"]):
+            if isinstance(key, str) and (key == URL_KEY or _SECRET_KEY_RE.search(key)):
+                result["env"][key] = KEEP_SECRET
+    return result
+
+
+def restore_secret_placeholders(new, old_original):
+    result = copy.deepcopy(new)
+    if not isinstance(result, dict) or not isinstance(result.get("env"), dict):
+        return result
+    old_env = old_original.get("env") if isinstance(old_original, dict) else None
+    for key, value in result["env"].items():
+        if value == KEEP_SECRET:
+            if not isinstance(old_env, dict) or key not in old_env:
+                raise SwitchError(400, "占位符没有可保留的原值")
+            result["env"][key] = old_env[key]
+    return result
 
 
 def _log_failure(stage, *, returncode=None, error=None, stderr=None):
@@ -58,12 +457,15 @@ def _log_failure(stage, *, returncode=None, error=None, stderr=None):
 
 
 class CCSwitch:
-    def __init__(self, claude_dir, home=None, command="cc-switch", timeout=30):
+    def __init__(self, claude_dir, home=None):
+        self.home = Path(home or Path.home()).resolve()
+        self.config_dir = self.home / ".cc-switch"
+        self.profile_dir = self.config_dir / "profiles"
+        self.settings_path = self.home / ".claude" / "settings.json"
         self.claude_dir = Path(claude_dir).expanduser().resolve()
-        self.home = Path(home or Path.home()).expanduser().resolve()
-        self.profile_dir = self.home / ".cc-switch" / "profiles"
-        self.command = command
-        self.timeout = timeout
+        # 旧 CLI 逻辑在 Task 3 删除前继续可用
+        self.command = "cc-switch"
+        self.timeout = 30
 
     def _target(self, cwd):
         if not isinstance(cwd, str) or not cwd:

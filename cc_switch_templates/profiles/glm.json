@@ -1,0 +1,12 @@
+{
+  "env": {
+    "ANTHROPIC_MODEL": "glm-5.4[1m]",
+    "ANTHROPIC_DEFAULT_FABLE_MODEL": "glm-5.4[1m]",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "glm-5.4[1m]",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "glm-5.3",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "glm-5.3-flash",
+    "ANTHROPIC_SMALL_FAST_MODEL": "glm-5.3-flash",
+    "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "1000000"
+  },
+  "effortLevel": "high"
+}
