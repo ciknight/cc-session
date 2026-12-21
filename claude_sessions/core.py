@@ -58,6 +58,13 @@ def _mask_value(value):
     return mask_text(value) if isinstance(value, str) else value
 
 
+def _norm_path(value):
+    try:
+        return os.path.normcase(os.path.normpath(str(value)))
+    except (TypeError, ValueError):
+        return str(value)
+
+
 # 续跑没跑完的托管回合时发给命令行的提示（原文见设计文档）
 RESUME_PROMPT = ("上一轮在服务重启时被打断，没有跑完。你当时启动的命令或操作可能已经完成，"
                  "也可能还在运行：先核对当前状态（文件、进程、命令输出），再从中断处继续；"
@@ -656,7 +663,10 @@ class Monitor:
                 else:
                     cmd += model_args(self.claude_args, selected_model)
                 util.safe_log(f"[msg] job {job['id']} 会话 {sess.id} 开始")
-                self._exec(job, cmd, sess.cwd, text, settings_path=settings_path)
+                if settings_path is not None:
+                    self._exec(job, cmd, sess.cwd, text, settings_path=settings_path)
+                else:
+                    self._exec(job, cmd, sess.cwd, text)
             except SwitchError as exc:
                 cc_launch.remove_temp_settings(settings_path)
                 with self.lock:
@@ -825,7 +835,10 @@ class Monitor:
             else:
                 cmd += model_args(self.claude_args, launch)
             util.safe_log(f"[msg] job {job['id']} 新会话 (cwd={cwd}) 开始")
-            self._exec(job, cmd, cwd, text, settings_path=settings_path)
+            if settings_path is not None:
+                self._exec(job, cmd, cwd, text, settings_path=settings_path)
+            else:
+                self._exec(job, cmd, cwd, text)
             sid = job.get("result_session_id")
             if sid:
                 if explicit_model is not None:
@@ -1048,6 +1061,12 @@ class Monitor:
                                      else None if model is UNSET else model)
         except ValueError as e:
             return 400, {"error": str(e)}
+        requested_profile = None
+        if profile is not UNSET:
+            try:
+                requested_profile = self._validated_profile(profile)
+            except ValueError as e:
+                return 400, {"error": str(e)}
         if effort is not UNSET:
             try:
                 selected_effort = validate_effort(effort)
@@ -1072,7 +1091,14 @@ class Monitor:
             if sess and sess.summary(self.stale_after)["state"] == "working" and not force:
                 return 409, {"error": "session is working (maybe open in a terminal); "
                                       "close it first, or pass force=true"}
-        if model is not UNSET and resume_id:
+        if profile is not UNSET and resume_id:
+            if self.profiles.error or self.preferences.error:
+                return 500, {"error": self.profiles.error or self.preferences.error}
+            try:
+                self._apply_session_config(resume_id, requested_profile, model)
+            except ValueError as e:
+                return 500, {"error": str(e)}
+        elif model is not UNSET and resume_id:
             try:
                 self.preferences.set(resume_id, selected)
             except ValueError as e:
@@ -1082,11 +1108,43 @@ class Monitor:
                 self.efforts.set(resume_id, selected_effort)
             except ValueError as e:
                 return 500, {"error": str(e)}
+        if resume_id and model is UNSET:
+            # profile 变化可能清空了会话模型覆盖：重新读取实际生效的会话偏好
+            selected = self.preferences.get(resume_id)
+        if profile is not UNSET:
+            session_override = requested_profile
+        elif resume_id:
+            session_override = self.profiles.get(resume_id)
+        else:
+            session_override = None
+        override = (requested_profile
+                    if profile is not UNSET and requested_profile is not None else UNSET)
+        launch_profile = cc_launch.effective_profile(self, resume_id, cwd, override=override)
+        try:
+            patch = cc_launch.profile_patch(self, launch_profile)
+        except SwitchError as e:
+            return e.code, {"error": e.message}
+        if resume_id:
+            resolved_model = cc_launch.effective_model(self, resume_id, cwd)
+        else:
+            resolved_model = (selected if selected is not None
+                              else cc_launch.effective_model(self, None, cwd))
+        launch_model = cc_launch.launch_model(resolved_model, patch, self.claude_args)
+        profile_default_model = cc_launch.patch_default_model(patch)
+        profile_effort = cc_launch.patch_effort(patch)
         h = Hosted(self, cwd, resume_id, selected,
                    approval=approval or (self.approvals.get(resume_id) if resume_id else "full"),
-                   effort=selected_effort, resume_source=resume_source)
+                   effort=selected_effort, resume_source=resume_source,
+                   profile=launch_profile, selected_profile=session_override,
+                   profile_default_model=profile_default_model,
+                   profile_effort=profile_effort, launch_model=launch_model)
         try:
-            code, resp = h.start(text)
+            if patch is not None:
+                code, resp = h.start(text, profile_patch=patch)
+            else:
+                code, resp = h.start(text)
+        except SwitchError as e:
+            return e.code, {"error": e.message}
         except FileNotFoundError:
             return 500, {"error": f"找不到命令 {self.claude_bin!r}，请用 --claude-bin 指定路径"}
         except Exception as e:
@@ -1261,6 +1319,142 @@ class Monitor:
             if sess and sess.is_subagent:
                 return None, (400, {"error": "子代理会话只读，不能修改偏好"})
             return h, None
+
+    def _validated_profile(self, profile):
+        """校验 profile 取值：None（跟随项目默认）或已存在的合法名称。"""
+        if profile is None:
+            return None
+        name = validate_profile_name(profile)
+        try:
+            available = list_profiles(self.cc_switch.profile_dir)
+        except Exception:
+            available = []
+        if name not in available:
+            raise ValueError("所选 profile 不存在或不可用")
+        return name
+
+    def _apply_session_config(self, sid, profile, model):
+        """保存会话 profile/模型覆盖，返回 profile 是否实际变化。
+
+        profile 真正变化且未显式给 model 时清空会话模型覆盖。先写模型再写
+        profile，第二步失败时回滚模型，避免两个偏好文件不一致。
+        """
+        old_profile = self.profiles.get(sid)
+        old_model = self.preferences.get(sid)
+        if profile != old_profile:
+            new_model = None if model is UNSET else model
+            try:
+                if new_model != old_model:
+                    self.preferences.set(sid, new_model)
+                self.profiles.set(sid, profile)
+            except ValueError:
+                if new_model != old_model:
+                    try:
+                        self.preferences.set(sid, old_model)
+                    except ValueError:
+                        pass
+                raise
+            return True
+        if model is not UNSET and model != old_model:
+            self.preferences.set(sid, model)
+        return False
+
+    def set_session_profile(self, sid, profile, model=UNSET):
+        """设置会话级 profile 覆盖（null 表示跟随项目默认）与可选的模型覆盖。"""
+        h, error = self._preference_target(sid)
+        if error:
+            return error
+        try:
+            normalized_profile = self._validated_profile(profile)
+            if model is not UNSET:
+                model = validate_model(model)
+        except ValueError as e:
+            return 400, {"error": str(e)}
+        if self.profiles.error or self.preferences.error:
+            return 500, {"error": self.profiles.error or self.preferences.error}
+        if h is not None and h.alive() and (h.current or h.pending or h.processing):
+            return 409, {"error": "会话正在执行或排队，请完成后再切换配置"}
+        try:
+            changed = self._apply_session_config(sid, normalized_profile, model)
+        except ValueError as e:
+            return 500, {"error": str(e)}
+        if changed and h is not None and getattr(h, "status", None) != "exited":
+            h.needs_rehost = True
+        with self.lock:
+            sess = self.by_sid(sid)
+        cwd = ((sess.cwd if sess else None)
+               or (getattr(h, "cwd", None) if h else None))
+        return 200, {
+            "selected_profile": self.profiles.get(sid),
+            "effective_profile": cc_launch.effective_profile(self, sid, cwd),
+            "selected_model": self.preferences.get(sid),
+            "effective_model": cc_launch.effective_model(self, sid, cwd),
+            "needs_rehost": bool(h and getattr(h, "needs_rehost", False)),
+        }
+
+    def set_project_cc(self, cwd, profile=UNSET, model=UNSET):
+        """设置项目默认 profile/模型；profile 变化时清空项目模型并失效相关托管。"""
+        if not self.known_project_cwd(cwd):
+            return 400, {"error": "目标目录不属于已监控项目"}
+        root = cc_launch.project_root_cwd(self, cwd)
+        try:
+            new_profile_arg = profile if profile is UNSET else self._validated_profile(profile)
+            if model is not UNSET:
+                model = validate_model(model)
+        except ValueError as e:
+            return 400, {"error": str(e)}
+        if self.project_cc.error:
+            return 500, {"error": self.project_cc.error}
+        old = self.project_cc.get(root) or {"profile": None, "model": None}
+        new_profile = old["profile"] if profile is UNSET else new_profile_arg
+        profile_changed = new_profile != old["profile"]
+        new_model = old["model"] if model is UNSET else model
+        if profile_changed and model is UNSET:
+            new_model = None
+        root_key = _norm_path(root)
+        with self.lock:
+            hosts = list(self.hosted.values())
+        affected = []
+        for h in hosts:
+            if not getattr(h, "cwd", None):
+                continue
+            if getattr(h, "selected_profile", None) is not None:
+                continue
+            if _norm_path(cc_launch.project_root_cwd(self, h.cwd)) == root_key:
+                affected.append(h)
+        if profile_changed and any(
+                h.alive() and (h.current or h.pending or h.processing)
+                for h in affected):
+            return 409, {"error": "该目录有会话正在执行或排队，请完成后再切换默认配置"}
+        try:
+            self.project_cc.set(root, profile=new_profile, model=new_model)
+        except ValueError as e:
+            return 500, {"error": str(e)}
+        marked = 0
+        if profile_changed:
+            for h in affected:
+                if getattr(h, "status", None) != "exited":
+                    h.needs_rehost = True
+                    marked += 1
+        return 200, {"project_profile": new_profile, "project_model": new_model,
+                     "affected_hosted": marked}
+
+    def mark_affected_hosted(self, profiles=None, all_hosted=False):
+        """配置变更后标记受影响且未退出的托管进程需要重托，返回标记数量。"""
+        with self.lock:
+            hosts = list(self.hosted.values())
+        count = 0
+        for h in hosts:
+            if all_hosted:
+                hit = True
+            elif profiles is None:
+                hit = getattr(h, "profile", None) is not None
+            else:
+                hit = getattr(h, "profile", None) in profiles
+            if hit and getattr(h, "status", None) != "exited":
+                h.needs_rehost = True
+                count += 1
+        return count
 
     def set_approval(self, sid, mode):
         """先切换活动托管进程，成功后再持久化，避免失败时磁盘与内存不一致。"""

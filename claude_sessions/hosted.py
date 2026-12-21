@@ -9,10 +9,10 @@ import uuid
 import weakref
 from collections import deque
 
-from session_preferences import (APPROVAL_MODES, EFFORT_LEVELS, default_model,
-                                 effort_args, model_args, validate_model)
+from session_preferences import (APPROVAL_MODES, EFFORT_LEVELS, default_effort,
+                                 default_model, effort_args, model_args, validate_model)
 
-from . import config, util
+from . import cc_launch, config, util
 from .util import clip, _arg_index, _arg_present, _merge_hook_settings, message_text
 from .interactions import Interaction
 from .secret_display import StreamMask, mask_text
@@ -100,6 +100,12 @@ def _shutdown_hosted():
                                lock=getattr(host, "write_lock", None))
         except Exception:
             pass
+        try:
+            cleanup = getattr(host, "_cleanup_env_settings", None)
+            if cleanup is not None:
+                cleanup()
+        except Exception:
+            pass
 
 
 atexit.register(_shutdown_hosted)
@@ -117,10 +123,17 @@ class Hosted:
     """
 
     def __init__(self, mon, cwd, resume_id=None, selected_model=None, approval=None,
-                 effort=None, resume_source=None):
+                 effort=None, resume_source=None, profile=None, selected_profile=None,
+                 profile_default_model=None, profile_effort=None, launch_model=None):
         self.mon, self.cwd, self.resume_id = mon, cwd, resume_id
         self.hid = "h-" + secrets.token_hex(4)
         self.session_id = resume_id
+        self.profile = profile
+        self.selected_profile = selected_profile
+        self.profile_default_model = profile_default_model
+        self.profile_effort = profile_effort if profile_effort in EFFORT_LEVELS else None
+        self.launch_model = launch_model
+        self.env_settings_path = None
         # 续跑被打断的回合时销掉的那条记录（{"sid": 会话 id, "rec": 记录}）。续跑消息
         # 真正写进命令行之前它都算"没交接出去"：这之前进程退出，或这条消息收尾
         # （写失败、被取消、被接管），就把记录原样放回去（_restore_resume_source_locked）
@@ -142,7 +155,12 @@ class Hosted:
         self.owned_cli_mode = None       # 服务自己设过的命令行权限模式（启动参数或在线切换）
         self.cli_permission_mode = None  # 命令行最近上报的权限模式（system/init、system/status）
         self._status_grace_until = 0.0   # 该时刻之前到达的状态帧视为迟到的旧状态，不回写档位
-        self.process_model = selected_model if selected_model is not None else default_model(mon.claude_args)
+        if launch_model is not None:
+            self.process_model = launch_model
+        elif selected_model is not None:
+            self.process_model = selected_model
+        else:
+            self.process_model = default_model(mon.claude_args)
         self.proc = None
         self.stderr_thread = None
         self.lock = threading.RLock()
@@ -208,11 +226,34 @@ class Hosted:
     def alive(self):
         return self.proc is not None and self.status == "running" and not self.stopping
 
+    def default_model(self):
+        """当前生效的默认模型：项目默认 → profile 默认 → --claude-args。"""
+        value = cc_launch.effective_model(self.mon, self.session_id, self.cwd)
+        if value is not None:
+            return value
+        if self.profile_default_model is not None:
+            return self.profile_default_model
+        return default_model(self.mon.claude_args)
+
+    def default_effort(self):
+        """当前生效的默认思考档位：显式会话档位 → profile 档位 → --claude-args。"""
+        if self.effort is not None:
+            return self.effort
+        if self.profile_effort is not None:
+            return self.profile_effort
+        return default_effort(self.mon.claude_args)
+
+    def _cleanup_env_settings(self):
+        path = getattr(self, "env_settings_path", None)
+        self.env_settings_path = None
+        if path is not None:
+            cc_launch.remove_temp_settings(path)
+
     def _sess(self):
         with self.mon.lock:
             return self.mon.by_sid(self.session_id)
 
-    def start(self, first_text):
+    def start(self, first_text, profile_patch=None):
         cmd = [self.mon.claude_bin, "-p", "--input-format", "stream-json",
                "--output-format", "stream-json", "--verbose",
                "--include-partial-messages",
@@ -233,11 +274,18 @@ class Hosted:
             cmd += ["--permission-mode", cli_mode]
             self.owned_cli_mode = cli_mode
         spawn_args = list(self.mon.claude_args)
+        hook_settings = None
         if self.mon.http_port and self.mon.hook_token:
             hook_settings = {"hooks": {"PreToolUse": [{
                 "matcher": "AskUserQuestion",
                 "hooks": [{"type": "command", "command": self.mon.hook_command(),
                            "timeout": 604800}]}]}}
+        if profile_patch is not None:
+            spawn_args, settings_path = cc_launch.prepare_profile_launch(
+                spawn_args, profile_patch, hook_settings)
+            cmd += ["--settings", str(settings_path)]
+            self.env_settings_path = settings_path
+        elif hook_settings is not None:
             idx, current = _arg_index(spawn_args, "--settings")
             if idx is None:
                 cmd += ["--settings", json.dumps(hook_settings, separators=(",", ":"))]
@@ -258,13 +306,21 @@ class Hosted:
                         spawn_args[idx] = "--settings=" + merged_json
             else:
                 util.safe_log("[hosted] --settings 指向文件，跳过 AskUserQuestion hook 注册")
-        cmd += effort_args(model_args(spawn_args, self.selected_model), self.effort)
-        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE, cwd=self.cwd,
-                                     env=util.child_env(cwd=self.cwd))
+        model_for_launch = (self.launch_model if self.launch_model is not None
+                            else self.selected_model)
+        effort_for_launch = (self.effort if self.effort is not None
+                             else self.profile_effort)
+        try:
+            cmd += effort_args(model_args(spawn_args, model_for_launch), effort_for_launch)
+            self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         stderr=subprocess.PIPE, cwd=self.cwd,
+                                         env=util.child_env(cwd=self.cwd))
+        except Exception:
+            self._cleanup_env_settings()
+            raise
         _LIVE_HOSTED.add(self)
         self.status = "running"
-        self.process_effort = self.effort
+        self.process_effort = effort_for_launch
         threading.Thread(target=self._read_out, daemon=True).start()
         self.stderr_thread = threading.Thread(target=self._read_err, daemon=True)
         self.stderr_thread.start()
@@ -276,7 +332,7 @@ class Hosted:
 
     def _enqueue(self, text, model, fast=None):
         if self.needs_rehost:
-            return 409, {"error": "项目 local 配置已更改；请退出托管后重新托管以加载新配置"}
+            return 409, {"error": "项目 cc-switch 配置已更改；请退出托管后重新托管以加载新配置"}
         if self.status == "exited" or self.stopping or self.control_failed:
             return 409, {"error": "hosted process is stopping or cannot safely continue; rehost it"}
         try:
@@ -434,7 +490,7 @@ class Hosted:
                         break
                     text, job, model = item
                     target = (model if model is not None
-                              else default_model(self.mon.claude_args))
+                              else (self.default_model() or default_model(self.mon.claude_args)))
                     # 忙时切模型会连带改变正在跑或排在 CLI 队列里的回合：这条消息要等
                     # 当前回合结束、且自己成为队首（前面的消息都已处理完）后再切。
                     # 模型相同的普通追发不受影响，仍然立即写入 CLI 队列。
@@ -459,7 +515,8 @@ class Hosted:
                     self.processing = True
                 self.mon.queue_changed(job["session"])
                 try:
-                    target = model if model is not None else default_model(self.mon.claude_args)
+                    target = (model if model is not None
+                              else (self.default_model() or default_model(self.mon.claude_args)))
                     if target != self.process_model:
                         self._control("set_model", model=target)
                         self.process_model = target
@@ -742,6 +799,7 @@ class Hosted:
         for job in completed:
             self._finish_job(job, "completed")
         rc = self.proc.wait()
+        self._cleanup_env_settings()
         with self.write_lock:
             # 等最后一次用户帧提交 _written，再判断续跑消息是否交接成功。
             try:
@@ -867,6 +925,11 @@ class Hosted:
         if self.selected_model is not None:
             try:
                 self.mon.preferences.bind(sid, self.selected_model)
+            except ValueError:
+                pass
+        if self.selected_profile is not None:
+            try:
+                self.mon.profiles.bind(sid, self.selected_profile)
             except ValueError:
                 pass
         if self.effort is not None:
@@ -1026,6 +1089,7 @@ class Hosted:
                 if job.get("_owner") is self:
                     job["session"] = sid
         for binder, value in ((self.mon.preferences, self.selected_model),
+                              (self.mon.profiles, self.selected_profile),
                               (self.mon.efforts, self.effort),
                               (self.mon.approvals, self.approval)):
             if value is not None:
@@ -1692,12 +1756,13 @@ class Hosted:
             "permission_mode": mode})
 
     def set_effort(self, level):
-        """在线切换思考档位；None 回落模型默认。控制失败抛错，偏好由调用方处理。"""
+        """在线切换思考档位；None 回落默认（有 profile 档位时回到 profile 档位）。"""
         if level is not None and level not in EFFORT_LEVELS:
             raise ValueError("invalid effort level")
+        target = level if level is not None else self.profile_effort
         if self.alive():
-            self._control("apply_flag_settings", settings={"effortLevel": level})
-            self.process_effort = level
+            self._control("apply_flag_settings", settings={"effortLevel": target})
+            self.process_effort = target
             self._schedule_settings_refresh()
         self.effort = level
 
@@ -1863,6 +1928,7 @@ class Hosted:
             stream_revision = self.stream_revision
             streaming = self.stream_job is not None
         return {"hosted_id": self.hid, "session_id": self.session_id, "cwd": self.cwd,
+                "profile": self.profile,
                 "status": self.status, "pid": self.proc.pid if self.proc else None,
                 "busy": busy, "queued": queued,
                 "approval": approval, "interrupting": interrupting,

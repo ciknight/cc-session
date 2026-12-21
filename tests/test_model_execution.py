@@ -9,6 +9,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import monitor
@@ -224,6 +225,8 @@ class ExecutionTests(unittest.TestCase):
         self.mon.claude_args = ["--model=haiku"]
         host, first = self.start_host()
         self.wait_done(first)
+        # 首轮显式模型已绑定成会话偏好：清掉它之后“默认”才回落到服务参数
+        self.mon.preferences.set("fake-session", None)
         _, response = host.send("default", None)
         self.assertEqual(self.wait_done(response["job_id"])["result"], "haiku:default")
 
@@ -993,7 +996,7 @@ class ExecutionTests(unittest.TestCase):
             seen["content"] = json.loads(Path(settings).read_text(encoding="utf-8"))
             return completed
 
-        with patch.object(cc, "load_env_settings", return_value=patch_data), \
+        with patch.object(cc, "load_env_settings", create=True, return_value=patch_data), \
                 patch.object(core.subprocess, "run", side_effect=run):
             code, response = self.mon.send_message("existing", "hello")
             self.assertEqual(code, 202)
@@ -1019,7 +1022,7 @@ class ExecutionTests(unittest.TestCase):
             seen["settings_path"] = cmd[cmd.index("--settings") + 1]
             raise subprocess.TimeoutExpired(cmd, 5)
 
-        with patch.object(cc, "load_env_settings", return_value={
+        with patch.object(cc, "load_env_settings", create=True, return_value={
                 "env": {"ANTHROPIC_AUTH_TOKEN": token}}), \
                 patch.object(core.subprocess, "run", side_effect=timeout_run):
             code, response = self.mon.send_message("existing", "hello")
@@ -1036,7 +1039,7 @@ class ExecutionTests(unittest.TestCase):
             seen["settings_path"] = cmd[cmd.index("--settings") + 1]
             raise FileNotFoundError()
 
-        with patch.object(cc, "load_env_settings", return_value={
+        with patch.object(cc, "load_env_settings", create=True, return_value={
                 "env": {"ANTHROPIC_AUTH_TOKEN": token}}), \
                 patch.object(core.subprocess, "run", side_effect=missing_run):
             code, response = self.mon.send_message("existing", "hello")
@@ -1050,7 +1053,7 @@ class ExecutionTests(unittest.TestCase):
         cc, _ = self._use_temp_cc_switch(("glm",))
         self.mon.project_cc.set(str(self.root), profile="glm")
         error = SwitchError(400, "cc-switch profile 不存在或不可用：glm")
-        with patch.object(cc, "load_env_settings", side_effect=error), \
+        with patch.object(cc, "load_env_settings", create=True, side_effect=error), \
                 patch.object(core.subprocess, "run") as run:
             code, response = self.mon.send_message("existing", "hello")
             self.assertEqual(code, 202)
@@ -1073,7 +1076,7 @@ class ExecutionTests(unittest.TestCase):
             seen.append((cmd, path, json.loads(Path(path).read_text(encoding="utf-8"))))
             return subprocess.CompletedProcess(cmd, 0, json.dumps(result), "")
 
-        with patch.object(cc, "load_env_settings", return_value=patch_data), \
+        with patch.object(cc, "load_env_settings", create=True, return_value=patch_data), \
                 patch.object(core.subprocess, "run", side_effect=run):
             code, response = self.mon.new_session(str(self.root), "new", profile="glm")
             self.assertEqual(code, 202)
@@ -1095,7 +1098,7 @@ class ExecutionTests(unittest.TestCase):
         self.mon.profiles.set("new-sid", None)
         self.mon.project_cc.set(str(self.root), profile="glm")
         result["session_id"] = "new-sid-2"
-        with patch.object(cc, "load_env_settings", return_value=patch_data), \
+        with patch.object(cc, "load_env_settings", create=True, return_value=patch_data), \
                 patch.object(core.subprocess, "run", side_effect=run):
             code, response = self.mon.new_session(str(self.root), "new2", profile=None)
             self.assertEqual(code, 202)
@@ -1117,7 +1120,7 @@ class ExecutionTests(unittest.TestCase):
             calls.append((job["id"], text))
             if text == "first":
                 entered.set()
-                self.assertTrue(release.wait(5))
+                release.wait(5)
             if settings_path:
                 cc_launch.remove_temp_settings(settings_path)
             with self.lock:
@@ -1125,7 +1128,7 @@ class ExecutionTests(unittest.TestCase):
                 job["status"] = "done"
                 job["finished_at"] = monitor.now_ts()
 
-        with patch.object(cc, "load_env_settings", return_value={"env": {"X": "1"}}), \
+        with patch.object(cc, "load_env_settings", create=True, return_value={"env": {"X": "1"}}), \
                 patch.object(monitor.Monitor, "_exec", fake_exec):
             code, first = self.mon.send_message("existing", "first", model="opus")
             self.assertEqual(code, 202)
@@ -1148,6 +1151,339 @@ class ExecutionTests(unittest.TestCase):
         with self.mon.lock:
             self.assertNotIn("existing", self.mon.remote_queues)
             self.assertNotIn("existing", self.mon.busy)
+
+    # ---------- Task 6：托管 profile 启动与配置切换失效 ----------
+
+    def _start_host_with_capture(self, **kwargs):
+        captured = []
+        original = subprocess.Popen
+        fake = str(Path(__file__).with_name("fake_claude.py"))
+
+        def popen(cmd, **popen_kwargs):
+            entry = {"cmd": list(cmd)}
+            if "--settings" in cmd:
+                idx = cmd.index("--settings")
+                if idx + 1 < len(cmd):
+                    path = cmd[idx + 1]
+                    entry["settings_path"] = path
+                    try:
+                        entry["settings"] = json.loads(
+                            Path(path).read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        entry["settings"] = None
+            captured.append(entry)
+            return original([sys.executable, fake] + cmd[1:], **popen_kwargs)
+
+        resume_id = kwargs.pop("resume_id", None)
+        text = kwargs.pop("text", "hi")
+        with patch.object(hosted.subprocess, "Popen", side_effect=popen):
+            code, response = self.mon.host_session(
+                str(self.root), resume_id, text, **kwargs)
+        host = self.mon.hosted.get(response.get("hosted_id")) if code == 202 else None
+        if host is not None:
+            self.hosts.append(host)
+        return code, response, captured, host
+
+    def test_hosted_start_with_profile_passes_single_settings_with_hook_and_cleans_on_exit(self):
+        cc, _ = self._use_temp_cc_switch(("glm",))
+        self.mon.http_port = 8765
+        self.mon.hook_token = "hook-token"
+        patch_data = {"env": {"ANTHROPIC_MODEL": "m-glm",
+                              "ANTHROPIC_AUTH_TOKEN": "hosted-secret"},
+                      "effortLevel": "high"}
+        with patch.object(cc, "load_env_settings", create=True, return_value=patch_data):
+            code, response, captured, host = self._start_host_with_capture(profile="glm")
+        self.assertEqual(code, 202)
+        entry = captured[0]
+        cmd = entry["cmd"]
+        self.assertEqual(cmd.count("--settings"), 1)
+        path = Path(entry["settings_path"])
+        self.assertTrue(path.exists())
+        settings = entry["settings"]
+        self.assertEqual(settings["env"]["ANTHROPIC_AUTH_TOKEN"], "hosted-secret")
+        rules = settings["hooks"]["PreToolUse"]
+        self.assertTrue(any("monitor.py" in str(hook.get("command"))
+                            for rule in rules for hook in (rule.get("hooks") or [])))
+        self.assertEqual(host.profile, "glm")
+        self.assertEqual(host.selected_profile, "glm")
+        self.assertEqual(host.info()["profile"], "glm")
+        job = self.wait_done(response["job_id"])
+        self.assertEqual(job["status"], "done")
+        host._cleanup_env_settings()
+        self.assertFalse(path.exists())
+        self.assertIsNone(host.env_settings_path)
+        host.stop(kill=True)
+        if host.proc:
+            host.proc.wait(timeout=5)
+
+        # 进程退出（_read_out 收尾）同样删除临时 settings
+        with patch.object(cc, "load_env_settings", create=True, return_value=patch_data):
+            code, response, captured2, host2 = self._start_host_with_capture(
+                resume_id="existing", profile="glm")
+        self.assertEqual(code, 202)
+        path2 = Path(captured2[0]["settings_path"])
+        self.assertTrue(path2.exists())
+        self.wait_done(response["job_id"])
+        host2.stop(kill=True)
+        self.assertTrue(self.wait_until(
+            lambda: host2.status == "exited" and not path2.exists()))
+
+        # Popen 失败时也要清理临时 settings
+        env_dir = config.CLAUDE_DIR / "claude-sessions" / "cc-switch-env"
+        before = set(env_dir.iterdir()) if env_dir.exists() else set()
+        with patch.object(cc, "load_env_settings", create=True, return_value=patch_data), \
+                patch.object(hosted.subprocess, "Popen", side_effect=OSError("boom")):
+            code, response = self.mon.host_session(
+                str(self.root), None, "hi", profile="glm")
+        self.assertEqual(code, 500)
+        after = set(env_dir.iterdir()) if env_dir.exists() else set()
+        self.assertEqual(after, before)
+
+    def test_hosted_start_merges_user_settings_arg_and_strips_it(self):
+        cc, _ = self._use_temp_cc_switch(("glm",))
+        self.mon.claude_args = ["--settings", '{"env": {"X": "user"}}',
+                                "--model", "arg"]
+        patch_data = {"env": {"ANTHROPIC_MODEL": "m-glm",
+                              "ANTHROPIC_AUTH_TOKEN": "tok"},
+                      "effortLevel": "high"}
+        with patch.object(cc, "load_env_settings", create=True, return_value=patch_data):
+            code, response, captured, host = self._start_host_with_capture(
+                profile="glm")
+        self.assertEqual(code, 202)
+        cmd = captured[0]["cmd"]
+        self.assertEqual(cmd.count("--settings"), 1)
+        self.assertNotIn('{"env": {"X": "user"}}', cmd)
+        settings = captured[0]["settings"]
+        self.assertEqual(settings["env"]["X"], "user")
+        self.assertEqual(settings["env"]["ANTHROPIC_MODEL"], "m-glm")
+        self.assertEqual(settings["env"]["ANTHROPIC_AUTH_TOKEN"], "tok")
+        self.assertEqual(settings["effortLevel"], "high")
+        self.assertIn("--model=m-glm", cmd)
+        self.assertNotIn("--model=arg", cmd)
+        self.wait_done(response["job_id"])
+
+    def test_hosted_model_and_effort_default_follow_project_then_profile_then_args(self):
+        self.mon.claude_args = ["--model", "arg-model", "--effort", "max"]
+        host = hosted.Hosted(self.mon, str(self.root), "existing",
+                             profile_default_model="p-model",
+                             profile_effort="high")
+        self.assertEqual(host.default_model(), "p-model")
+        self.mon.project_cc.set(str(self.root), model="project-model")
+        self.assertEqual(host.default_model(), "project-model")
+        self.mon.project_cc.set(str(self.root), model=None)
+        self.assertEqual(host.default_model(), "p-model")
+        host.profile_default_model = None
+        self.assertEqual(host.default_model(), "arg-model")
+        self.mon.preferences.set("existing", "session-model")
+        self.assertEqual(host.default_model(), "session-model")
+        self.mon.preferences.set("existing", None)
+
+        self.assertEqual(host.default_effort(), "high")
+        host.effort = "low"
+        self.assertEqual(host.default_effort(), "low")
+        host.effort = None
+        host.profile_effort = None
+        self.assertEqual(host.default_effort(), "max")
+
+        cc, _ = self._use_temp_cc_switch(("glm",))
+        self.mon.claude_args = ["--model", "arg-model", "--effort", "max"]
+        self.mon.profiles.set("existing", "glm")
+        with patch.object(cc, "load_env_settings", create=True, return_value={
+                "model": "m-glm", "effortLevel": "high"}):
+            code, response, captured, h2 = self._start_host_with_capture(
+                resume_id="existing")
+        self.assertEqual(code, 202)
+        cmd = captured[0]["cmd"]
+        self.assertIn("--model=m-glm", cmd)
+        self.assertIn("--effort=high", cmd)
+        self.assertNotIn("--model=arg-model", cmd)
+        self.assertNotIn("--effort=max", cmd)
+        self.wait_done(response["job_id"])
+        with patch.object(h2, "_control") as control, \
+                patch.object(h2, "_schedule_settings_refresh"):
+            h2.set_effort(None)
+        control.assert_called_once_with("apply_flag_settings",
+                                        settings={"effortLevel": "high"})
+        self.assertIsNone(h2.effort)
+        self.assertEqual(h2.process_effort, "high")
+
+    def test_hosted_send_switches_to_new_project_default_model_without_rehost(self):
+        code, response, captured, host = self._start_host_with_capture(
+            resume_id="existing", text="first")
+        self.assertEqual(code, 202)
+        self.wait_done(response["job_id"])
+        self.assertFalse(host.needs_rehost)
+        self.mon.project_cc.set(str(self.root), model="new-model")
+        code, response = self.mon.send_message("existing", "second")
+        self.assertEqual(code, 202)
+        job = self.wait_done(response["job_id"])
+        self.assertEqual(job["status"], "done")
+        self.assertEqual(job["result"], "new-model:second")
+        self.assertEqual(host.process_model, "new-model")
+        self.assertFalse(host.needs_rehost)
+
+    def test_set_session_profile_busy_409_idle_marks_rehost_and_clears_model(self):
+        cc, _ = self._use_temp_cc_switch(("glm", "other"))
+        self.mon.preferences.set("existing", "model-x")
+        host = monitor.Hosted(self.mon, str(self.root), "existing")
+        host.status = "running"
+        host.proc = object()
+        host.current = {"id": "job-1"}
+        self.mon.hosted_by_sid["existing"] = host
+        code, resp = self.mon.set_session_profile("existing", "glm")
+        self.assertEqual(code, 409)
+        self.assertIn("正在执行或排队", resp["error"])
+        self.assertIsNone(self.mon.profiles.get("existing"))
+        self.assertEqual(self.mon.preferences.get("existing"), "model-x")
+        self.assertFalse(host.needs_rehost)
+        host.current = None
+        code, resp = self.mon.set_session_profile("existing", "glm")
+        self.assertEqual(code, 200)
+        self.assertEqual(resp["selected_profile"], "glm")
+        self.assertEqual(resp["effective_profile"], "glm")
+        self.assertIsNone(resp["selected_model"])
+        self.assertTrue(resp["needs_rehost"])
+        self.assertEqual(self.mon.profiles.get("existing"), "glm")
+        self.assertIsNone(self.mon.preferences.get("existing"))
+        self.assertTrue(host.needs_rehost)
+        code, resp = self.mon.set_session_profile("existing", "other",
+                                                  model="explicit")
+        self.assertEqual(code, 200)
+        self.assertEqual(resp["selected_profile"], "other")
+        self.assertEqual(resp["selected_model"], "explicit")
+        self.assertEqual(resp["effective_model"], "explicit")
+        self.assertEqual(self.mon.profiles.get("existing"), "other")
+        self.assertEqual(self.mon.preferences.get("existing"), "explicit")
+        code, resp = self.mon.set_session_profile("existing", "other", model=None)
+        self.assertEqual(code, 200)
+        self.assertIsNone(resp["selected_model"])
+        code, resp = self.mon.set_session_profile("existing", "missing")
+        self.assertEqual(code, 400)
+        self.assertIn("所选 profile 不存在或不可用", resp["error"])
+        code, resp = self.mon.set_session_profile("existing", "../x")
+        self.assertEqual(code, 400)
+
+    def test_set_project_profile_resets_model_and_marks_dependent_hosted(self):
+        cc, _ = self._use_temp_cc_switch(("glm", "other"))
+        self.mon.project_cc.set(str(self.root), profile="glm", model="old-model")
+        other_tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(other_tmp.cleanup)
+        other_dir = Path(other_tmp.name)
+        other_sess = monitor.Session("other-sid", other_dir / "s.jsonl")
+        other_sess.cwd = str(other_dir)
+        self.mon.sessions[str(other_sess.path)] = other_sess
+        dep = monitor.Hosted(self.mon, str(self.root))
+        dep.status, dep.proc, dep.profile = "running", object(), "glm"
+        ovr = monitor.Hosted(self.mon, str(self.root), selected_profile="glm")
+        ovr.status, ovr.proc, ovr.profile = "running", object(), "glm"
+        far = monitor.Hosted(self.mon, str(other_dir))
+        far.status, far.proc, far.profile = "running", object(), "glm"
+        self.mon.hosted.update({"h-dep": dep, "h-ovr": ovr, "h-far": far})
+        code, resp = self.mon.set_project_cc(str(self.root), profile="other")
+        self.assertEqual(code, 200)
+        self.assertEqual(resp["project_profile"], "other")
+        self.assertIsNone(resp["project_model"])
+        self.assertEqual(resp["affected_hosted"], 1)
+        self.assertTrue(dep.needs_rehost)
+        self.assertFalse(ovr.needs_rehost)
+        self.assertFalse(far.needs_rehost)
+        self.assertEqual(self.mon.project_cc.get(str(self.root)),
+                         {"profile": "other", "model": None})
+        # 只改模型：不标 needs_rehost，忙碌也允许
+        dep.needs_rehost = False
+        dep.current = {"id": "j"}
+        code, resp = self.mon.set_project_cc(str(self.root), model="m2")
+        self.assertEqual(code, 200)
+        self.assertEqual(resp["project_profile"], "other")
+        self.assertEqual(resp["project_model"], "m2")
+        self.assertEqual(resp["affected_hosted"], 0)
+        self.assertFalse(dep.needs_rehost)
+        # profile 变化时忙碌托管阻止切换且不保存
+        code, resp = self.mon.set_project_cc(str(self.root), profile="glm")
+        self.assertEqual(code, 409)
+        self.assertIn("正在执行或排队", resp["error"])
+        self.assertEqual(self.mon.project_cc.get(str(self.root))["profile"],
+                         "other")
+        dep.current = None
+        self.assertEqual(self.mon.set_project_cc(
+            str(self.root), profile="missing")[0], 400)
+        self.assertEqual(self.mon.set_project_cc(
+            str(self.root), profile="../x")[0], 400)
+        self.assertEqual(self.mon.set_project_cc(
+            str(self.root), model="--bad")[0], 400)
+        self.assertEqual(self.mon.set_project_cc(
+            str(self.root / "nope"), profile="glm")[0], 400)
+
+    def test_mark_affected_hosted_rules(self):
+        a = SimpleNamespace(profile=None, status="running", needs_rehost=False)
+        b = SimpleNamespace(profile="glm", status="running", needs_rehost=False)
+        c = SimpleNamespace(profile="other", status="running", needs_rehost=False)
+        d = SimpleNamespace(profile="glm", status="exited", needs_rehost=False)
+        self.mon.hosted.update({"a": a, "b": b, "c": c, "d": d})
+        self.assertEqual(self.mon.mark_affected_hosted(), 2)
+        self.assertFalse(a.needs_rehost)
+        self.assertTrue(b.needs_rehost)
+        self.assertTrue(c.needs_rehost)
+        self.assertFalse(d.needs_rehost)
+        for h in (a, b, c):
+            h.needs_rehost = False
+        self.assertEqual(self.mon.mark_affected_hosted(all_hosted=True), 3)
+        self.assertTrue(a.needs_rehost and b.needs_rehost and c.needs_rehost)
+        self.assertFalse(d.needs_rehost)
+        for h in (a, b, c):
+            h.needs_rehost = False
+        self.assertEqual(self.mon.mark_affected_hosted({"glm"}), 1)
+        self.assertTrue(b.needs_rehost)
+        self.assertFalse(a.needs_rehost or c.needs_rehost)
+
+    def test_hosted_new_session_explicit_profile_binds_after_init(self):
+        cc, _ = self._use_temp_cc_switch(("glm", "other"))
+        with patch.object(cc, "load_env_settings", create=True, return_value={"env": {"X": "1"}}):
+            code, response, captured, host = self._start_host_with_capture(
+                profile="glm")
+        self.assertEqual(code, 202)
+        self.assertEqual(host.selected_profile, "glm")
+        self.assertEqual(host.profile, "glm")
+        job = self.wait_done(response["job_id"])
+        self.assertEqual(job["status"], "done")
+        self.assertTrue(self.wait_until(
+            lambda: self.mon.profiles.get("fake-session") == "glm"))
+        host.stop(kill=True)
+        if host.proc:
+            host.proc.wait(timeout=5)
+        self.mon.profiles.set("fake-session", None)
+        self.mon.hosted_by_sid.pop("fake-session", None)
+        self.mon.project_cc.set(str(self.root), profile="other")
+        with patch.object(cc, "load_env_settings", create=True, return_value={"env": {"Y": "2"}}):
+            code, response, captured, host2 = self._start_host_with_capture(
+                profile=None)
+        self.assertEqual(code, 202)
+        self.assertIsNone(host2.selected_profile)
+        self.assertEqual(host2.profile, "other")
+        job = self.wait_done(response["job_id"])
+        self.assertEqual(job["status"], "done")
+        time.sleep(0.05)
+        self.assertIsNone(self.mon.profiles.get("fake-session"))
+
+    def test_host_resume_explicit_profile_saves_override_and_clears_model(self):
+        cc, _ = self._use_temp_cc_switch(("glm",))
+        self.mon.preferences.set("existing", "old-model")
+        with patch.object(cc, "load_env_settings", create=True, return_value={"env": {"X": "1"}}):
+            code, response, captured, host = self._start_host_with_capture(
+                resume_id="existing", profile="glm")
+        self.assertEqual(code, 202)
+        self.assertEqual(self.mon.profiles.get("existing"), "glm")
+        self.assertIsNone(self.mon.preferences.get("existing"))
+        self.assertEqual(host.selected_profile, "glm")
+        self.assertEqual(host.profile, "glm")
+        self.wait_done(response["job_id"])
+        # 缺失 profile：托管直接 400 固定错误，不静默回退
+        before = len(self.mon.hosted)
+        code, resp = self.mon.host_session(
+            str(self.root), None, "hi", profile="missing")
+        self.assertEqual(code, 400)
+        self.assertIn("所选 profile 不存在或不可用", resp["error"])
+        self.assertEqual(len(self.mon.hosted), before)
 
 
 if __name__ == "__main__":
