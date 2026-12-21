@@ -12,7 +12,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 import monitor
-from claude_sessions import config, core, hosted
+from cc_switch import SwitchError
+from claude_sessions import cc_launch, config, core, hosted
 
 
 class ExecutionTests(unittest.TestCase):
@@ -47,6 +48,26 @@ class ExecutionTests(unittest.TestCase):
                 return job
             time.sleep(0.01)
         self.fail("任务未在测试期限内结束")
+
+    def wait_until(self, cond, timeout=3.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if cond():
+                return True
+            time.sleep(0.01)
+        return False
+
+    def _use_temp_cc_switch(self, profiles=()):
+        from cc_switch import CCSwitch
+        home = self.root / "home"
+        profile_dir = home / ".cc-switch" / "profiles"
+        profile_dir.mkdir(parents=True, exist_ok=True)
+        for name in profiles:
+            (profile_dir / f"{name}.json").write_text(json.dumps({"env": {}}),
+                                                       encoding="utf-8")
+        cc = CCSwitch(config.CLAUDE_DIR, home=home)
+        self.mon.cc_switch = cc
+        return cc, profile_dir
 
     def start_host(self, model="opus", text="first"):
         original = subprocess.Popen
@@ -132,7 +153,7 @@ class ExecutionTests(unittest.TestCase):
         release = threading.Event()
         calls = []
 
-        def fake_exec(self, job, cmd, cwd, text):
+        def fake_exec(self, job, cmd, cwd, text, settings_path=None):
             calls.append(text)
             if text == "first":
                 started.set()
@@ -952,6 +973,181 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(tool_done[0]["input"], {"command": "echo hi"})
         self.assertTrue(any(e["type"] == "hosted_turn_done" for e in events))
         self.assertEqual(host.stream_blocks, {}, "回合结束后预览块应清空")
+
+    # ---------- Task 5：一次性与新会话按 profile 启动 ----------
+
+    def test_one_shot_send_uses_project_default_profile_and_cleans_temp(self):
+        cc, _ = self._use_temp_cc_switch(("glm",))
+        self.mon.project_cc.set(str(self.root), profile="glm")
+        self.mon.claude_args = ["--model", "arg-model", "--verbose"]
+        patch_data = {"env": {"ANTHROPIC_MODEL": "m-glm",
+                              "ANTHROPIC_AUTH_TOKEN": "secret-token-abc"},
+                      "effortLevel": "high"}
+        seen = {}
+        completed = subprocess.CompletedProcess([], 0, json.dumps({"result": "ok"}), "")
+
+        def run(cmd, **kwargs):
+            settings = cmd[cmd.index("--settings") + 1]
+            seen["cmd"] = cmd
+            seen["settings_path"] = settings
+            seen["content"] = json.loads(Path(settings).read_text(encoding="utf-8"))
+            return completed
+
+        with patch.object(cc, "load_env_settings", return_value=patch_data), \
+                patch.object(core.subprocess, "run", side_effect=run):
+            code, response = self.mon.send_message("existing", "hello")
+            self.assertEqual(code, 202)
+            job = self.wait_done(response["job_id"])
+        self.assertEqual(job["status"], "done")
+        cmd = seen["cmd"]
+        self.assertEqual(cmd.count("--settings"), 1)
+        self.assertIn("--model=m-glm", cmd)
+        self.assertNotIn("--model=arg-model", cmd)
+        self.assertEqual(seen["content"]["env"]["ANTHROPIC_AUTH_TOKEN"],
+                         "secret-token-abc")
+        self.assertEqual(seen["content"]["effortLevel"], "high")
+        self.assertFalse(Path(seen["settings_path"]).exists())
+        self.assertNotIn("secret-token-abc", json.dumps(job))
+
+    def test_one_shot_send_timeout_or_failure_still_removes_temp_settings(self):
+        cc, _ = self._use_temp_cc_switch(("glm",))
+        self.mon.project_cc.set(str(self.root), profile="glm")
+        token = "secret-timeout-token"
+        seen = {}
+
+        def timeout_run(cmd, **kwargs):
+            seen["settings_path"] = cmd[cmd.index("--settings") + 1]
+            raise subprocess.TimeoutExpired(cmd, 5)
+
+        with patch.object(cc, "load_env_settings", return_value={
+                "env": {"ANTHROPIC_AUTH_TOKEN": token}}), \
+                patch.object(core.subprocess, "run", side_effect=timeout_run):
+            code, response = self.mon.send_message("existing", "hello")
+            self.assertEqual(code, 202)
+            job = self.wait_done(response["job_id"])
+        self.assertEqual(job["status"], "failed")
+        self.assertIn("超时", job["error"])
+        self.assertNotIn(token, job["error"])
+        self.assertFalse(Path(seen["settings_path"]).exists())
+
+        seen.clear()
+
+        def missing_run(cmd, **kwargs):
+            seen["settings_path"] = cmd[cmd.index("--settings") + 1]
+            raise FileNotFoundError()
+
+        with patch.object(cc, "load_env_settings", return_value={
+                "env": {"ANTHROPIC_AUTH_TOKEN": token}}), \
+                patch.object(core.subprocess, "run", side_effect=missing_run):
+            code, response = self.mon.send_message("existing", "hello")
+            self.assertEqual(code, 202)
+            job = self.wait_done(response["job_id"])
+        self.assertEqual(job["status"], "failed")
+        self.assertNotIn(token, job["error"])
+        self.assertFalse(Path(seen["settings_path"]).exists())
+
+    def test_one_shot_send_missing_profile_fails_without_secret_and_no_fallback(self):
+        cc, _ = self._use_temp_cc_switch(("glm",))
+        self.mon.project_cc.set(str(self.root), profile="glm")
+        error = SwitchError(400, "cc-switch profile 不存在或不可用：glm")
+        with patch.object(cc, "load_env_settings", side_effect=error), \
+                patch.object(core.subprocess, "run") as run:
+            code, response = self.mon.send_message("existing", "hello")
+            self.assertEqual(code, 202)
+            job = self.wait_done(response["job_id"])
+        self.assertEqual(job["status"], "failed")
+        self.assertIn("cc-switch profile 不存在或不可用", job["error"])
+        run.assert_not_called()
+        env_dir = config.CLAUDE_DIR / "claude-sessions" / "cc-switch-env"
+        self.assertFalse(env_dir.exists() and any(env_dir.iterdir()))
+
+    def test_new_session_explicit_profile_binds_after_sid_but_project_default_does_not(self):
+        cc, _ = self._use_temp_cc_switch(("glm",))
+        patch_data = {"env": {"ANTHROPIC_MODEL": "m-glm",
+                              "ANTHROPIC_AUTH_TOKEN": "s3cret"}}
+        seen = []
+        result = {"session_id": "new-sid", "result": "ok"}
+
+        def run(cmd, **kwargs):
+            path = cmd[cmd.index("--settings") + 1]
+            seen.append((cmd, path, json.loads(Path(path).read_text(encoding="utf-8"))))
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(result), "")
+
+        with patch.object(cc, "load_env_settings", return_value=patch_data), \
+                patch.object(core.subprocess, "run", side_effect=run):
+            code, response = self.mon.new_session(str(self.root), "new", profile="glm")
+            self.assertEqual(code, 202)
+            job = self.wait_done(response["job_id"])
+            self.assertTrue(self.wait_until(
+                lambda: self.mon.profiles.get("new-sid") == "glm"))
+        self.assertEqual(job["status"], "done")
+        self.assertEqual(self.mon.profiles.get("new-sid"), "glm")
+        self.assertIsNone(self.mon.preferences.get("new-sid"))
+        cmd, path, content = seen[-1]
+        self.assertEqual(cmd.count("--settings"), 1)
+        self.assertIn("--model=m-glm", cmd)
+        self.assertEqual(content["env"]["ANTHROPIC_AUTH_TOKEN"], "s3cret")
+        self.assertFalse(Path(path).exists())
+        key = os.path.normcase(str(Path(self.root).resolve()))
+        self.assertTrue(self.wait_until(lambda: key not in self.mon.new_cwd_busy))
+
+        # 项目默认 profile：不固化到会话偏好，但启动时仍生效
+        self.mon.profiles.set("new-sid", None)
+        self.mon.project_cc.set(str(self.root), profile="glm")
+        result["session_id"] = "new-sid-2"
+        with patch.object(cc, "load_env_settings", return_value=patch_data), \
+                patch.object(core.subprocess, "run", side_effect=run):
+            code, response = self.mon.new_session(str(self.root), "new2", profile=None)
+            self.assertEqual(code, 202)
+            job = self.wait_done(response["job_id"])
+            self.assertTrue(self.wait_until(lambda: key not in self.mon.new_cwd_busy))
+        self.assertEqual(job["status"], "done")
+        self.assertIsNone(self.mon.profiles.get("new-sid-2"))
+        cmd, path, _ = seen[-1]
+        self.assertIn("--model=m-glm", cmd)
+        self.assertFalse(Path(path).exists())
+
+    def test_remote_queue_cancel_and_jobs_still_work_with_profile_tuple(self):
+        cc, _ = self._use_temp_cc_switch(("glm",))
+        self.mon.project_cc.set(str(self.root), profile="glm")
+        entered, release = threading.Event(), threading.Event()
+        calls = []
+
+        def fake_exec(self, job, cmd, cwd, text, settings_path=None):
+            calls.append((job["id"], text))
+            if text == "first":
+                entered.set()
+                self.assertTrue(release.wait(5))
+            if settings_path:
+                cc_launch.remove_temp_settings(settings_path)
+            with self.lock:
+                job["result"] = text
+                job["status"] = "done"
+                job["finished_at"] = monitor.now_ts()
+
+        with patch.object(cc, "load_env_settings", return_value={"env": {"X": "1"}}), \
+                patch.object(monitor.Monitor, "_exec", fake_exec):
+            code, first = self.mon.send_message("existing", "first", model="opus")
+            self.assertEqual(code, 202)
+            self.assertTrue(entered.wait(2))
+            code, second = self.mon.send_message("existing", "second")
+            self.assertEqual(code, 202)
+            self.assertEqual(second["status"], "queued")
+            with self.mon.lock:
+                item = self.mon.remote_queues["existing"][0]
+            self.assertEqual(len(item), 4)
+            self.assertEqual(item[1], "second")
+            self.assertEqual(item[3], "glm")
+            code, jobs = self.mon.session_jobs("existing")
+            self.assertEqual(code, 200)
+            self.assertEqual([j["position"] for j in jobs["queued"]], [1])
+            self.assertEqual(self.mon.cancel_job("existing", second["job_id"])[0], 200)
+            release.set()
+            self.assertEqual(self.wait_done(first["job_id"])["status"], "done")
+        self.assertEqual(calls, [(first["job_id"], "first")])
+        with self.mon.lock:
+            self.assertNotIn("existing", self.mon.remote_queues)
+            self.assertNotIn("existing", self.mon.busy)
 
 
 if __name__ == "__main__":

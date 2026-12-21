@@ -23,13 +23,15 @@ from collections import Counter, OrderedDict, deque
 from pathlib import Path
 
 from scan_cache import ScanCache
-from session_preferences import (_atomic_json_dump, APPROVAL_MODES, ApprovalPreferences, EFFORT_LEVELS,
-                                 EffortPreferences, ModelPreferences, ProjectStars,
+from session_preferences import (_atomic_json_dump, APPROVAL_MODES, ApprovalPreferences,
+                                 CCSwitchProjectPreferences, EFFORT_LEVELS, EffortPreferences,
+                                 ModelPreferences, ProfilePreferences, ProjectStars,
                                  SessionMetadata, UNSET, default_model, effort_args,
-                                 model_args, validate_effort, validate_model)
-from cc_switch import CCSwitch
+                                 model_args, validate_effort, validate_model,
+                                 validate_profile_name)
+from cc_switch import CCSwitch, SwitchError, list_profiles
 
-from . import backfill, config, liveness, secret_processes, system, usage, usage_history, util
+from . import backfill, cc_launch, config, liveness, secret_processes, system, usage, usage_history, util
 from .secret_browser import browser_event
 from .secret_display import mask_text
 from .secret_pending import PendingSecrets
@@ -105,7 +107,7 @@ class Monitor:
         self.jobs = {}             # 注册表归 lock；字段归 job._owner.ready 或 lock
         self.terminal_jobs = deque()  # 首次终态完成顺序，全局保留 100 条
         self.busy = set()          # 正在执行远程消息的 session id
-        self.remote_queues = {}    # sid -> deque[(job, text, model)]，非托管一次性消息排队
+        self.remote_queues = {}    # sid -> deque[(job, text, model, profile)]，非托管一次性消息排队
         self.new_cwd_busy = set()  # 尚未取得 session id 的新会话目录
         self.hosted = {}           # hosted_id -> Hosted（服务托管的常驻进程）
         self.hosted_by_sid = {}    # session id -> Hosted
@@ -143,6 +145,10 @@ class Monitor:
             if unfinished:
                 util.safe_log(f"[hosted] 上次运行有 {unfinished} 个托管回合没跑完", flush=True)
         self.preferences = ModelPreferences(config.CLAUDE_DIR / "claude-sessions" / "preferences.json")
+        self.profiles = ProfilePreferences(
+            config.CLAUDE_DIR / "claude-sessions" / "profile-preferences.json")
+        self.project_cc = CCSwitchProjectPreferences(
+            config.CLAUDE_DIR / "claude-sessions" / "cc-switch-projects.json")
         self.approvals = ApprovalPreferences(config.CLAUDE_DIR / "claude-sessions" / "approvals.json")
         self.efforts = EffortPreferences(config.CLAUDE_DIR / "claude-sessions" / "efforts.json")
         self.metadata = SessionMetadata(config.CLAUDE_DIR / "claude-sessions" / "session-metadata.json")
@@ -150,6 +156,10 @@ class Monitor:
         self.prompts = PromptTemplates(
             config.CLAUDE_DIR / "claude-sessions" / "prompt-templates.json")
         self.cc_switch = CCSwitch(config.CLAUDE_DIR)
+        try:
+            cc_launch.sweep_stale_settings()
+        except Exception:
+            pass
         # 子代理转录默认不扫描；需要时通过 --scan-subagents 或 include_subagents=1 加载
         self.scan_subagents = False
         self.subagent_scan_lock = threading.Lock()
@@ -517,6 +527,15 @@ class Monitor:
         self.preferences.set(sid, model)
         return model
 
+    def _project_default_model(self, cwd):
+        """项目默认模型（会话列表页设置）；不读 profile 默认（由启动 patch 决定）。"""
+        if not cwd:
+            return None
+        record = self.project_cc.get(cc_launch.project_root_cwd(self, cwd))
+        if isinstance(record, dict):
+            return record.get("model")
+        return None
+
     def send_message(self, sid, text, force=False, model=UNSET, images=None,
                      expected_hosted_id=UNSET):
         try:
@@ -560,27 +579,32 @@ class Monitor:
                 if actual != expected_hosted_id:
                     return 409, {"error": "托管状态已变化，请刷新确认后再发送"}
         if h and h.needs_rehost and h.status != "exited":
-            return 409, {"error": "项目 local 配置已更改；请退出托管后重新托管以加载新配置"}
+            return 409, {"error": "项目 cc-switch 配置已更改；请退出托管后重新托管以加载新配置"}
+        with self.lock:
+            sess = self.by_sid(sid)
+        cwd = (h.cwd if h and h.status != "exited" else None) or (sess.cwd if sess else None)
+        # 生效模型：会话偏好（或显式值）→ 项目默认模型；profile 默认由启动 patch / 托管进程补
+        effective = selected if selected is not None else self._project_default_model(cwd)
         if h and ((expected_hosted_id is not UNSET and expected_hosted_id is not None)
                   or (h.status != "exited" and (h.alive() or h.control_failed or h.stopping))):
             try:
                 if model is not UNSET:
                     self.preferences.set(sid, selected)
-                return h.send(text, selected)
+                return h.send(text, effective)
             except ValueError as e:
                 return 500, {"error": str(e)}
-        with self.lock:
-            sess = self.by_sid(sid)
-            if not sess:
-                return 404, {"error": "session not found"}
-            if not sess.cwd or not os.path.isdir(sess.cwd):
-                return 400, {"error": f"session cwd unavailable: {sess.cwd}"}
+        if not sess:
+            return 404, {"error": "session not found"}
+        if not sess.cwd or not os.path.isdir(sess.cwd):
+            return 400, {"error": f"session cwd unavailable: {sess.cwd}"}
         try:
             if model is not UNSET:
                 self.preferences.set(sid, selected)
         except ValueError as e:
             return 500, {"error": str(e)}
-        job = self._new_job(sid, text, selected)
+        effective = selected if selected is not None else self._project_default_model(sess.cwd)
+        profile = cc_launch.effective_profile(self, sid, sess.cwd)
+        job = self._new_job(sid, text, effective)
         with self.lock:
             queued = sid in self.busy
             # 在占用 busy 的同一临界区复核：检查目录/保存偏好期间可能已启动托管。
@@ -598,7 +622,8 @@ class Monitor:
             if error:
                 self._terminal_job_locked(job, "failed", error=error)
             elif queued:
-                self.remote_queues.setdefault(sid, deque()).append((job, text, selected))
+                self.remote_queues.setdefault(sid, deque()).append(
+                    (job, text, effective, profile))
             else:
                 self.busy.add(sid)
                 if sid in self.secret_writer_epochs:
@@ -609,19 +634,35 @@ class Monitor:
         if error:
             return code, {"error": error}
         if not queued:
-            threading.Thread(target=self._run_job, args=(sess, job, text, selected), daemon=True).start()
+            threading.Thread(target=self._run_job,
+                             args=(sess, job, text, effective, profile),
+                             daemon=True).start()
         return 202, {"job_id": job["id"], "status": status, "text": mask_text(message_text(text))}
 
-    def _run_job(self, sess, job, text, selected_model=None):
+    def _run_job(self, sess, job, text, selected_model=None, profile=None):
         # 一个线程顺序消费这一批，出错也不能把后面的消息永久留在队列里。
         while True:
+            settings_path = None
             try:
                 self.emit(sess, "remote_message_sent", {"job": job["id"], "text": job["text"]})
+                patch = cc_launch.profile_patch(self, profile)
                 cmd = [self.claude_bin, "-p", f"--resume={sess.id}", "--output-format", "json"]
-                cmd += model_args(self.claude_args, selected_model)
+                if patch is not None:
+                    clean_args, settings_path = cc_launch.prepare_profile_launch(
+                        self.claude_args, patch)
+                    launch_model = cc_launch.launch_model(selected_model, patch, clean_args)
+                    cmd += model_args(clean_args, launch_model)
+                    cmd += ["--settings", str(settings_path)]
+                else:
+                    cmd += model_args(self.claude_args, selected_model)
                 util.safe_log(f"[msg] job {job['id']} 会话 {sess.id} 开始")
-                self._exec(job, cmd, sess.cwd, text)
+                self._exec(job, cmd, sess.cwd, text, settings_path=settings_path)
+            except SwitchError as exc:
+                cc_launch.remove_temp_settings(settings_path)
+                with self.lock:
+                    self._terminal_job_locked(job, "failed", error=exc.message)
             except Exception as exc:
+                cc_launch.remove_temp_settings(settings_path)
                 with self.lock:
                     self._terminal_job_locked(job, "failed", error=str(exc))
             finally:
@@ -647,9 +688,13 @@ class Monitor:
                 util.safe_log(f"[msg] 任务通知失败: {exc}")
             if not next_item:
                 return
-            job, text, selected_model = next_item
+            if len(next_item) >= 4:
+                job, text, selected_model, profile = next_item
+            else:
+                job, text, selected_model = next_item
+                profile = None
 
-    def _exec(self, job, cmd, cwd, text):
+    def _exec(self, job, cmd, cwd, text, settings_path=None):
         """同步跑一轮；结果先存局部，最终在 owner 锁下一次提交。"""
         result, result_sid, error = None, None, None
         stream_json = isinstance(text, list)
@@ -712,6 +757,8 @@ class Monitor:
         except Exception as e:
             error = str(e)
         finally:
+            # 一次性进程结束（含超时/异常）必须删掉临时 settings，不能残留凭据
+            cc_launch.remove_temp_settings(settings_path)
             with self.lock:
                 self._terminal_job_locked(job, "failed" if error else "done",
                                           result=result, result_session_id=result_sid, error=error,
@@ -719,7 +766,7 @@ class Monitor:
                 sid = job["session"]
             self.queue_changed(sid)
 
-    def new_session(self, cwd, text, model=UNSET, images=None):
+    def new_session(self, cwd, text, model=UNSET, images=None, profile=UNSET):
         """在 cwd 启动一个全新会话；返回 job_id。"""
         try:
             content = message_content(text, images)
@@ -731,6 +778,18 @@ class Monitor:
             selected = validate_model(None if model is UNSET else model)
         except ValueError as e:
             return 400, {"error": str(e)}
+        explicit_profile = None
+        if profile is not UNSET and profile is not None:
+            try:
+                explicit_profile = validate_profile_name(profile)
+            except ValueError as e:
+                return 400, {"error": str(e)}
+            try:
+                available = list_profiles(self.cc_switch.profile_dir)
+            except Exception:
+                available = []
+            if explicit_profile not in available:
+                return 400, {"error": "所选 profile 不存在或不可用"}
         operation = self.cc_switch.operation(cwd)
         with operation:
             key = os.path.normcase(str(Path(cwd).resolve()))
@@ -741,25 +800,54 @@ class Monitor:
             job = self._new_job(None, content, selected)
             with self.lock:
                 job["status"] = "running"
-            threading.Thread(target=self._run_new_job, args=(cwd, job, content, selected, key), daemon=True).start()
+            threading.Thread(target=self._run_new_job,
+                             args=(cwd, job, content, selected, key,
+                                   explicit_profile, selected), daemon=True).start()
         return 202, {"job_id": job["id"], "status": "running", "text": mask_text(message_text(content))}
 
-    def _run_new_job(self, cwd, job, text, selected_model=None, cwd_key=None):
+    def _run_new_job(self, cwd, job, text, selected_model=None, cwd_key=None,
+                     explicit_profile=None, explicit_model=None):
+        settings_path = None
         try:
+            launch_profile = cc_launch.effective_profile(
+                self, None, cwd,
+                override=explicit_profile if explicit_profile is not None else UNSET)
+            patch = cc_launch.profile_patch(self, launch_profile)
+            resolved_model = (explicit_model if explicit_model is not None
+                              else cc_launch.effective_model(self, None, cwd))
+            launch = cc_launch.launch_model(resolved_model, patch, self.claude_args)
             cmd = [self.claude_bin, "-p", "--output-format", "json"]
-            cmd += model_args(self.claude_args, selected_model)
+            if patch is not None:
+                clean_args, settings_path = cc_launch.prepare_profile_launch(
+                    self.claude_args, patch)
+                cmd += model_args(clean_args, launch)
+                cmd += ["--settings", str(settings_path)]
+            else:
+                cmd += model_args(self.claude_args, launch)
             util.safe_log(f"[msg] job {job['id']} 新会话 (cwd={cwd}) 开始")
-            self._exec(job, cmd, cwd, text)
+            self._exec(job, cmd, cwd, text, settings_path=settings_path)
             sid = job.get("result_session_id")
-            if sid and selected_model is not None:
-                try:
-                    self.preferences.bind(sid, selected_model)
-                except ValueError as e:
-                    with self.lock:
-                        job["preference_error"] = str(e)
+            if sid:
+                if explicit_model is not None:
+                    try:
+                        self.preferences.bind(sid, explicit_model)
+                    except ValueError as e:
+                        with self.lock:
+                            job["preference_error"] = str(e)
+                if explicit_profile is not None:
+                    try:
+                        self.profiles.bind(sid, explicit_profile)
+                    except ValueError as e:
+                        with self.lock:
+                            job["preference_error"] = str(e)
             util.safe_log(f"[msg] job {job['id']} {job['status']} 新会话={sid}"
                   + (f": {job['error']}" if job["error"] else ""), flush=True)
+        except SwitchError as exc:
+            cc_launch.remove_temp_settings(settings_path)
+            with self.lock:
+                self._terminal_job_locked(job, "failed", error=exc.message)
         except Exception as exc:
+            cc_launch.remove_temp_settings(settings_path)
             with self.lock:
                 self._terminal_job_locked(job, "failed", error=str(exc))
         finally:
@@ -895,7 +983,8 @@ class Monitor:
             self.emit(sess, "queue_changed", {"session": sid})
 
     def host_session(self, cwd, resume_id, text, force=False, model=UNSET,
-                     approval=None, effort=UNSET, images=None, resume_source=None):
+                     approval=None, effort=UNSET, images=None, resume_source=None,
+                     profile=UNSET):
         try:
             content = message_content(text, images)
         except ValueError as e:
@@ -933,7 +1022,8 @@ class Monitor:
                 return 400, {"error": f"cwd unavailable: {cwd}"}
             with self.cc_switch.operation(cwd):
                 code, result = self._host_session_locked(cwd, resume_id, content, force, model,
-                                                         approval, effort, resume_source=resume_source)
+                                                         approval, effort, resume_source=resume_source,
+                                                         profile=profile)
                 started = code == 202
                 return code, result
         finally:
@@ -944,7 +1034,8 @@ class Monitor:
                     self.starting_sids.discard(resume_id)
 
     def _host_session_locked(self, cwd, resume_id, text, force=False, model=UNSET,
-                             approval=None, effort=UNSET, resume_source=None):
+                             approval=None, effort=UNSET, resume_source=None,
+                             profile=UNSET):
         """启动并托管常驻进程；resume_id 为空则新建会话。
 
         resume_source 是续跑时被销掉的那条记录（{"sid", "rec"}），原样交给 Hosted：
