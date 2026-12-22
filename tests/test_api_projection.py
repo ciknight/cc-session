@@ -22,9 +22,12 @@ class ProjectPreferences:
 
 
 class FakeCCSwitch:
-    def __init__(self, summaries=None, missing=()):
+    def __init__(self, summaries=None, missing=(), status=None):
         self.summaries = summaries or {}
         self.missing = set(missing)
+        self.status_payload = status
+        self.status_calls = []
+        self.active_calls = []
 
     def profile_summary(self, name):
         from cc_switch import SwitchError
@@ -32,6 +35,24 @@ class FakeCCSwitch:
         if name in self.missing or name not in self.summaries:
             raise SwitchError(404, "cc-switch profile 不存在")
         return self.summaries[name]
+
+    def status(self, cwd=None):
+        self.status_calls.append(cwd)
+        if self.status_payload is None:
+            raise AttributeError("status")
+        return self.status_payload
+
+    def active_profile(self, cwd=None):
+        self.active_calls.append(cwd)
+        if self.status_payload is None:
+            raise AttributeError("active_profile")
+        view = self.status_payload.get("global_view") or {}
+        name = view.get("profile") if isinstance(view, dict) else None
+        if isinstance(name, str) and name and name not in (
+                "(modified)", "(mixed)", "(unknown)"):
+            return name
+        current = self.status_payload.get("current_profile")
+        return current if isinstance(current, str) and current else None
 
 
 def summary(name, model=None, effort=None):
@@ -214,6 +235,23 @@ class ApiProjectionTests(unittest.TestCase):
         self.assertIsNone(projection["effective_profile"])
         self.assertIsNone(projection["project_profile"])
         self.assertFalse(projection["effective_profile_missing"])
+
+    def test_default_profile_name_prefers_project_then_active_cc_switch_profile(self):
+        mon = SimpleNamespace(cc_switch=FakeCCSwitch(
+            status={"global_view": {"profile": "glm"}, "current_profile": None}))
+        self.assertEqual(http_api.default_profile_name(mon, "/proj", "proj-profile"), "proj-profile")
+        self.assertEqual(mon.cc_switch.active_calls, [], "项目默认已设置时无需查询全局状态")
+        self.assertEqual(http_api.default_profile_name(mon, "/proj", None), "glm")
+        self.assertEqual(mon.cc_switch.active_calls, ["/proj"])
+        self.assertEqual(mon.cc_switch.status_calls, [], "只走轻量读取，不调用完整 status")
+        # 全局视图是合成标记时回退到 local 当前 profile；都没有则保持 None
+        mon.cc_switch = FakeCCSwitch(
+            status={"global_view": {"profile": "(mixed)"}, "current_profile": "local"})
+        self.assertEqual(http_api.default_profile_name(mon, "/proj", None), "local")
+        mon.cc_switch = FakeCCSwitch(status={"global_view": {"profile": "(unknown)"}})
+        self.assertIsNone(http_api.default_profile_name(mon, "/proj", None))
+        mon.cc_switch = FakeCCSwitch()
+        self.assertIsNone(http_api.default_profile_name(mon, "/proj", None))
 
     def test_merge_hosted_retry_adds_normalized_error(self):
         retry = {"attempt": 2, "max_retries": 10, "error_status": 503,

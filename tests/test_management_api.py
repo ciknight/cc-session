@@ -613,7 +613,24 @@ class ManagementAPITests(unittest.TestCase):
         self.assertEqual(result["profiles"], ["safe"])
         self.assertEqual(result["default_model"], "arg-model")
         self.assertEqual(result["default_effort"], "high")
+        self.assertIsNone(result["default_profile"])
         status.assert_called_once_with(str(self.project))
+
+    def test_default_profile_falls_back_to_active_cc_switch_profile(self):
+        payload = {"profiles": ["safe"], "global_view": {"profile": "safe"}, "current_profile": None}
+        with patch.object(self.mon.cc_switch, "status", return_value=payload) as status, \
+                patch.object(self.mon.cc_switch, "active_profile",
+                             return_value="safe") as active:
+            result = json.load(self.request("/cc-switch?cwd=" + str(self.project)))
+            detail = json.load(self.request("/sessions/sid-1"))
+            snapshot = self.snapshot("sid-1")[0]
+        self.assertEqual(result["project_profile"], None)
+        self.assertEqual(result["default_profile"], "safe")
+        self.assertEqual(detail["default_profile"], "safe")
+        self.assertEqual(snapshot["default_profile"], "safe")
+        status.assert_called_once_with(str(self.project))
+        active.assert_any_call(str(self.project))
+        self.assertEqual(active.call_count, 2, "详情与快照各轻量读取一次，不重复调用 status")
 
     def test_session_detail_exposes_effective_defaults(self):
         self.mon.claude_args = ["--model", "arg-model", "--effort=high"]
@@ -939,6 +956,7 @@ class ManagementAPITests(unittest.TestCase):
         self.assertEqual(detail["effective_profile"], "glm")
         self.assertFalse(detail["effective_profile_missing"])
         self.assertEqual(detail["project_profile"], "glm")
+        self.assertEqual(detail["default_profile"], "glm")
         self.assertEqual(detail["project_model"], "proj-model")
         self.assertEqual(detail["profile_default_model"], glm_summary["default_model"])
         self.assertEqual(detail["profile_effort"], glm_summary["default_effort"])
@@ -960,11 +978,12 @@ class ManagementAPITests(unittest.TestCase):
         session_snapshot = self.snapshot("sid-1")[0]
         for key in ("selected_profile", "effective_profile", "effective_profile_missing",
                     "project_profile", "project_model", "profile_default_model",
-                    "profile_effort", "default_model", "active_model"):
+                    "profile_effort", "default_model", "active_model", "default_profile"):
             self.assertEqual(session_snapshot[key], detail[key], key)
         cc_state = json.load(self.request(
             "/cc-switch?cwd=" + urllib.parse.quote(str(self.project))))
         self.assertEqual(cc_state["project_profile"], "glm")
+        self.assertEqual(cc_state["default_profile"], "glm")
         self.assertEqual(cc_state["project_model"], "proj-model")
         self.assertEqual(cc_state["project_default_model"], "proj-model")
         self.assertEqual(cc_state["project_default_effort"],

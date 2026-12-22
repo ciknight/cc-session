@@ -440,7 +440,10 @@ uv run monitor.py --webhook http://localhost:3000/hook
   `default_effort`（只来自 `--claude-args`）并另给 `project_default_model`/
   `project_default_effort`（项目模型/项目 profile 默认 → `--claude-args`）。
   前端「默认」选项据此显示 `默认（<模型>）`、`默认（<档位>）` / `默认（模型默认）`，
-  未知时保留原文案。
+  未知时保留原文案。配置下拉的 `项目默认（…）` 标签在项目默认未设置时显示当前生效的
+  cc-switch profile（detail 与 `GET /cc-switch?cwd=` 的 `default_profile`：项目默认 →
+  全局/项目/本地设置层生效 profile，`(modified)`/`(mixed)`/`(unknown)` 回退 local
+  `current_profile`），新建页与会话页共用同一标签逻辑。
 - **cc-switch 完整并入（profile / env / 管理页）**：`cc_switch.py` 是 cc-switch 的 Python
   完整实现，数据目录沿用 `~/.cc-switch/`（`base.json`、`private.json`、`profiles/`、
   `state.json`、`profiles.manifest.json`、`backups/`、`.write-lock`），不调用外部 CLI；

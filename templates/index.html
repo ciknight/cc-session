@@ -1180,7 +1180,7 @@ function fetchProfileSummary(name, force = false){
   return request;
 }
 function composerCcState(key){
-  return composerCcStates[key] ||= {initialized: false, profiles: [], projectProfile: null, projectModel: null,
+  return composerCcStates[key] ||= {initialized: false, profiles: [], projectProfile: null, defaultProfile: null, projectModel: null,
     projectDefaultModel: null, projectDefaultEffort: null, claudeDefaultModel: null, claudeDefaultEffort: null,
     selectedProfile: null, effectiveProfile: null,
     profileDefaultModel: null, profileDefaultEffort: null, missing: false, detailApplied: false,
@@ -1243,6 +1243,10 @@ function applyCcSwitchData(key, data){
   if("initialized" in data) st.initialized = !!data.initialized;
   if(Array.isArray(data.profiles)) st.profiles = data.profiles.filter(name => typeof name === "string" && name);
   if("project_profile" in data) st.projectProfile = typeof data.project_profile === "string" && data.project_profile ? data.project_profile : null;
+  if("default_profile" in data)
+    st.defaultProfile = typeof data.default_profile === "string" && data.default_profile ? data.default_profile : null;
+  else if("project_profile" in data)
+    st.defaultProfile = st.projectProfile;
   if("project_model" in data) st.projectModel = typeof data.project_model === "string" && data.project_model ? data.project_model : null;
   if("default_model" in data) st.claudeDefaultModel = typeof data.default_model === "string" && data.default_model ? data.default_model : null;
   if("default_effort" in data) st.claudeDefaultEffort = typeof data.default_effort === "string" && data.default_effort ? data.default_effort : null;
@@ -1271,7 +1275,7 @@ function updateProfileSelect(key){
     if(option.dataset) option.dataset.kind = kind;
     sel.appendChild(option);
   };
-  add(profileChoiceLabel(st.projectProfile), PROFILE_DEFAULT_CHOICE, "default");
+  add(profileChoiceLabel(st.defaultProfile), PROFILE_DEFAULT_CHOICE, "default");
   for(const name of names) add(name, "profile:" + name, "profile");
   if(draft.value && !names.includes(draft.value))
     add(`${draft.value}（不存在）`, "profile:" + draft.value, "missing");
@@ -1363,7 +1367,7 @@ function syncDefaultOptionLabels(key){
   setComposerOptionLabel(document.getElementById("modelsel"), defaultModelChoice,
     defaultModelOptionLabel(state.model));
   setComposerOptionLabel(document.getElementById("profilesel"), PROFILE_DEFAULT_CHOICE,
-    profileChoiceLabel(composerCcState(key).projectProfile));
+    profileChoiceLabel(composerCcState(key).defaultProfile));
   const effortLabel = state.effortKnown
     ? (state.effort ? `默认（${state.effort}）` : "默认（模型默认）")
     : "默认";
@@ -1884,6 +1888,10 @@ function applySessionProfileDetail(d){
   st.selectedProfile = typeof d.selected_profile === "string" && d.selected_profile ? d.selected_profile : null;
   st.effectiveProfile = typeof d.effective_profile === "string" && d.effective_profile ? d.effective_profile : null;
   st.projectProfile = typeof d.project_profile === "string" && d.project_profile ? d.project_profile : null;
+  if("default_profile" in d)
+    st.defaultProfile = typeof d.default_profile === "string" && d.default_profile ? d.default_profile : null;
+  else
+    st.defaultProfile = st.projectProfile;
   st.projectModel = typeof d.project_model === "string" && d.project_model ? d.project_model : null;
   st.profileDefaultModel = typeof d.profile_default_model === "string" && d.profile_default_model ? d.profile_default_model : null;
   st.profileDefaultEffort = typeof d.profile_effort === "string" && d.profile_effort ? d.profile_effort : null;

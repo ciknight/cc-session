@@ -1011,6 +1011,7 @@ class CCSwitchOperationTests(unittest.TestCase):
         self.assertEqual(view["scope"], "global")
         self.assertEqual(view["source_path"], str(self.settings_path))
         self.assertEqual(view["profile"], "glm")
+        self.assertEqual(self.app.active_profile(None), "glm")
         self.assertEqual(view["model"], "global-model")
         self.assertEqual(view["base_url"], "https://global.test/…")
         self.assertTrue(view["token_set"])
@@ -1037,6 +1038,7 @@ class CCSwitchOperationTests(unittest.TestCase):
         self.assertEqual(view["scope"], "local")
         self.assertEqual(view["source_path"], str(target))
         self.assertEqual(view["profile"], "local-profile")
+        self.assertEqual(self.app.active_profile(str(self.project)), "local-profile")
         self.assertEqual(view["model"], "local-model")
         self.assertEqual(view["base_url"], "https://local.test")
         self.assertTrue(view["token_set"])
@@ -1055,6 +1057,7 @@ class CCSwitchOperationTests(unittest.TestCase):
         target.unlink()
         view = self.app.status(None)["global_view"]
         self.assertEqual(view["profile"], "(modified)")
+        self.assertIsNone(self.app.active_profile(None))
 
     def test_env_settings_missing_profile_and_uninitialized_errors(self):
         with self.assertRaises(SwitchError) as caught:

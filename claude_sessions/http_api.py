@@ -127,6 +127,41 @@ def _profile_default_effort(summary):
     return value if value in EFFORT_LEVELS else None
 
 
+_PROFILE_SENTINELS = {"(modified)", "(mixed)", "(unknown)"}
+
+
+def _status_default_profile(status):
+    """从 cc-switch status 取当前实际生效的 profile 名（全局/项目/本地设置层）。"""
+    if not isinstance(status, dict):
+        return None
+    view = status.get("global_view")
+    if isinstance(view, dict):
+        name = view.get("profile")
+        if isinstance(name, str) and name and name not in _PROFILE_SENTINELS:
+            return name
+    current = status.get("current_profile")
+    if isinstance(current, str) and current:
+        return current
+    return None
+
+
+def default_profile_name(mon, cwd, project_profile=None):
+    """界面「项目默认」选项展示的 profile：项目默认优先，未设置时回退当前生效配置。"""
+    if isinstance(project_profile, str) and project_profile:
+        return project_profile
+    switch = getattr(mon, "cc_switch", None)
+    if switch is None:
+        return None
+    try:
+        active = getattr(switch, "active_profile", None)
+        if callable(active):
+            name = active(cwd)
+            return name if isinstance(name, str) and name else None
+        return _status_default_profile(switch.status(cwd))
+    except (AttributeError, TypeError, ValueError, OSError, SwitchError):
+        return None
+
+
 def cc_projection(mon, sid, cwd, roots=None):
     """列表/详情共用的 cc-switch 投影；不包含任何凭据或配置原文。"""
     profiles = getattr(mon, "profiles", None)
@@ -168,6 +203,7 @@ def _cc_switch_payload(mon, cwd=None):
         "default_effort": default_cli_effort(mon.claude_args),
         "project_profile": None,
         "project_model": None,
+        "default_profile": _status_default_profile(status),
         "project_default_model": None,
         "project_default_effort": None,
     }
@@ -186,6 +222,7 @@ def _cc_switch_payload(mon, cwd=None):
         payload.update({
             "project_profile": project_profile,
             "project_model": project_model,
+            "default_profile": project_profile or _status_default_profile(status),
             "project_default_model": (project_model or profile_model
                                       or default_cli_model(mon.claude_args)),
             "project_default_effort": profile_effort or default_cli_effort(mon.claude_args),
@@ -887,7 +924,9 @@ def make_handler(mon, refresh_interval):
                 roots = cc_launch.normalized_project_map(pmap)
                 mon.with_metadata(d)
                 d["selected_model"] = mon.preferences.get(sid)
-                d.update(cc_projection(mon, sid, s.cwd, roots=roots))
+                projection = cc_projection(mon, sid, s.cwd, roots=roots)
+                d.update(projection)
+                d["default_profile"] = default_profile_name(mon, s.cwd, projection["project_profile"])
                 d["active_model"] = active_model(mon, sid, d.get("model"), s.cwd, roots=roots)
                 d["default_model"] = default_model_value(mon, sid, d, s.cwd, roots=roots)
                 merge_hosted_retry(mon, sid, d)
@@ -1829,7 +1868,10 @@ def make_handler(mon, refresh_interval):
                 if detail:
                     cwd = s.cwd if s else detail.get("cwd")
                     roots = cc_launch.normalized_project_map(pmap)
-                    detail.update(cc_projection(mon, only, cwd, roots=roots))
+                    projection = cc_projection(mon, only, cwd, roots=roots)
+                    detail.update(projection)
+                    detail["default_profile"] = default_profile_name(
+                        mon, cwd, projection["project_profile"])
                     detail["active_model"] = active_model(mon, only, detail.get("model"), cwd,
                                                           roots=roots)
                     detail["default_model"] = default_model_value(mon, only, detail, cwd,

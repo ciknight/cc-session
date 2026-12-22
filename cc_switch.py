@@ -1030,6 +1030,23 @@ class CCSwitch:
         except (SwitchError, OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
             return None
 
+    def active_profile(self, cwd=None):
+        """当前生效的 cc-switch profile（全局/项目/本地设置层），供默认标签轻量读取。"""
+        project = None
+        target = None
+        if cwd is not None:
+            project, target = self._target(cwd)
+        name = self._global_view(project).get("profile")
+        if isinstance(name, str) and name and name not in (
+                "(modified)", "(mixed)", "(unknown)"):
+            return name
+        if target is not None:
+            local = self._read_local_tolerant(target)
+            current = local.get("_ccSwitchProfile") if isinstance(local, dict) else None
+            if isinstance(current, str) and current:
+                return current
+        return None
+
     def status(self, cwd=None):
         result = self._global_status()
         project = None

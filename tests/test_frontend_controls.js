@@ -3032,6 +3032,47 @@ test('新建会话配置下拉：草稿随 /new 与 /hosted 提交，模型不�
   assert.equal(b.node('modelcustom').hidden, false);
 });
 
+test('配置下拉默认项：项目默认未设置时新建页与会话页统一显示生效 profile', async () => {
+  const ccPayload = {initialized: true, available: true, profiles: ['glm', 'gpt'], builtin_profiles: ['glm'],
+    project_profile: null, project_model: null, default_profile: 'glm',
+    project_default_model: null, project_default_effort: null, default_model: null, default_effort: null,
+    model_options: []};
+  const b = boot(async url => {
+    if (url === '/cc-switch?cwd=%2Fproject') return response(ccPayload);
+    throw Error('unexpected fetch ' + url);
+  });
+  b.run('view={project:"/project",session:null,new:true}; renderNewSession({cwd:"/project"})');
+  await flush(); await flush();
+  assert.deepEqual(b.node('profilesel').options.map(o => [o.textContent, o.value]), [
+    ['项目默认（glm）', 'default'], ['glm', 'profile:glm'], ['gpt', 'profile:gpt'],
+  ]);
+
+  const detail = {
+    id: 'sid', cwd: '/project', project: '/project', state: 'idle',
+    selected_model: null, selected_profile: null, effective_profile: null,
+    effective_profile_missing: false, project_profile: null, project_model: null,
+    default_profile: 'glm', profile_default_model: null, profile_effort: null,
+    default_model: null, default_effort: null, default_effort_known: false,
+    active_model: null, commands: [], tokens: {}, tool_uses: {}, user_msgs: 0,
+    assistant_msgs: 0, subagents: [], tasks: [],
+  };
+  const s = boot(async (url, opts = {}) => {
+    const method = opts.method || 'GET';
+    if (url === '/sessions/sid' && method === 'GET') return response(detail);
+    if (url.startsWith('/sessions/sid/messages')) return response({size: 1, total: 0, end: 0, start: 0, has_more: false, messages: []});
+    if (url === '/sessions/sid/jobs') return response({session: 'sid', running: [], queued: [], recent: []});
+    if (url === '/cc-switch?cwd=%2Fproject') return response(ccPayload);
+    throw Error('unexpected fetch ' + method + ' ' + url);
+  });
+  s.context.setTimeout = () => 0;
+  s.context.clearTimeout = () => {};
+  s.run('view={project:"/project",session:"sid",new:false}; renderConversation("sid",true)');
+  await flush(); await flush();
+  assert.deepEqual(s.node('profilesel').options.map(o => [o.textContent, o.value]), [
+    ['项目默认（glm）', 'default'], ['glm', 'profile:glm'], ['gpt', 'profile:gpt'],
+  ]);
+});
+
 test('详情轮询切换生效配置刷新模型选项与默认标签，不覆盖已改草稿', async () => {
   const requests = [];
   const b = boot(async url => {
