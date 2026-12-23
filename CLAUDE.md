@@ -13,6 +13,14 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 uv run monitor.py                    # 启动服务（默认 http://0.0.0.0:8765）
 uv run monitor.py --port 9000 --stale 600
 uv run monitor.py --webhook http://localhost:3000/hook
+
+# cc-switch 命令模式（与 `uv run monitor.py cc-switch ...` 等价，直接复用 cc_switch.py）
+uv run cc-switch list
+uv run cc-switch status
+uv run cc-switch use [--apply-template] <profile> [--local]
+uv run cc-switch local [--apply-template] <profile>
+uv run cc-switch env [--print] <profile> [args...]   # 临时 settings 启动终端 claude
+uv run cc-switch init | sync | add <name> | edit [profile|--base|--private] | remove <profile>
 ```
 
 打开看板，选择项目后点工具栏「密钥检查」即可只读检查该项目已登记的主会话（含归档、归并的子目录
@@ -69,7 +77,8 @@ uv run monitor.py --webhook http://localhost:3000/hook
   `prompts.py` — 常用提示词模板的服务端 JSON 存储（原子写、mtime 自动重载、数量/长度/字符校验）；
   `fileview.py` — 文件预览的分类、文本解码（BOM/UTF-16 启发 → utf-8 → gb18030 回退）与单段 Range 解析；
   `cc_launch.py` — cc-switch profile 启动辅助（临时 `--settings` 文件、用户 settings/hook 合并、解析优先级）；
-  `util.py` — 纯工具函数；`config.py` — 路径与可调常量；
+  `cc_switch_cli.py` — `cc-switch` 命令模式（复用 `cc_switch.CCSwitch` / `cc_launch` / `util`，
+  切换后通知看板标记托管失效）；`util.py` — 纯工具函数；`config.py` — 路径与可调常量；
   `hook.py` — hook 客户端；`app.py` — CLI 入口与完整用法文档
 
 **可替换依赖约定**：`config` 常量、`system` 电源/采样函数、`util.now_ts` 时钟一律以
@@ -172,7 +181,9 @@ uv run monitor.py --webhook http://localhost:3000/hook
    `GET /cc-switch/profile/edit?name=`、`GET/POST /cc-switch/base`、`POST /cc-switch/init`、
    `POST /cc-switch/sync`、`POST /cc-switch/profiles`、`POST /cc-switch/profiles/update`、
    `DELETE /cc-switch/profiles/<name>`、`POST /cc-switch/global`、`POST /cc-switch/local`、
-   `POST /cc-switch/project`（项目默认 profile+模型）、`POST /sessions/<id>/profile`（会话覆盖，
+   `POST /cc-switch/project`（项目默认 profile+模型）、`POST /cc-switch/invalidate`（仅回环：
+   命令模式直接改配置后通知看板标记受影响存活托管 `needs_rehost`，scope 为 `global`/`local`/`profiles`）、
+   `POST /sessions/<id>/profile`（会话覆盖，
    可带 `model`）；`/new`、`/hosted` 接受可选 `profile`。管理页路由 `GET /profiles` 与
    `/usage` 一样回 SPA 模板。所有写接口沿用 JSON Content-Type / 同源校验与固定错误文案。
    `GET /system` 返回宿主机 CPU/内存快照（psutil），`POST /system/power` 执行重启/关机/睡眠（Popen 不等待、Windows 重启/关机带 /t 3 缓冲），
@@ -468,8 +479,15 @@ uv run monitor.py --webhook http://localhost:3000/hook
   一次性消息结束/超时、托管退出/关闭/启动失败都清理（启动清扫 >24h 遗留），没有 profile 时
   保持原行为。切换配置/编辑 profile/改凭据/base/sync/global 会把受影响的存活托管标
   `needs_rehost`（不杀进程，新消息返回需重托的 409）；项目/会话切换时忙碌托管返回 409。
-  列表页 cc-switch 面板设项目默认（不写项目文件）并保留 local 应用；composer 配置下拉按会话
-  覆盖并联动模型选项；profile 被删后启动给固定错误不回退，详情标 `effective_profile_missing`。
+  列表页 cc-switch 面板只保留 local 持久应用，不提供 env 项目默认设置；composer 配置下拉按会话
+  覆盖并联动模型选项，会话页在托管中禁用（先退出托管再切换）；profile 被删后启动给固定错误不回退，详情标 `effective_profile_missing`。
+  **命令模式**：`pyproject.toml` 的 console script `cc-switch` 与 `monitor.py cc-switch` 入口都调用
+  `cc_switch_cli.py`，直接复用 `CCSwitch` 的校验/文件锁/备份/Git 保护与 `cc_launch` 的临时 settings，
+  覆盖 `init`/`sync`/`list`/`status`/`use`/`local`/`env`/`add`/`edit`/`remove`；
+  `use`/`local` 支持 `--apply-template`（合并 base.json 的其余设置），切换/初始化/同步/删除后尽力
+  `POST /cc-switch/invalidate` 通知运行中的看板（`CLAUDE_SESSIONS_URL` 或 `--url`，不可达静默跳过）；
+  `status`/`env --print` 脱敏凭据，`env`/`local` 提示可能继承的下层设置键；`edit` 在 CLI 中按
+  `$VISUAL`/`$EDITOR` 打开目标文件，`env` 退出时清理临时文件。
 - **fast mode（`/fast`）**：仅托管会话，会话级、不持久化（CLI 自身语义即 "this session only"，
   与计费相关，重托管回到关闭）。CLI 在 SDK（stream-json）模式下默认 `sdk_opt_in_required`，
   opt-in 靠 flagSettings（`--settings` 或 `apply_flag_settings` control）里的 `fastMode: true`，
@@ -609,8 +627,8 @@ uv run monitor.py --webhook http://localhost:3000/hook
   `/pending` 为全局待处理会话列表（header「待审批 N」徽章入口），只导航到原审批详情、不复制表单；
   `/hosted` 为托管会话列表页（进程 JSON 走 `/hosted/list`；header「托管 N」徽章入口，点击卡片进对话）；
   `/usage` 为用量面板（header「用量」按钮入口），数据来自 `GET /usage/stats`；
-  `/profiles` 为 cc-switch 配置管理页（header「配置」按钮入口）；会话列表页 cc-switch 面板设 env
-  项目默认（不写项目文件）并保留 local 应用，发送框配置下拉按会话覆盖并联动模型选项。
+  `/profiles` 为 cc-switch 配置管理页（header「配置」按钮入口）；会话列表页 cc-switch 面板只保留
+  local 应用（不提供 env 项目默认设置），发送框配置下拉按会话覆盖并联动模型选项。
   `GET /pending`、`GET /hosted`、`GET /profiles`、
   `GET /p/...` 与 `/` 一样回退渲染同一 SPA 模板。导航统一走 `navigate`（`pushState`），
   首页自动选中项目时用 `replaceState` 避免多余历史记录；`popstate` 重新解析地址并恢复视图。

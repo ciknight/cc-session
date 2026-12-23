@@ -2713,44 +2713,26 @@ test('配置管理页：初始化、凭据编辑、base、同步、profile 增�
   assert.match(b.node('profstate').innerHTML, /已删除 profile：custom/);
 });
 
-test('列表页 cc-switch 面板：env 项目默认保存/清除与 local 应用', async () => {
+test('列表页 cc-switch 面板：只保留 local 应用，不提供 env 项目默认', async () => {
   const requests = [];
-  let projectProfile = 'glm', projectModel = 'm-project';
   const mkStatus = () => ({
     initialized: true, available: true, env_available: true, reason: null,
     token_set: true, base_url: 'https://api.example/…',
     profiles: ['glm', 'gpt'], builtin_profiles: ['glm'], model_options: [],
     current_profile: 'glm', target_cwd: '/p', target_path: '/p/.claude/settings.local.json',
     revision: 'r1',
-    project_profile: projectProfile, project_model: projectModel,
-    project_default_model: projectModel || (projectProfile === 'gpt' ? 'gpt-opus' : 'glm-opus'),
+    project_profile: 'glm', project_model: 'm-project',
+    project_default_model: 'm-project',
     project_default_effort: 'high',
     global_view: {scope: 'project-local', source_path: '/p/.claude/settings.local.json',
       profile: 'glm', model: null, base_url: null, token_set: false},
     default_model: null, default_effort: null,
   });
-  const summaries = {
-    glm: {name: 'glm', builtin: true, default_model: 'glm-opus', default_effort: 'high',
-      model_options: [{name: 'Opus: glm-opus', model: 'glm-opus'}, {name: 'Sonnet: glm-sonnet', model: 'glm-sonnet'}]},
-    gpt: {name: 'gpt', builtin: false, default_model: 'gpt-opus', default_effort: 'medium',
-      model_options: [{name: 'Opus: gpt-opus', model: 'gpt-opus'}]},
-  };
   const b = boot(async (url, opts = {}) => {
     const method = opts.method || 'GET';
     const body = opts.body ? JSON.parse(opts.body) : null;
     requests.push([url, method, body, opts.headers || {}]);
     if (url === '/cc-switch?cwd=%2Fp' && method === 'GET') return response(mkStatus());
-    if (url.startsWith('/cc-switch/profile?')) {
-      const name = decodeURIComponent(url.split('name=')[1]);
-      return response(summaries[name]);
-    }
-    if (url === '/cc-switch/project' && method === 'POST') {
-      const oldProfile = projectProfile;
-      projectProfile = body.profile;
-      projectModel = body.model;
-      return response({project_profile: projectProfile, project_model: projectModel,
-        affected_hosted: projectProfile !== oldProfile ? 1 : 0});
-    }
     if (url === '/cc-switch/local' && method === 'POST') {
       return response({...mkStatus(), revision: 'r2', backed_up: true,
         backup_path: '/home/.cc-switch/backups/settings.local.json.1.bak',
@@ -2764,68 +2746,14 @@ test('列表页 cc-switch 面板：env 项目默认保存/清除与 local 应用
   await flush();
   assert.match(b.node('main').innerHTML, /cc-switch 配置/);
   const bodyHtml = b.node('ccbody').innerHTML;
-  assert.match(bodyHtml, /env 项目默认/);
-  assert.match(bodyHtml, /不写项目文件/);
-  assert.match(bodyHtml, /存活的托管进程需退出后重新托管/);
-  assert.match(bodyHtml, /id="ccenvprofile"/);
-  assert.match(bodyHtml, /id="ccenvmodel"/);
-  assert.match(bodyHtml, /id="ccenvmodelcustom"/);
-  assert.match(bodyHtml, /id="ccenvsave"/);
-  assert.match(bodyHtml, /id="ccenvclear"/);
+  assert.doesNotMatch(bodyHtml, /env 项目默认/);
+  assert.doesNotMatch(bodyHtml, /保存为项目默认/);
+  assert.doesNotMatch(bodyHtml, /id="ccenv/);
   assert.match(bodyHtml, /local 持久配置/);
   assert.match(bodyHtml, /id="ccapply"/);
   assert.match(bodyHtml, /打开配置管理/);
-  const envProfile = b.node('ccenvprofile');
-  assert.deepEqual(envProfile.options.map(o => [o.value, o.textContent]), [
-    ['', '不指定（沿用已有 Claude 设置）'], ['glm', 'glm'], ['gpt', 'gpt'],
-  ]);
-  assert.equal(envProfile.value, 'glm');
-  const envModel = b.node('ccenvmodel');
-  assert.deepEqual(envModel.options.map(o => [o.value, o.textContent]), [
-    ['', '跟随配置默认'], ['glm-opus', 'Opus: glm-opus'], ['glm-sonnet', 'Sonnet: glm-sonnet'], ['__custom__', '自定义 ID'],
-  ]);
-  assert.equal(envModel.value, '__custom__', '项目默认模型不在 profile 选项中时显示为自定义');
-  assert.equal(b.node('ccenvmodelcustom').value, 'm-project');
-  assert.equal(b.node('ccenvmodelcustom').hidden, false);
-
-  // 切换配置：拉取该 profile 的摘要并换成它的模型选项
-  envProfile.value = 'gpt';
-  await envProfile.onchange();
-  await flush();
-  assert.ok(requests.some(([url]) => url === '/cc-switch/profile?name=gpt'));
-  assert.deepEqual(b.node('ccenvmodel').options.map(o => [o.value, o.textContent]), [
-    ['', '跟随配置默认'], ['gpt-opus', 'Opus: gpt-opus'], ['__custom__', '自定义 ID'],
-  ]);
-  assert.equal(b.node('ccenvmodel').value, '');
-  b.node('ccenvmodel').value = 'gpt-opus';
-  b.node('ccenvmodel').onchange();
-  await b.node('ccenvsave').click();
-  await flush(); await flush();
-  const projectPost = requests.find(([url, method]) => url === '/cc-switch/project' && method === 'POST');
-  assert.deepEqual(projectPost[2], {cwd: '/p', profile: 'gpt', model: 'gpt-opus'});
-  assert.equal(projectPost[3]['Content-Type'], 'application/json');
-  assert.match(b.node('ccbody').innerHTML, /项目默认已保存/);
-  assert.match(b.node('ccbody').innerHTML, /1 个存活托管进程/);
-  assert.equal(b.node('ccenvprofile').value, 'gpt');
-  assert.equal(b.node('ccenvmodel').value, 'gpt-opus');
-
-  // 清除项目默认
-  await b.node('ccenvclear').click();
-  await flush(); await flush();
-  const clearPost = requests.filter(([url, method]) => url === '/cc-switch/project' && method === 'POST').at(-1);
-  assert.deepEqual(clearPost[2], {cwd: '/p', profile: null, model: null});
-  assert.match(b.node('ccbody').innerHTML, /已清除项目默认配置/);
-  assert.equal(b.node('ccenvprofile').value, '');
-
-  // 自定义模型 ID
-  b.node('ccenvmodel').value = '__custom__';
-  b.node('ccenvmodel').onchange();
-  b.node('ccenvmodelcustom').value = 'custom-x';
-  b.node('ccenvmodelcustom').oninput();
-  await b.node('ccenvsave').click();
-  await flush(); await flush();
-  const customPost = requests.filter(([url, method]) => url === '/cc-switch/project' && method === 'POST').at(-1);
-  assert.deepEqual(customPost[2], {cwd: '/p', profile: null, model: 'custom-x'});
+  assert.ok(!requests.some(([url]) => url.startsWith('/cc-switch/profile?')));
+  assert.ok(!requests.some(([url]) => url === '/cc-switch/project'));
 
   // local 应用契约不变，并显示 retained 提示
   let localWarning = '';
@@ -2939,6 +2867,20 @@ test('composer 配置下拉：会话覆盖保存/失败回滚与模型选项联�
   assert.ok(requests.some(([url]) => url === '/cc-switch/profile?name=gpt'));
   assert.match(b.node('modelst').textContent, /已保存，退出后重新托管生效/);
   assert.equal(b.run('profileDraft("sid").value'), 'gpt');
+
+  // 托管中禁用配置下拉，退出托管（detail.hosted=false）后恢复可选
+  const before = requests.filter(([url, method]) => url === '/sessions/sid/profile' && method === 'POST').length;
+  b.run('applySessionProfileDetail({...convState.detail, hosted:true})');
+  assert.equal(b.node('profilesel').disabled, true);
+  assert.match(b.node('profilesel').title, /退出托管/);
+  b.node('profilesel').value = 'profile:glm';
+  b.node('profilesel').onchange();
+  await flush();
+  assert.equal(requests.filter(([url, method]) => url === '/sessions/sid/profile' && method === 'POST').length, before,
+    '托管中不提交配置切换');
+  b.run('applySessionProfileDetail({...convState.detail, hosted:false})');
+  assert.equal(b.node('profilesel').disabled, false);
+  assert.doesNotMatch(b.node('profilesel').title, /退出托管/);
 });
 
 test('新建会话配置下拉：草稿随 /new 与 /hosted 提交，模型不匹配则重置', async () => {

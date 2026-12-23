@@ -25,7 +25,8 @@ base/private/profiles/manifest/backups 原样可用；会话列表页设项目�
 - 不给终端里手动运行的 claude 进程自动套用看板选择（只有看板启动的 claude 用 env 注入）。
 - 不处理旧版 cc-switch SQLite（`secret_rules.load_known_values` 的可选凭据源），只接管
   `~/.cc-switch` 目录里的 JSON profile 体系。
-- 不引入 Node/PowerShell 子进程或外部编辑器（`cc-switch edit` 的编辑器调用改成网页编辑）。
+- 不引入 Node/PowerShell 子进程或外部编辑器（`cc-switch edit` 的编辑器调用改成网页编辑；后续命令模式例外：
+  CLI `edit`/`add` 按用户显式调用打开 `$VISUAL`/`$EDITOR`）。
 
 ## 3. 关键决策（已与用户确认/本设计采纳）
 
@@ -147,7 +148,7 @@ base/private/profiles/manifest/backups 原样可用；会话列表页设项目�
   - 返回新 status（含 revision/backup/retained/message）。HTTP 层的「同目录有忙碌任务拒绝切换」保留。
 - `load_env_settings(profile)`：校验 profile 存在并返回 patch（`modelSettings` 结果）；供启动使用。
 - 可选模板 `--apply-template`：界面不提供（与「完整合并」不冲突，属于 cc-switch 的高级选项，本设计
-  不暴露；如需可后续加）。
+  不暴露；后续命令模式已在 CLI `use`/`local` 暴露该选项并调用 `CCSwitch.apply_global/local(apply_template=True)`）。
 
 ## 5. 项目默认 / 会话覆盖（偏好存储与解析）
 
@@ -334,11 +335,11 @@ base/private/profiles/manifest/backups 原样可用；会话列表页设项目�
 
 - `ccpanel` 改造为「cc-switch 配置」：
   - 未初始化：提示「尚未初始化 cc-switch」+ 按钮跳到 `/profiles` 管理页。
-  - **env 项目默认**区：配置下拉（「不指定（沿用已有 Claude 设置）」+ profile 列表）、模型下拉
-    （「跟随配置默认」+ 当前配置的模型档 + 自定义 ID 输入）、「保存为项目默认」「清除」按钮；
-    切换配置下拉时按 `/cc-switch/profile?name=` 拉取模型选项；保存 POST `/cc-switch/project`。
-    显示说明：不写项目文件；对未单独设置配置的会话生效；存活的托管进程需退出后重新托管。
-    保存后刷新状态，失败原因写到面板状态区。
+  - **env 项目默认**区：后续调整移除（页面不提供设置项目默认的操作，env 只在新建会话/会话页
+    composer 的配置下拉选择；后端 `POST /cc-switch/project` 保留兼容）。原设计为配置下拉
+    （「不指定（沿用已有 Claude 设置）」+ profile 列表）、模型下拉（「跟随配置默认」+ 当前配置的
+    模型档 + 自定义 ID 输入）、「保存为项目默认」「清除」按钮；切换配置下拉时按
+    `/cc-switch/profile?name=` 拉取模型选项；保存 POST `/cc-switch/project`。
   - **local 持久配置**区（保留现功能）：当前 profile、profile 下拉、「应用 local」确认流程与现有文案
     （整文件覆盖、自动备份、同目录共享、不重启托管），仍走 `/cc-switch/local`；底层改为 Python 实现后
     备份路径可能来自 `~/.cc-switch/backups`，提示照返回值显示。

@@ -1484,6 +1484,30 @@ class Monitor:
                 count += 1
         return count
 
+    def mark_hosted_for_cwd(self, cwd):
+        """标记指定目录（含子目录）下未退出的托管进程需要重托，返回标记数量。"""
+        try:
+            target = Path(cwd).expanduser().resolve()
+        except (OSError, RuntimeError, TypeError):
+            return 0
+        with self.lock:
+            hosts = list(self.hosted.values())
+        count = 0
+        for h in hosts:
+            if getattr(h, "status", None) == "exited":
+                continue
+            hcwd = getattr(h, "cwd", None)
+            if not hcwd:
+                continue
+            try:
+                inside = util.path_is_within(Path(hcwd).expanduser().resolve(), target)
+            except (OSError, RuntimeError, TypeError):
+                continue
+            if inside:
+                h.needs_rehost = True
+                count += 1
+        return count
+
     def set_approval(self, sid, mode):
         """先切换活动托管进程，成功后再持久化，避免失败时磁盘与内存不一致。"""
         if mode not in APPROVAL_MODES:

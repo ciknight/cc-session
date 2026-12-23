@@ -1183,7 +1183,7 @@ function composerCcState(key){
   return composerCcStates[key] ||= {initialized: false, profiles: [], projectProfile: null, defaultProfile: null, projectModel: null,
     projectDefaultModel: null, projectDefaultEffort: null, claudeDefaultModel: null, claudeDefaultEffort: null,
     selectedProfile: null, effectiveProfile: null,
-    profileDefaultModel: null, profileDefaultEffort: null, missing: false, detailApplied: false,
+    profileDefaultModel: null, profileDefaultEffort: null, missing: false, detailApplied: false, hosted: false,
     profileSummary: null, localModelOptions: []};
 }
 function profileDraft(key, selected){
@@ -1279,8 +1279,14 @@ function updateProfileSelect(key){
   for(const name of names) add(name, "profile:" + name, "profile");
   if(draft.value && !names.includes(draft.value))
     add(`${draft.value}（不存在）`, "profile:" + draft.value, "missing");
-  sel.disabled = !hasProfiles || !!draft.saving;
-  if(wrap) wrap.hidden = !hasProfiles;
+  // 已有会话的托管进程已按启动时的 env 固定；切换配置只在退出托管后开放。
+  const hosted = !key.startsWith("new:") && !!st.hosted;
+  sel.disabled = !hasProfiles || !!draft.saving || hosted;
+  sel.title = hosted ? "托管中不能切换配置，请先退出托管" : "选择项目默认或会话覆盖的 profile";
+  if(wrap){
+    wrap.hidden = !hasProfiles;
+    wrap.title = sel.title;
+  }
   const wanted = draft.value ? "profile:" + draft.value : PROFILE_DEFAULT_CHOICE;
   const exists = Array.from(sel.options).some(option => option.value === wanted);
   sel.value = exists ? wanted : PROFILE_DEFAULT_CHOICE;
@@ -1896,6 +1902,7 @@ function applySessionProfileDetail(d){
   st.profileDefaultModel = typeof d.profile_default_model === "string" && d.profile_default_model ? d.profile_default_model : null;
   st.profileDefaultEffort = typeof d.profile_effort === "string" && d.profile_effort ? d.profile_effort : null;
   st.missing = !!d.effective_profile_missing;
+  if("hosted" in d) st.hosted = !!d.hosted;
   st.detailApplied = true;
   const draft = profileDraft(id, st.selectedProfile);
   if(!draft.saving){
@@ -1942,44 +1949,13 @@ function bindCc(cwd){
   };
   renderCc(cwd);
 }
-function ccEnvModelSelection(s, options, projectModel){
-  let choice = s.envModelChoice;
-  let custom = s.envCustom || "";
-  if(choice === undefined){
-    if(!projectModel) choice = "";
-    else if((options || []).some(item => item && item.model === projectModel)) choice = projectModel;
-    else { choice = "__custom__"; custom = projectModel; }
-  }
-  return {choice, custom};
-}
-function ccSetEnvFromSaved(s, profile, model){
-  s.envProfile = profile || "";
-  const options = s.envSummary && Array.isArray(s.envSummary.model_options) ? s.envSummary.model_options : [];
-  if(model === null || model === undefined || model === ""){ s.envModelChoice = ""; s.envCustom = ""; }
-  else if(options.some(item => item && item.model === model)){ s.envModelChoice = model; s.envCustom = ""; }
-  else { s.envModelChoice = "__custom__"; s.envCustom = model; }
-}
 async function refreshCcData(cwd){
   const s = ccStates[cwd] ||= {};
   const r = await fetchT("/cc-switch?cwd=" + encodeURIComponent(cwd));
   let d = null;
   try{ d = await r.json(); }catch(e){ d = null; }
   if(!r.ok || !d || d.error) throw Error((d && d.error) || ("HTTP " + r.status));
-  const previousProfile = s.envProfile;
   s.data = d;
-  if(s.envProfile === undefined){
-    const names = Array.isArray(d.profiles) ? d.profiles : [];
-    s.envProfile = d.project_profile && names.includes(d.project_profile) ? d.project_profile : "";
-  }
-  s.envSummaryError = "";
-  if(d.initialized && s.envProfile){
-    if(previousProfile !== s.envProfile || !s.envSummary){
-      try{ s.envSummary = await fetchProfileSummary(s.envProfile, false); }
-      catch(e){ s.envSummary = null; s.envSummaryError = "profile 模型选项加载失败：" + (e.message || e); }
-    }
-  }else if(!s.envProfile){
-    s.envSummary = null;
-  }
   return d;
 }
 function renderCc(cwd){
@@ -2011,26 +1987,7 @@ function renderCc(cwd){
     return;
   }
   const names = Array.isArray(d.profiles) ? d.profiles : [];
-  const envProfile = s.envProfile !== undefined ? s.envProfile : "";
-  const summary = s.envSummary;
-  const modelOptions = summary && Array.isArray(summary.model_options) ? summary.model_options : [];
-  const selInfo = ccEnvModelSelection(s, modelOptions, d.project_model || null);
   const disabled = !!s.pending;
-  html += `<div class="env-section">
-      <h4>env 项目默认</h4>
-      <div class="mut">不写项目文件；对未单独设置配置的会话生效；存活的托管进程需退出后重新托管。当前项目默认：配置 ${esc(d.project_profile || "未设置")} · 模型 ${esc(d.project_model || "跟随配置默认")}。</div>
-      <div class="model-controls">
-        <label class="ctl">配置 <select id="ccenvprofile" aria-label="项目默认配置" ${disabled ? "disabled" : ""}></select></label>
-        <label class="ctl">模型 <select id="ccenvmodel" aria-label="项目默认模型" ${disabled ? "disabled" : ""}></select></label>
-        <input id="ccenvmodelcustom" aria-label="自定义项目默认模型 ID" placeholder="自定义模型 ID" maxlength="256"
-               value="${esc(selInfo.custom)}" ${selInfo.choice === "__custom__" ? "" : "hidden"}>
-      </div>
-      ${s.envSummaryError ? `<div class="terror" role="status">${esc(s.envSummaryError)}</div>` : ""}
-      <div class="model-controls">
-        <button class="back" id="ccenvsave" ${disabled ? "disabled" : ""}>保存为项目默认</button>
-        <button class="back" id="ccenvclear" ${disabled ? "disabled" : ""}>清除</button>
-      </div>
-    </div>`;
   html += `<div class="env-section">
       <h4>local 持久配置</h4>
       <div class="config-path">目标文件：${esc(d.target_path || "未提供")}</div>
@@ -2043,74 +2000,6 @@ function renderCc(cwd){
     </div>
     <div role="status" style="white-space:pre-wrap">${esc(statusText)}</div>`;
   body.innerHTML = html;
-  const envSel = document.getElementById("ccenvprofile");
-  if(envSel){
-    if(envSel.replaceChildren) envSel.replaceChildren(); else envSel.options = [];
-    const addOpt = (value, label) => {
-      const option = document.createElement("option"); option.value = value; option.textContent = label;
-      envSel.appendChild(option);
-    };
-    addOpt("", "不指定（沿用已有 Claude 设置）");
-    for(const name of names) addOpt(name, name);
-    envSel.value = envProfile;
-    envSel.disabled = disabled;
-    envSel.onchange = async () => {
-      if(!ccMatch(cwd) || s.pending) return;
-      s.envProfile = envSel.value;
-      s.envModelChoice = "";
-      s.envCustom = "";
-      s.envSummary = null;
-      s.envSummaryError = "";
-      if(s.envProfile){
-        s.pending = true; s.message = ""; renderCc(cwd);
-        try{ s.envSummary = await fetchProfileSummary(s.envProfile, true); }
-        catch(e){ s.envSummary = null; s.envSummaryError = "profile 模型选项加载失败：" + (e.message || e); }
-        finally{ s.pending = false; renderCc(cwd); }
-      }else renderCc(cwd);
-    };
-  }
-  const modelSel = document.getElementById("ccenvmodel");
-  const customInput = document.getElementById("ccenvmodelcustom");
-  if(modelSel){
-    if(modelSel.replaceChildren) modelSel.replaceChildren(); else modelSel.options = [];
-    const addOpt = (value, label) => {
-      const option = document.createElement("option"); option.value = value; option.textContent = label;
-      modelSel.appendChild(option);
-    };
-    addOpt("", "跟随配置默认");
-    for(const item of modelOptions){
-      if(!item || typeof item.model !== "string" || !item.model) continue;
-      addOpt(item.model, typeof item.name === "string" && item.name ? item.name : item.model);
-    }
-    addOpt("__custom__", "自定义 ID");
-    modelSel.value = selInfo.choice;
-    modelSel.disabled = disabled;
-    if(customInput){
-      customInput.value = selInfo.custom;
-      customInput.hidden = selInfo.choice !== "__custom__";
-      customInput.disabled = disabled;
-      customInput.oninput = () => {
-        if(!ccMatch(cwd)) return;
-        s.envModelChoice = "__custom__"; s.envCustom = customInput.value;
-      };
-      customInput.onchange = () => {
-        if(!ccMatch(cwd)) return;
-        s.envModelChoice = "__custom__"; s.envCustom = customInput.value;
-      };
-    }
-    modelSel.onchange = () => {
-      if(!ccMatch(cwd)) return;
-      s.envModelChoice = modelSel.value;
-      if(modelSel.value === "__custom__" && customInput){
-        customInput.hidden = false;
-        if(customInput.focus) customInput.focus();
-      }else if(customInput) customInput.hidden = true;
-    };
-  }
-  const saveEnv = document.getElementById("ccenvsave");
-  if(saveEnv){ saveEnv.disabled = disabled; saveEnv.onclick = () => saveCcEnv(cwd); }
-  const clearEnv = document.getElementById("ccenvclear");
-  if(clearEnv){ clearEnv.disabled = disabled; clearEnv.onclick = () => clearCcEnv(cwd); }
   const refresh = document.getElementById("ccrefresh");
   if(refresh){ refresh.disabled = disabled; refresh.onclick = () => loadCc(cwd); }
   const manage = document.getElementById("ccmanage");
@@ -2141,54 +2030,6 @@ async function loadCc(cwd){
   s.pending = true; s.message = ""; renderCc(cwd);
   try{ await refreshCcData(cwd); }
   catch(e){ s.data = null; s.message = "加载失败：" + (e.message || e); }
-  finally{ s.pending = false; renderCc(cwd); }
-}
-async function saveCcEnv(cwd){
-  const s = ccStates[cwd], d = s?.data;
-  if(!d?.initialized || s.pending) return;
-  const options = s.envSummary && Array.isArray(s.envSummary.model_options) ? s.envSummary.model_options : [];
-  const selInfo = ccEnvModelSelection(s, options, d.project_model || null);
-  let model = null;
-  if(selInfo.choice === "__custom__"){
-    const custom = String(selInfo.custom || "").trim();
-    if(!custom){ s.message = "请输入自定义模型 ID"; renderCc(cwd); return; }
-    model = custom;
-  }else if(selInfo.choice && selInfo.choice !== "") model = selInfo.choice;
-  const profile = s.envProfile || null;
-  s.pending = true; s.message = ""; renderCc(cwd);
-  try{
-    const r = await fetchT("/cc-switch/project", {method: "POST", headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({cwd, profile, model})});
-    let j = null;
-    try{ j = await r.json(); }catch(e){ j = null; }
-    if(!r.ok || !j || j.error) throw Error((j && j.error) || ("HTTP " + r.status));
-    ccSetEnvFromSaved(s, j.project_profile, j.project_model);
-    let msg = "项目默认已保存：配置 " + (j.project_profile || "未指定") +
-      " · 模型 " + (j.project_model || "跟随配置默认");
-    if(j.affected_hosted) msg += `；已标记 ${j.affected_hosted} 个存活托管进程，需退出后重新托管`;
-    s.message = msg;
-    try{ await refreshCcData(cwd); }
-    catch(e){ s.message += "（刷新状态失败：" + (e.message || e) + "）"; }
-  }catch(e){
-    s.message = "保存失败：" + (e.message || e);
-  }finally{ s.pending = false; renderCc(cwd); }
-}
-async function clearCcEnv(cwd){
-  const s = ccStates[cwd], d = s?.data;
-  if(!d?.initialized || s.pending) return;
-  s.pending = true; s.message = ""; renderCc(cwd);
-  try{
-    const r = await fetchT("/cc-switch/project", {method: "POST", headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({cwd, profile: null, model: null})});
-    let j = null;
-    try{ j = await r.json(); }catch(e){ j = null; }
-    if(!r.ok || !j || j.error) throw Error((j && j.error) || ("HTTP " + r.status));
-    s.envProfile = ""; s.envModelChoice = ""; s.envCustom = ""; s.envSummary = null;
-    s.message = "已清除项目默认配置" +
-      (j.affected_hosted ? `；已标记 ${j.affected_hosted} 个存活托管进程，需退出后重新托管` : "");
-    try{ await refreshCcData(cwd); }
-    catch(e){ s.message += "（刷新状态失败：" + (e.message || e) + "）"; }
-  }catch(e){ s.message = "清除失败：" + (e.message || e); }
   finally{ s.pending = false; renderCc(cwd); }
 }
 async function applyCc(cwd){

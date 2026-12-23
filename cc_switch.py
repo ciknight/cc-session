@@ -430,6 +430,20 @@ def redact_settings_content(data):
     return result
 
 
+def redact_settings_preview(data):
+    """启动预览用途的脱敏副本：受管的非凭据键保留原值，URL 化简，令牌/其他值打码。"""
+    result = copy.deepcopy(data)
+    if isinstance(result, dict) and isinstance(result.get("env"), dict):
+        for key, value in list(result["env"].items()):
+            if key == URL_KEY:
+                result["env"][key] = safe_url(value)
+            elif managed_key(key) and key != TOKEN_KEY:
+                result["env"][key] = value
+            else:
+                result["env"][key] = "***"
+    return result
+
+
 def restore_secret_placeholders(new, old_original):
     result = copy.deepcopy(new)
     if not isinstance(result, dict) or not isinstance(result.get("env"), dict):
@@ -970,7 +984,7 @@ class CCSwitch:
                 layers.append((scope, str(file), settings))
         if not layers:
             return {"scope": None, "source_path": None, "profile": None,
-                    "model": None, "base_url": None, "token_set": False}
+                    "model": None, "anthropic_model": None, "base_url": None, "token_set": False}
         state_profile = None
         try:
             state = _read_json(self.config_dir / "state.json")
@@ -1014,6 +1028,7 @@ class CCSwitch:
             "source_path": source[1],
             "profile": profile_name or "(unknown)",
             "model": model,
+            "anthropic_model": env.get("ANTHROPIC_MODEL"),
             "base_url": base_url,
             "token_set": bool(env.get(TOKEN_KEY)),
         }
@@ -1046,6 +1061,28 @@ class CCSwitch:
             if isinstance(current, str) and current:
                 return current
         return None
+
+    def inherited_keys(self, patch, cwd=None, skip_local=False):
+        """启动/local 写入前，找出可能从下层 settings 继承的受管键（只含键名，不含值）。"""
+        paths = [self.settings_path]
+        if cwd:
+            project = Path(cwd).expanduser()
+            paths.append(project / ".claude" / "settings.json")
+            if not skip_local:
+                paths.append(project / ".claude" / "settings.local.json")
+        patch_env = patch.get("env") if isinstance(patch.get("env"), dict) else {}
+        inherited = set()
+        for path in paths:
+            settings = self._read_settings_tolerant(path)
+            if not isinstance(settings, dict):
+                continue
+            if settings.get("model") and not patch.get("model"):
+                inherited.add("model")
+            env = settings.get("env") if isinstance(settings.get("env"), dict) else {}
+            for key in env:
+                if managed_key(key) and key not in patch_env:
+                    inherited.add(key)
+        return sorted(inherited)
 
     def status(self, cwd=None):
         result = self._global_status()
@@ -1086,20 +1123,41 @@ class CCSwitch:
                 self._summary_cache[key] = copy.deepcopy(summary)
         return summary
 
-    def profile_edit(self, name):
+    def profile_path(self, name):
+        """校验并返回可编辑的 profile 文件路径（拒绝符号链接/非普通文件）。"""
         try:
             name = validate_profile_name(name)
         except ValueError as exc:
             raise SwitchError(400, "profile 名称无效") from exc
-        path = self.profile_dir / f"{name}.json"
         dir_kind = _file_kind(self.profile_dir)
-        if dir_kind is not None and dir_kind != "dir":
+        if dir_kind is None:
+            raise SwitchError(404, "cc-switch profile 不存在")
+        if dir_kind != "dir":
             raise SwitchError(400, "cc-switch 配置路径不能是符号链接或非普通文件")
+        path = self.profile_dir / f"{name}.json"
         kind = _file_kind(path)
         if kind is None:
             raise SwitchError(404, "cc-switch profile 不存在")
         if kind != "file":
             raise SwitchError(400, "cc-switch 配置路径不能是符号链接或非普通文件")
+        return path
+
+    def config_file_path(self, filename):
+        """校验并返回 base.json / private.json 路径（父目录与文件都不是符号链接/特殊文件）。"""
+        if filename not in ("base.json", "private.json"):
+            raise SwitchError(400, "无效的配置文件")
+        path = self.config_dir / filename
+        _checked_parent(path)
+        kind = _file_kind(path)
+        if kind is None:
+            raise SwitchError(404, "文件不存在")
+        if kind != "file":
+            raise SwitchError(400, "cc-switch 配置路径不能是符号链接或非普通文件")
+        return path
+
+    def profile_edit(self, name):
+        path = self.profile_path(name)
+        name = validate_profile_name(name)
         data, raw = _read_json_raw(path)
         try:
             data = normalize_settings_env(data)
@@ -1373,7 +1431,8 @@ class CCSwitch:
         if not git("check-ignore", "--", relative, allow_unignored=True):
             raise SwitchError(400, "目标配置未被 Git 忽略，请先加入忽略规则")
 
-    def _apply_profile_locked(self, profile, patch, target, record_state, local):
+    def _apply_profile_locked(self, profile, patch, target, record_state, local,
+                              merge_settings=None):
         target = Path(target)
         kind = _file_kind(target)
         if kind is not None and kind != "file":
@@ -1405,7 +1464,7 @@ class CCSwitch:
         if current.get("model") and not patch.get("model") and "model" not in seen:
             retained.append("model")
             seen.add("model")
-        settings = deep_merge(current, patch)
+        settings = deep_merge(current, patch if merge_settings is None else merge_settings)
         settings["_ccSwitchProfile"] = profile
         settings["_ccSwitchManaged"] = _build_managed(patch)
         backed_up = exists
@@ -1426,7 +1485,7 @@ class CCSwitch:
                 pass  # 设置已写入，state.json 缓存失败只影响状态展示
         return backed_up, backup_path, retained
 
-    def apply_global(self, profile, confirm=False):
+    def apply_global(self, profile, confirm=False, apply_template=False):
         if not confirm:
             raise SwitchError(400, "请先确认目标配置将被整体覆盖")
         try:
@@ -1437,9 +1496,10 @@ class CCSwitch:
         if not global_status["available"]:
             raise SwitchError(400, global_status["reason"] or "cc-switch 全局配置不可用")
         with self._with_lock():
-            _merged, patch = load_profile_bundle(self.config_dir, profile)
+            merged, patch = load_profile_bundle(self.config_dir, profile)
             backed_up, backup_path, retained = self._apply_profile_locked(
-                profile, patch, self.settings_path, record_state=True, local=False)
+                profile, patch, self.settings_path, record_state=True, local=False,
+                merge_settings=merged if apply_template else None)
             result = self.status()
             result.update(
                 backed_up=backed_up,
@@ -1449,7 +1509,7 @@ class CCSwitch:
             )
             return result
 
-    def apply_local(self, cwd, profile, revision, confirm=False):
+    def apply_local(self, cwd, profile, revision, confirm=False, apply_template=False):
         if not confirm:
             raise SwitchError(400, "请先确认目标配置将被整体覆盖")
         try:
@@ -1461,12 +1521,13 @@ class CCSwitch:
             raise SwitchError(400, global_status["reason"] or "cc-switch 配置不可用")
         project, target = self._target(cwd)
         with self.operation(str(project)), self._with_lock():
-            _merged, patch = load_profile_bundle(self.config_dir, profile)
+            merged, patch = load_profile_bundle(self.config_dir, profile)
             if revision != self._revision(target):
                 raise SwitchError(409, "目标配置已变化，请刷新后重新确认")
             self._check_git_target(target)
             backed_up, backup_path, retained = self._apply_profile_locked(
-                profile, patch, target, record_state=False, local=True)
+                profile, patch, target, record_state=False, local=True,
+                merge_settings=merged if apply_template else None)
             result = self.status(str(project))
             result.update(
                 backed_up=backed_up,

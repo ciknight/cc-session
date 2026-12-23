@@ -18,7 +18,7 @@ from unittest.mock import patch
 
 import monitor
 from session_preferences import PreferenceStoreError
-from claude_sessions import config, core, hook, hosted, http_api, system
+from claude_sessions import config, core, hook, hosted, http_api, system, cc_switch_cli
 
 
 class ManagementAPITests(unittest.TestCase):
@@ -1110,6 +1110,69 @@ class ManagementAPITests(unittest.TestCase):
         self.assertTrue(h_none.needs_rehost)
         self.assertTrue(h_custom.needs_rehost)
         self.assertFalse(h_exited.needs_rehost)
+
+    def test_cc_switch_invalidate_marks_hosted_by_scope(self):
+        headers = {"Content-Type": "application/json"}
+        other = self.root / "other"
+        other.mkdir()
+        subdir = self.project / "sub"
+        subdir.mkdir()
+
+        def fake(name, profile, cwd=None, status="running"):
+            return SimpleNamespace(
+                profile=profile, selected_profile=None, status=status,
+                needs_rehost=False, hid=name, cwd=str(cwd or self.project))
+
+        h_glm = fake("h-glm", "glm")
+        h_gpt = fake("h-gpt", "gpt", cwd=subdir)
+        h_other = fake("h-other", "glm", cwd=other)
+        h_exited = fake("h-exit", "glm", status="exited")
+        self.mon.hosted = {"h-glm": h_glm, "h-gpt": h_gpt,
+                           "h-other": h_other, "h-exit": h_exited}
+
+        with self.request("/cc-switch/invalidate", {"scope": "global"}, headers) as response:
+            self.assertEqual(response.status, 200)
+            result = json.load(response)
+        self.assertEqual(result, {"affected_hosted": 3})
+        for host in (h_glm, h_gpt, h_other):
+            self.assertTrue(host.needs_rehost)
+        self.assertFalse(h_exited.needs_rehost)
+
+        for host in (h_glm, h_gpt, h_other, h_exited):
+            host.needs_rehost = False
+        result = json.load(self.request(
+            "/cc-switch/invalidate", {"scope": "local", "cwd": str(self.project)}, headers))
+        self.assertEqual(result, {"affected_hosted": 2})
+        self.assertTrue(h_glm.needs_rehost)
+        self.assertTrue(h_gpt.needs_rehost)
+        self.assertFalse(h_other.needs_rehost)
+        self.assertFalse(h_exited.needs_rehost)
+
+        for host in (h_glm, h_gpt, h_other, h_exited):
+            host.needs_rehost = False
+        result = json.load(self.request(
+            "/cc-switch/invalidate", {"scope": "profiles", "profiles": ["glm"]}, headers))
+        self.assertEqual(result, {"affected_hosted": 2})
+        self.assertTrue(h_glm.needs_rehost)
+        self.assertFalse(h_gpt.needs_rehost)
+        self.assertTrue(h_other.needs_rehost)
+        self.assertFalse(h_exited.needs_rehost)
+
+        # 非法载荷返回 400
+        from urllib.error import HTTPError
+        with self.assertRaises(HTTPError) as caught:
+            self.request("/cc-switch/invalidate", {"scope": "local"}, headers)
+        self.assertEqual(caught.exception.code, 400)
+        with self.assertRaises(HTTPError) as caught:
+            self.request("/cc-switch/invalidate", {"scope": "bad"}, headers)
+        self.assertEqual(caught.exception.code, 400)
+
+        # 经本机 CLI 通知也能标记存活托管（回环来源）
+        for host in (h_glm, h_gpt, h_other, h_exited):
+            host.needs_rehost = False
+        affected = cc_switch_cli._notify_server(self.base, {"scope": "global"})
+        self.assertEqual(affected, 3)
+        self.assertTrue(h_glm.needs_rehost)
 
     def test_profiles_page_route_returns_spa(self):
         with self.request("/profiles") as response:

@@ -481,7 +481,7 @@ git commit -m "feat: cc-switch 管理接口与配置投影" -- claude_sessions/h
     - `#ccprofiles` 列表：每行名称、内置/自定义标签、默认模型/effort、按钮 `编辑`（`data-cc-edit`）、`设为全局`（`data-cc-global`，confirm）、`删除`（`data-cc-delete`，自定义可用/内置 disabled）；`#ccnewprofile` 新建按钮/表单（名称 `#ccpname` + JSON textarea + 保存）。
     - 进入视图调 `GET /cc-switch`（无 cwd）加载状态；各操作成功后刷新；错误写内联状态区（不 innerHTML 未转义内容）。
   - 会话列表页面板 `ccHtml`/`loadCc`/`renderCc`/`applyCc`：标题改为「cc-switch 配置」；未初始化显示提示 + 「打开配置管理」按钮；初始化后：
-    - env 区：`#ccenvprofile`（`""`=不指定 + profiles）、`#ccenvmodel`（`""`=跟随配置默认 + 当前 profile 的模型档 + `custom` 自定义项 + `#ccenvmodelcustom`）、`#ccenvsave`、`#ccenvclear`；切换 profile 时 `GET /cc-switch/profile?name=` 载入模型选项；保存 `POST /cc-switch/project` 发送 `{cwd, profile: 选中名或 null, model: 选中模型/自定义/null}`；说明文案含「不写项目文件」「存活的托管进程需退出后重新托管」。
+    - env 区：最终调整移除（项目页不提供 env 项目默认设置，env 只在新建会话/会话页 composer 配置下拉选择；`POST /cc-switch/project` 后端保留兼容）。原实现为 `#ccenvprofile`、`#ccenvmodel`、`#ccenvmodelcustom`、`#ccenvsave`、`#ccenvclear`、`GET /cc-switch/profile?name=` 与 `POST /cc-switch/project`。
     - local 区保留：`#ccprofile` 下拉、`#ccapply` 应用 local（现有 confirm 文案与 `/cc-switch/local` 请求契约不变）、显示 `retained` 提示。
     - `打开配置管理` 按钮 `navigate` 到 `/profiles`。
   - composer（会话页 + 新建页）：
@@ -495,7 +495,7 @@ git commit -m "feat: cc-switch 管理接口与配置投影" -- claude_sessions/h
 
 更新现有 mock 响应（`/cc-switch?cwd=` 响应补 `profiles: []` 等可缺省字段保持旧测试通过），并新增：
 - `test_profiles_route_and_management_page_init_profile_crud_and_global`：`/profiles` 路由渲染；未初始化表单提交 POST `/cc-switch/init`；初始化后渲染 profile 列表，编辑读取 `/cc-switch/profile/edit`、保存 `/cc-switch/profiles/update` 带 revision、新建 `/cc-switch/profiles`、删除 `/cc-switch/profiles/<name>`、设为全局 `/cc-switch/global` 带 confirm；响应/请求字段符合契约。
-- `test_list_panel_env_default_saves_profile_and_model_and_keeps_local_apply`：面板 env 保存发送 `/cc-switch/project`（profile/model）；切换 profile 拉 `/cc-switch/profile?name=` 填模型选项；local apply 仍发 `/cc-switch/local` 契约字段。
+- `test_list_panel_keeps_local_apply_only`：列表页面板不渲染 env 项目默认区、不请求 `/cc-switch/project` 或 `/cc-switch/profile`；local apply 仍发 `/cc-switch/local` 契约字段。（原 `test_list_panel_env_default_saves_profile_and_model_and_keeps_local_apply` 随 env 项目默认面板移除而调整。）
 - `test_composer_profile_select_switches_model_options_and_saves_session_override`：已有会话选 profile → POST `/sessions/id/profile`，模型选项换成该 profile 的；失败回滚并显示错误；新建页选 profile 随 `/hosted`/`/new` body 发送并重置不匹配模型草稿。
 - `test_detail_profile_change_refreshes_defaults_without_overwriting_touched_model`：轮询详情 `effective_profile` 变化刷新选项/默认标签，`touched` 草稿不被覆盖。
 
@@ -582,6 +582,12 @@ git commit -m "docs: cc-switch 并入说明与计划回写" -- CLAUDE.md claude_
 - Task 7：按设计 5.2 给 `POST /new`、`POST /hosted` 透传 `profile`，并在带 `resume_id` 的 `/hosted`
   202 回包补 `selected_profile`/`effective_profile`；`POST /cc-switch/profiles` 创建返回 201；
   cc-switch 路由（含错误响应）统一 `Cache-Control: no-store`。
+- 后续（2026-12-23）：列表页「env 项目默认」区按用户要求移除，只保留 local 持久配置；会话页配置下拉
+  在托管中禁用（先退出托管再切换）。新增 `cc_switch_cli.py` 命令模式（`cc-switch` console script 与
+  `monitor.py cc-switch`），直接复用 `CCSwitch`/`cc_launch`/`util`，补齐 `init`/`sync`/`list`/`status`/
+  `use`/`local`/`env`/`add`/`edit`/`remove` 与 `--apply-template`，并新增仅回环的
+  `POST /cc-switch/invalidate` 与 `Monitor.mark_hosted_for_cwd` 公用标记逻辑；`status` 视图增加
+  `anthropic_model`、CLI `env`/`local` 提示可能继承的下层键。
 - Task 8：管理页编辑框/新建表单 id 使用 `#ccpedit`、`#ccpcontent`；初始化后自动加载一次 base.json；
   同步提示展示 `synced/preserved/changed/affected_hosted`；窄屏限制 `#profilesel` 宽度避免模型行溢出。
 

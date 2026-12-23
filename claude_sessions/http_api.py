@@ -1268,6 +1268,35 @@ def make_handler(mon, refresh_interval):
                 return
             if not self._safe_json_write():
                 return
+            if u.path == "/cc-switch/invalidate":
+                # 供本机 cc-switch 命令模式在直接写配置后通知看板失效存活托管；仅允许回环来源。
+                peer = self.client_address[0]
+                if peer not in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+                    return self._json({"error": "forbidden"}, 403, headers=_NO_STORE)
+                body = self._read_body(config.CC_SWITCH_BODY_LIMIT)
+                if not isinstance(body, dict):
+                    return self._json({"error": "invalid JSON body"}, 400, headers=_NO_STORE)
+                scope = body.get("scope")
+                if scope == "global":
+                    affected = mon.mark_affected_hosted(all_hosted=True)
+                elif scope == "profiles":
+                    profiles = body.get("profiles")
+                    if profiles is None:
+                        affected = mon.mark_affected_hosted(None)
+                    elif (isinstance(profiles, list)
+                          and all(isinstance(name, str) and name for name in profiles)):
+                        affected = mon.mark_affected_hosted(set(profiles))
+                    else:
+                        return self._json({"error": "profiles 必须是字符串数组"},
+                                          400, headers=_NO_STORE)
+                elif scope == "local":
+                    cwd = body.get("cwd")
+                    if not isinstance(cwd, str) or not cwd:
+                        return self._json({"error": "缺省 cwd"}, 400, headers=_NO_STORE)
+                    affected = mon.mark_hosted_for_cwd(cwd)
+                else:
+                    return self._json({"error": "scope 无效"}, 400, headers=_NO_STORE)
+                return self._json({"affected_hosted": affected}, headers=_NO_STORE)
             if u.path == "/sessions/reload":
                 code, resp = mon.request_reload()
                 return self._json(resp, code)
@@ -1441,12 +1470,7 @@ def make_handler(mon, refresh_interval):
                         return self._json({"error": e.message}, e.code, headers=_NO_STORE)
                     except ValueError as e:
                         return self._json({"error": str(e)}, 400, headers=_NO_STORE)
-                    for h in hosts:
-                        try:
-                            if path_is_within(Path(h.cwd).expanduser().resolve(), target) and h.status != "exited":
-                                h.needs_rehost = True
-                        except OSError:
-                            continue
+                    mon.mark_hosted_for_cwd(cwd)
                     return self._json(result, headers=_NO_STORE)
             if u.path == "/hosted":
                 body = self._read_body(config.HTTP_IMAGE_BODY_LIMIT)

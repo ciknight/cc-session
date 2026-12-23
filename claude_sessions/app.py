@@ -47,12 +47,27 @@
   POST /cc-switch/global              应用 profile 到全局 ~/.claude/settings.json {"profile","confirm"}
   POST /cc-switch/local               应用 profile 到项目 local 配置（带 confirm/revision 与 Git 保护）
   POST /cc-switch/project             设置项目默认 {"cwd","profile","model"}（env 方式，不写项目文件）
+  POST /cc-switch/invalidate          仅回环：命令模式直接改配置后通知看板标记存活托管失效
+                                      {"scope":"global|local|profiles","cwd"?,"profiles"?}
   POST /sessions/<id>/profile         设置会话级 profile 覆盖 {"profile","model"?}（可清空模型）
   /new、/hosted body 可选 profile：显式选择 profile 启动，缺省跟随项目默认；有 profile 时通过
   临时 0600 --settings 文件注入，不改项目 local 设置；会话/项目 profile 解析优先级为会话 > 项目 > 无
 
 hook 子命令（由托管进程的内联 --settings 调用，不面向用户）:
   python monitor.py hook --port <port> --token <token>
+
+cc-switch 命令模式（也可用 `uv run cc-switch ...`，直接复用 cc_switch.py）:
+  python monitor.py cc-switch init | sync
+  python monitor.py cc-switch list
+  python monitor.py cc-switch status
+  python monitor.py cc-switch use [--apply-template] <profile> [--local]
+  python monitor.py cc-switch local [--apply-template] <profile>
+  python monitor.py cc-switch env [--print] <profile> [args...]   临时 settings 启动终端 claude
+  python monitor.py cc-switch add <name>
+  python monitor.py cc-switch edit <profile> | --base | --private
+  python monitor.py cc-switch remove <profile>
+  全局选项 --url（或环境变量 CLAUDE_SESSIONS_URL）指定服务地址；切换成功后通知
+  POST /cc-switch/invalidate 标记存活托管进程 needs_rehost，服务未运行则跳过。
 
 远程发消息:
   POST /sessions/<id>/message  给会话发消息 {"text": "...", "force": false}，返回 job_id。
@@ -125,6 +140,9 @@ from .hook import hook_client
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "hook":
         return hook_client(sys.argv[2:])
+    if len(sys.argv) > 1 and sys.argv[1] == "cc-switch":
+        from .cc_switch_cli import main as cc_switch_main
+        return cc_switch_main(sys.argv[2:])
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8765)
