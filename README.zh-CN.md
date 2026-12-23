@@ -124,6 +124,22 @@ uv run monitor.py --claude-args "--model sonnet"
 CLAUDE_CONFIG_DIR=/path/to/.claude uv run monitor.py --host 127.0.0.1
 ```
 
+## cc-switch 配置切换
+
+项目内置原 [cc-switch](https://github.com/ciknight/cc-switch)（上游已归档，本地仓库已移除）的完整功能，数据仍保存在 `~/.cc-switch/`。可以在网页「配置」页管理凭据、profile、base 与全局/local 设置，也可以在终端使用 `cc-switch` 命令：
+
+```bash
+uv run cc-switch list
+uv run cc-switch status
+uv run cc-switch use <profile>           # 写入全局 ~/.claude/settings.json
+uv run cc-switch local <profile>         # 写入当前项目 .claude/settings.local.json
+uv run cc-switch env --print <profile>   # 脱敏预览，不启动
+uv run cc-switch env <profile> [args...] # 用临时 settings 启动终端 claude
+uv run cc-switch init | sync | add <name> | edit [profile|--base|--private] | remove <profile>
+```
+
+`use`/`local` 支持 `--apply-template` 以合并 `base.json` 的权限、Hooks 等其余设置；切换成功后会通知正在运行的看板标记受影响的存活托管进程。需要全局命令时可在仓库执行 `uv tool install -e .`（或固定版本 `uv tool install .`）；也可用 `uv run monitor.py cc-switch ...`。兼容边界、旧版设计文档和与旧 Node 实现的差异见 [`docs/cc-switch/`](docs/cc-switch/)。
+
 ## JSON API、SSE 与 webhook
 
 网页看板只是服务的一个客户端。你也可以把同样的实时数据用于脚本、通知工具或自己的界面。

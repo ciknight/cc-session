@@ -84,7 +84,8 @@ uv run cc-switch init | sync | add <name> | edit [profile|--base|--private] | re
 **可替换依赖约定**：`config` 常量、`system` 电源/采样函数、`util.now_ts` 时钟一律以
 模块属性访问（`config.X` / `system.X` / `util.now_ts()`），测试 patch 对应模块属性即全局生效；
 其余纯函数自由 from import。根级另有扫描缓存 `scan_cache.py` + 冷回填的子进程池 `claude_sessions/backfill.py` + 会话偏好
-`session_preferences.py` + cc-switch 完整 Python 实现 `cc_switch.py`（含 `cc_switch_templates/` 内置 profile/base 模板）+ Jinja 模板 `templates/index.html` +
+`session_preferences.py` + cc-switch 完整 Python 实现 `cc_switch.py`（含 `cc_switch_templates/` 内置 profile/base 模板；
+原独立 cc-switch 仓库已归档并已移除本地副本，遗留设计文档与旧 README 收录在 `docs/cc-switch/`）+ Jinja 模板 `templates/index.html` +
 独立文件预览页 `templates/preview.html` +
 本地前端依赖 `static/marked.min.js`、`static/purify.min.js`（不依赖外网 CDN）。
 

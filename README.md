@@ -124,6 +124,22 @@ To monitor a different Claude configuration directory:
 CLAUDE_CONFIG_DIR=/path/to/.claude uv run monitor.py --host 127.0.0.1
 ```
 
+## cc-switch configuration switching
+
+The full functionality of the original [cc-switch](https://github.com/ciknight/cc-switch) (archived upstream, local checkout removed) is built in, using the same `~/.cc-switch/` data directory. Manage credentials, profiles, base templates, and global/local settings from the **Profiles** page in the dashboard, or from a terminal with the `cc-switch` command:
+
+```bash
+uv run cc-switch list
+uv run cc-switch status
+uv run cc-switch use <profile>           # write global ~/.claude/settings.json
+uv run cc-switch local <profile>         # write project .claude/settings.local.json
+uv run cc-switch env --print <profile>   # redacted preview only
+uv run cc-switch env <profile> [args...] # launch Claude in the terminal with temporary settings
+uv run cc-switch init | sync | add <name> | edit [profile|--base|--private] | remove <profile>
+```
+
+`use`/`local` accept `--apply-template` to also merge the remaining settings from `base.json` such as permissions and hooks. Successful switches notify a running dashboard so affected hosted processes are marked for re-host. Run `uv tool install -e .` in the repository for a global command (or `uv tool install .` for a fixed install), or use `uv run monitor.py cc-switch ...`. Compatibility boundaries, legacy design notes, and known differences from the old Node implementation are documented in [`docs/cc-switch/`](docs/cc-switch/).
+
 ## JSON API, SSE, and webhooks
 
 The dashboard is only one client of the service. You can use the same live data in scripts, notification tools, or another UI.
